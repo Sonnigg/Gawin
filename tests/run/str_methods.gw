@@ -1,0 +1,13 @@
+func main() {
+    s := "  Hello, World 42  "
+    t := s.trim()
+    println("[$(t)] lower=$(t.to_lower()) upper=$(t.to_upper())")
+    println("find World: $(t.find("World") else 999) find x: $(t.find("xyz") else 999)")
+    println("$(t.starts_with("Hello")) $(t.ends_with("42")) $(t.contains("lo, W"))")
+    println("[$(t.substr(7, -1))] [$(t.substr(0, 5))] [$(t.substr(3, 2))]")
+    for p in "a,b,,c".split(',') { print("<$(p)>") }
+    println("")
+    println("$(" -123 ".to_int() else 0) $("77".to_int() else 0)")
+    bad := "12x".to_int() else { println("error: $(err)"); 0 }
+    println(bad)
+}

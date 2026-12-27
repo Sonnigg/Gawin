@@ -1,0 +1,9 @@
+// error: 'a' looks into 'p', and 'p.add(...)' in line 9 may have moved what it looks at
+import core::vector
+import core::map
+struct P { items: Vector[i32]  n: i32 }
+for *mut p: P => { func add(x: i32) { p.grow(x) } func grow(x: i32) { p.items.push_back(x) } func step() { p.n += 1 } }
+for p: P => { func all() -> []i32 { return p.items.as_slice() } }
+func main() { mut p := P { .. }; p.add(1)
+    a := p.all(); p.step(); println(a[0])
+    p.add(2); println(a[0]) }

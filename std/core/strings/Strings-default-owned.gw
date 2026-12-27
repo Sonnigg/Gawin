@@ -1,0 +1,173 @@
+module std::core::strings, core::strings, strings
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+
+pub unsafe {
+
+    pub struct String[type CodeUnit: u8, u16 = __OS_DEFAULT] {
+    exposed mut:
+        data: core::vector::Vector[CodeUnit]
+    }
+
+    pub type WString  = String[u16]
+    pub type NWString = String[u8]
+
+    //
+    // Constructors
+    //
+
+    for static String[type CodeUnit] => {
+
+        pub func new(
+            capacity: usize = 256
+        ) -> String[CodeUnit],
+           ?void(!!core::strings::str)
+        {
+            return String[CodeUnit] {
+                data: core::vector::Vector[CodeUnit]::new(capacity) else { return core::errors::!!Error(err) }
+            }
+        }
+
+        pub func from_str(
+            s: str[CodeUnit]
+        ) -> String[CodeUnit],
+           ?void(!!core::strings::str)
+        {
+            mut vec := core::vector::Vector[CodeUnit]::new(s.len()) else { return core::errors::!!Error(err) }
+
+            for unit in s.units() {
+                vec.push_back(unit) else { return core::errors::!!Error(err) }
+            }
+
+            return String[CodeUnit] {
+                data: vec
+            }
+        }
+
+        pub func from_units(
+            units: []CodeUnit
+        ) -> String[CodeUnit],
+           ?void(!!core::strings::str)
+        {
+            mut vec := core::vector::Vector[CodeUnit]::new(units.len) else { return core::errors::!!Error(err) }
+
+            for unit in units {
+                vec.push_back(unit) else { return core::errors::!!Error(err) }
+            }
+
+            return String[CodeUnit] {
+                data: vec
+            }
+        }
+
+        pub func from_char(
+            c: core::chars::Char
+        ) -> String,
+           ?void(!!core::strings::str)
+        {
+            return core::unicode::encode(c).to_string()
+        }
+    }
+
+    //
+    // Instance methods
+    //
+
+    for string: String[type CodeUnit] => {
+
+        // returns core::vector::Vector[CodeUnit] as a clone
+        pub func () -> typeof(string.data) /* yes, I am too lazy to write out the full type */ {
+            return string.data.clone()
+        }
+
+        pub func len() -> usize {
+            return string.data.len()
+        }
+
+        pub func cap() -> usize {
+            return string.data.cap()
+        }
+
+        pub func is_empty() -> bool {
+            return string.data.len() == 0
+        }
+
+        //
+        // Views (NO allocation)
+        //
+
+        pub func units() -> []CodeUnit {
+            return string.data.as_slice()
+        }
+
+        pub func as_str() -> str[CodeUnit] {
+            return str[CodeUnit] { data: string.data.as_slice() }
+        }
+
+        //
+        // Clone
+        //
+
+        pub func clone() -> String[CodeUnit],
+           !!core::strings::str
+        {
+            return String[CodeUnit] {
+                data: string.data.clone() else { return core::errors::!!Error(err) }
+            }
+        }
+
+        //
+        // Drop
+        //
+
+        pub unsafe {
+            pub func drop() -> void {
+                core::vector::Vector[CodeUnit]::drop(string.data)
+            }
+        }
+    }
+
+    //
+    // str -> String (addition): an owned copy of a string view
+    //
+
+    for view: str[type CodeUnit] => {
+        pub func to_string() -> String[CodeUnit], ?void(!!core::strings::str) {
+            return String[CodeUnit]::from_str(view) else { return !!Error(err) }
+        }
+    }
+
+    for *mut string: String[type CodeUnit] => {
+        //
+        // Mutation
+        //
+
+        pub func push(unit: CodeUnit)
+            -> void,
+               ?void(!!core::strings::str)
+        {
+            string.data.push_back(unit) else { return core::errors::!!Error(err) }
+        }
+
+        pub func push_str(units: []CodeUnit)
+            -> void,
+                ?void(!!core::strings::str)
+        {
+            for unit in units {
+                string.data.push_back(unit) else { return core::errors::!!Error(err) }
+            }
+        }
+
+        pub func push_char(
+            c: core::chars::Char
+        ) -> void,
+           ?void(!!core::strings::str)
+        {
+            encoded := core::unicode::encode(c)
+
+            for unit in encoded.units() {
+                string.data.push_back(unit) else { return core::errors::!!Error(err) }
+            }
+        }
+    }
+}

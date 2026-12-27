@@ -1,0 +1,7 @@
+// error: expected identifier
+// error: unexpected token in expression
+func broken( {
+    x :=
+}
+func other() { y := 1 + }
+func main() {}

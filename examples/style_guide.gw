@@ -42,7 +42,7 @@ func foo_example() -> void {
 	return none
 }
 
-const GLOBAL_VAR := "Hello from Global!" // globals are basically #define but better#
+const GLOBAL_VAR := "Hello from Global!" // globals are basically #define but better
 
 module camelCase
 

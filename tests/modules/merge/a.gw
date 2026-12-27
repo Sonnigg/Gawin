@@ -1,0 +1,4 @@
+module two
+
+pub func price() -> i32 { return 1 }
+pub struct Tag { pub x: i32 }

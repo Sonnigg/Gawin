@@ -1,0 +1,4 @@
+for Shape => {
+    func area() -> f64 { return 1.0 }     // error: a function in a trait has no body (trait 'Shape'); put the code in a `for x: Type => { ... }` block
+}
+func main() {}

@@ -1,0 +1,60 @@
+// print / println / eprint / eprintln / assert / panic are Gawin functions in std/core/io/Io.gw
+struct Point { x: i32, y: i32 }
+enum Mode { fast, slow }
+
+// __KIND / __SIGNED / __BITS answer questions about a type at compile time
+func describe[type T](value: T) -> str {
+    const if __KIND(T) == "int" {
+        return if __SIGNED(T) then "signed int" else "unsigned int"
+    } else if __KIND(T) == "float" {
+        return "float"
+    } else {
+        return __KIND(T)
+    }
+}
+
+// a statement-level const for, unrolled for every value of the pack
+func count_kinds[type... Ts](values: Ts...) -> i32 {
+    mut ints := 0
+    const for i := 0; type T in Ts {
+        const if __KIND(T) == "int" { ints += 1 }
+    }
+    return ints
+}
+
+func checked(n: i32) -> i32 {
+    if n >= 0 { return n }
+    panic("negative: $(n)")              // `-> never`: no return needed after it
+}
+
+func main() {
+    x := 42
+    println("int $(x), negative $(-7), u8 $(200 as u8), i64 $(-9000000000 as i64), u64 $(18446744073709551615 as u64)")
+    println("float $(1.5), f32 $(0.25 as f32), bool $(true) $(false), char $('é')")
+    println("several:", 1, " ", 2 as u8, " ", false, " ", 'z')
+    println()
+    print("no newline, ")
+    println("then a newline")
+    println(Point { x: 1, y: 2 })
+    println(Mode::slow)
+    o: ?i32 := 5
+    n: ?i32 := none
+    println("optionals $(o) $(n)")
+    narrow: str[u8] := "utf-8 ü"
+    wide: str[u16] := "utf-16 ü €"
+    println(narrow, " / ", wide)
+    r := &x
+    println("through a reference: ", r)
+    s := "owned".to_string()
+    println(s)
+    println("still mine: $(s)")              // println borrowed s
+    println("kinds: $(describe(1)) $(describe(1 as u32)) $(describe(2.0)) $(describe("s")) $(describe(true)) $(describe(Point { x: 0, y: 0 }))")
+    println("bits: $(__BITS(i16)) $(__BITS(u64)) $(__BITS(f32)) $(__BITS(char)) $(__BITS(bool))")
+    println("ints in (1, 2.0, 3 as u8, \"x\"): $(count_kinds(1, 2.0, 3 as u8, "x"))")
+    eprintln("to standard error: $(x)")
+    eprint("err ")
+    println("after stderr")
+    assert(x == 42, "fine")
+    println(checked(3))
+    println(checked(-1))
+}

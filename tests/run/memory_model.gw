@@ -1,0 +1,103 @@
+// The ownership rules that the memory model guarantees (run under valgrind by tools/ci.sh: no leak, no double free)
+mut drops: i32 = 0
+mut last: ?str = none
+
+struct Res {
+    pub:
+    name: str
+}
+for r: Res => {
+    func drop() { drops += 1 }
+}
+
+struct Bag {
+    pub:
+    items: core::vector::Vector[str]
+    res: Res
+    label: str
+}
+
+func words(n: i32) -> core::vector::Vector[str] {
+    mut v := core::vector::Vector[str]::new(2) else { panic("out of memory") }
+    for i in 0..n { v.push_back("word $(i)") }
+    return v
+}
+func bag(n: i32) -> Bag { return Bag { items: words(n), res: Res { name: "res$(n)" }, label: "bag $(n)" } }
+
+func find(v: &core::vector::Vector[str], w: str) -> ?usize {
+    items := v.as_slice()
+    for i in 0..items.len { if items[i] == w { return i } }
+    return none
+}
+func lookup(v: &core::vector::Vector[str], w: str) -> str, !!str {
+    i := find(v, w) else { return !!Error("no " + w) }
+    return v.as_slice()[i] + "!"
+}
+
+// a value moved in an else handler that leaves is still usable afterwards
+func keep_or_give(v: core::vector::Vector[str], w: str) -> core::vector::Vector[str] {
+    found := find(&v, w) else { return v }
+    _unused := found
+    return v
+}
+
+func set_last(s: str) { last = s }
+
+func scenarios() {
+    // 1. assigning a field or an element drops the old value
+    mut b := bag(3)
+    b.res = Res { name: "second" }
+    println("field assignment dropped: ", drops)
+    b.items = words(5)
+    println("items: ", b.items.len())
+    mut all := core::vector::Vector[Bag]::new(2) else { panic("out of memory") }
+    all.push_back(bag(1))
+    all.push_back(bag(2))
+    all.as_slice()[0] = bag(4)
+    all.as_slice()[1].label = "renamed " + "bag"
+    all.as_slice()[1].items = words(6)
+    println("element assignment dropped: ", drops, ", ", all.as_slice()[0].items.len(), " ", all.as_slice()[1].label, " ", all.as_slice()[1].items.len())
+
+    // 2. temporaries live as long as the statement that made them (a for header, an else-if condition)
+    mut copied := core::vector::Vector[str]::new(2) else { panic("out of memory") }
+    for w in words(3).as_slice() { copied.push_back(w); copied.push_back(w + "'") }
+    println("copied: ", copied.len(), " ", copied.as_slice()[5])
+    mut k := 0
+    for i in 0..6 {
+        if words(i).len() > 4 { break }
+        if words(i).len() == 1 { continue }
+        if i == 2 { k += 10 } else if words(i).as_slice().len == 3 { k += 100 } else { k += 1 }
+    }
+    println("loop: ", k)
+
+    // 3. narrowing: `x != none && ...`, and after `if x == none { return }`
+    v := words(4)
+    i := find(&v, "word 2")
+    if i != none && i > 1 { println("found at ", i) }
+    println(lookup(&v, "word 3") else err, " / ", lookup(&v, "nothing") else err)
+    kept := keep_or_give(words(2), "nothing")
+    println("kept: ", kept.len())
+
+    // 4. a global optional, a string built with +
+    set_last("first")
+    set_last("second " + "$(2)")
+    g := last
+    if g != none { println("last: ", g) }
+
+    // 5. HashMap values with a drop: replaced and removed values are dropped
+    mut m := core::map::HashMap[str, Bag]::new() else { panic("out of memory") }
+    m.insert("a", bag(1))
+    m.insert("b", bag(2))
+    m.insert("a", bag(3))
+    gone := m.remove("b")
+    println("map: ", m.len(), ", removed: ", if gone != none then gone.label else "-")
+    a := m.get("a")
+    if a != none { println("a has ", a.items.len(), " items") }
+}
+
+func main() {
+    before := grt::live_allocations()
+    scenarios()
+    last = none
+    println("leaked blocks: ", grt::live_allocations() - before)
+}

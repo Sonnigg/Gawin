@@ -1,0 +1,10 @@
+// error: struct '#Secret' is private to the file visshapes.gw
+// error: function '#twice' is private to the file visshapes.gw
+// error: constant '#SALT' is private to the file visshapes.gw
+// help: a `#` name can only be used inside the file that declares it
+import "../modules/visshapes"
+func main() {
+    s: visshapes::#Secret := 0 as visshapes::#Secret
+    println(visshapes::#twice(2))
+    println(visshapes::#SALT)
+}

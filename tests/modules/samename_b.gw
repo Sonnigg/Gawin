@@ -1,0 +1,24 @@
+// helper module for tests/run/module_same_names.gw: declares the same names as samename_a
+module samename_b
+
+pub struct Point {
+    pub:
+    y: i32
+    z: i32
+}
+for static Point => {
+    pub func new(y: i32, z: i32) -> Point { return Point { y: y, z: z } }
+}
+for p: Point => {
+    pub func describe() -> i32 { return 200 + p.y * 10 + p.z }
+}
+
+pub enum Mode { on, off }
+pub variant Shape { Circle(i32), Square(i32, i32) }
+pub type Num = i64
+pub const LIMIT := 20
+
+pub func make() -> Point { return Point::new(2, 3) }
+pub func mode() -> Mode { return Mode::off }
+pub func shape() -> Shape { return Shape::Square(2, 5) }
+pub func limit() -> Num { return LIMIT }

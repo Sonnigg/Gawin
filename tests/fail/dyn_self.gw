@@ -1,0 +1,5 @@
+// error: 'dyn Same' is not possible: its method same uses 'Self'
+// help: a dyn value does not know its type; use a generic parameter [type T: Same] instead
+for Same => { func same(o: Self) -> bool }
+func f(x: dyn Same) {}
+func main() {}

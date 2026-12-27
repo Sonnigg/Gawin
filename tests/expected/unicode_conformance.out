@@ -1,0 +1,3 @@
+grapheme clusters: 766 of 766 cases agree with GraphemeBreakTest.txt
+case mappings: 638 of 638 agree with UnicodeData.txt and CaseFolding.txt
+unicode 17.0.0

@@ -1,0 +1,29 @@
+counts 3 3
+copies: ok
+item-2 item-2 2
+parameters and returns: ok
+view: 'temporary' count 1
+first word: ITEM-3
+views outlive their parent: ok
+item-5 item-4 1
+struct fields: ok
+built 1000 characters, count 1
+reassigning in a loop: ok
+optionals item-6 none item-6
+optionals: ok
+variant item-7
+variants: ok
+arrays item-8 item-10 literal
+arrays: ok
+if: item-11 item-12 generic: item-11! 3!
+interpolation of a temporary: ITEM-13 and item-11
+true true 7
+temporaries: ok
+vector item-14 2
+vector elements: ok
+passed on: bad 3
+wrapped item-4 1
+zero 0|ITEM-1|small|zero 3|ITEM-4|item-5|zero 6|
+item-2 item-3 1
+errors and branches: ok
+100000 strings in a loop: ok

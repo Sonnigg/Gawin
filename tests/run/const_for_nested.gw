@@ -1,0 +1,25 @@
+// the counter of a `const for` is still there after a type or literal with a `const for` of the same name was made inside
+const struct Bag[type... Types] {
+    const for idx := 0; type T in Types {
+        T { .__name: "$(idx)", .__data: 0 as T }
+    }
+}
+for static Bag[default...] {
+    func new[type... Types = default...](args: Types...) -> Bag[Types] {
+        return Bag[Types] { const for idx := 0; type T in Types { T { .__name: ".$(idx)", .__data: args[idx] } } }
+    }
+}
+struct Pack[type... Ts] { n: i32 }
+for p: Pack[type... Types] => {
+    func show() {
+        const for idx := 0; type T in Types {
+            inner := Bag::new(0 as T, idx, idx * 10)
+            println(idx, " ", inner.("0"), " ", inner.("2"), " of ", sizeof(Types))
+            const if idx != sizeof(Types) - 1 { println("next") }
+        }
+    }
+}
+func main() {
+    p: Pack[i32, str, f64] := Pack[i32, str, f64] { n: 1 }
+    p.show()
+}

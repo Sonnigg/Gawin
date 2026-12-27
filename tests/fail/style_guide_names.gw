@@ -1,0 +1,10 @@
+// warning: struct 'my_point' should be written in PascalCase
+// warning: function 'DoThing' should be written in snake_case
+// warning: constant 'limit' should be written in SCREAMING_SNAKE_CASE
+// warning: enum member 'Big' should be written in lowercase snake_case
+// warning: variable 'myValue' should be written in snake_case
+struct my_point { x: i32 }
+enum Size { Big, small }
+const limit := 3
+func DoThing() -> i32 { return limit }
+func main() { myValue := DoThing(); println(myValue); _p: ?my_point := none; println(Size::small) }

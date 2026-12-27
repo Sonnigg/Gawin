@@ -1,0 +1,17 @@
+// the same function name more than once, where it is not the same function
+struct A { n: i32 }
+struct Pair[X, Y] { a: X  b: Y }
+for a: A => { func show_it() -> str { return "A" } }
+for p: Pair[type X, type Y] => { func show_it() -> str { return "pair" } }          // other receivers
+for p: Pair[i32, i32] => { func other() -> str { return "ints" } }
+for p: Pair[type X, type X] => { func other() -> str { return "two of a kind" } }
+for static A => { func show_it(n: i32) -> str { return "static $(n)" } }             // static beside method
+func show_it() -> str { return "free" }                                              // free beside method
+const if __PTR_SIZE > 0 { func bits() -> str { return "wide" } } const else { func bits() -> str { return "narrow" } }
+func min(a: i32, b: i32) -> i32 { return 42 }                                        // a name of another module (the std)
+func main() {
+    println(A { n: 1 }.show_it(), " ", Pair[i32, str] { a: 1, b: "x" }.show_it(), " ", A::show_it(3), " ", show_it())
+    println(Pair[i32, i32] { a: 1, b: 2 }.other(), " ", Pair[str, str] { a: "a", b: "b" }.other())
+    println(bits(), " ", min(1, 2))
+}
+type Twin = struct Twin { n: i32 }          // C's `typedef struct X { } X`: one type, not two

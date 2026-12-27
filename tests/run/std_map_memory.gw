@@ -1,0 +1,64 @@
+// what a HashMap gives back, throws away or replaces is freed once: str (counted), Vector (moved), references, plain values
+import core::map
+import core::vector
+
+struct Node { name: str  children: core::vector::Vector[Node] }
+
+func text(n: i32) -> str { return "text $(n)" }
+func list(n: i32) -> core::vector::Vector[str] { mut v: core::vector::Vector[str]; for i in 0..n { v.push_back(text(i)) }; return v }
+
+func strings() {
+    mut m: core::map::HashMap[str, str]
+    for i in 0..20 { m.insert(text(i), text(i * 2)) }
+    old := m.insert(text(3), "new one $(1)")
+    println(old, " ", *(m.get(text(3)) else { return }))
+    println(m.remove(text(4)), " ", m.remove(text(4)), " ", m.len())
+    m.remove(text(5))
+    m.clear()
+    println(m.len())
+    m.insert(text(1), text(2))
+    println(*(m.get("text 1") else { return }))
+}
+func vectors() {
+    mut m: core::map::HashMap[i32, core::vector::Vector[str]]
+    for i in 0..5 { m.insert(i, list(i)) }
+    old := m.insert(3, list(7))
+    if old { println(old.len()) }
+    gone := m.remove(4) else { return }
+    println(gone.len(), " ", m.len())
+    m.remove(2)
+    m.clear()
+    m.insert(9, list(2))
+}
+func others() {
+    a := 5
+    b := 6
+    mut m: core::map::HashMap[str, &i32]
+    m.insert("a", &a)
+    m.insert("a", &b)
+    println(*(m.remove("a") else { return }))
+    mut s: core::map::HashSet[str]
+    for i in 0..4 { s.insert(text(i)) }
+    println(s.insert(text(2)), " ", s.remove(text(2)), " ", s.remove(text(2)), " ", s.len())
+    s.clear()
+}
+// a type that holds itself in a vector
+func tree(depth: i32) -> Node {
+    mut n := Node { name: "node $(depth)", .. }
+    if depth > 0 { for i in 0..3 { n.children.push_back(tree(depth - 1)) } }
+    return n
+}
+func count(n: &Node) -> i32 { mut r := 1; for x in n.children { r += count(&x) }; return r }
+func trees() { t := tree(4); println(count(&t)) }
+
+func check(name: str, f: func()) {
+    before := grt::live_allocations()
+    f()
+    println(name, ": ", grt::live_allocations() - before, " left")
+}
+func main() {
+    check("strings", strings)
+    check("vectors", vectors)
+    check("others", others)
+    check("trees", trees)
+}

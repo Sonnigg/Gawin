@@ -1,0 +1,4 @@
+// error: struct 'Item' is in module 'shop', which is not imported here
+// help: add `import shop` at the top of this file (or of another file of this module)
+import "../modules/mid"
+func main() { a := shop::Item::new("a", 1) }

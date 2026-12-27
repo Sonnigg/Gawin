@@ -1,0 +1,4 @@
+// error: type alias
+type A = B
+type B = A
+func main() { x: A = 1 }

@@ -1,0 +1,7 @@
+// error: cannot compare a value of type 'str' with 'none'
+func find() -> ?str { return "x" }
+func main() {
+    s := find()
+    if s == none { return }
+    if s == none { println("never") }
+}

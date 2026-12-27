@@ -1,0 +1,20 @@
+int 42, negative -7, u8 200, i64 -9000000000, u64 18446744073709551615
+float 1.5, f32 0.25, bool true false, char é
+several:1 2 false z
+
+no newline, then a newline
+Point { x: 1, y: 2 }
+slow
+optionals 5 none
+utf-8 ü / utf-16 ü €
+through a reference: 42
+owned
+still mine: owned
+kinds: signed int unsigned int float str bool struct
+bits: 16 64 32 32 1
+ints in (1, 2.0, 3 as u8, "x"): 2
+after stderr
+3
+to standard error: 42
+err panic: negative: -1 (line 27)
+[exit 101]

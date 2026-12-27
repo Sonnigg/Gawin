@@ -1,0 +1,4 @@
+// error: there is no module 'shp' (for 'shp::with_tax')
+// help: did you mean 'shop'?
+import "../modules/shop"
+func main() { println(shp::with_tax(1)) }

@@ -1,0 +1,4 @@
+// error: volatile access through a raw pointer requires an `unsafe` block
+func main() { mut c: u32 := 1
+    p := &c as ptr[u32]
+    println(p.volatile_read()) }

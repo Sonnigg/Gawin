@@ -8,7 +8,7 @@
 */
 
 for opt: ?type T => {
-    func unpack() -> T, Definitely(!!str) /* syntax for "either one or the other" */ {
+    func unpack() -> T, !!str /* syntax for "either one or the other" */ {
         return if opt { opt } else { !!Error("The caller is none") }
         /* none is falsey, thus if opt == none, the if-path wouldn't execute and the else-path is taken */ 
     }
@@ -22,4 +22,4 @@ for opt: ?type T => {
     }
 }
 
-// Definitely(!!T) means that there is no "maybe error of type T, maybe T" value but a definite error being returned
+// !!T means that there is no "maybe error of type T, maybe T" value but a definite error being returned

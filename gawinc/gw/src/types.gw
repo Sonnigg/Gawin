@@ -1,0 +1,816 @@
+// Targets, types and the tables of declarations.
+module gawinc
+import core::vector
+
+struct Target {
+    name: Text                  // linux-x64
+    triple: Text
+    os: Text                    // Linux, Windows, Browser (WebAssembly), None (bare metal)
+    arch: Text                  // x86_64, x86, aarch64, arm, wasm32
+    ptr_bits: i32
+}
+for t: Target => {
+    // is `str` UTF-16? It is what Windows and JavaScript use
+    func wide_text() -> bool { return t.os == "Windows" || t.os == "Browser" }
+}
+func all_targets() -> Vector[Target] {
+    mut v: Vector[Target]
+    v.push_back(Target { name: "linux-x64", triple: "x86_64-unknown-linux-gnu", os: "Linux", arch: "x86_64", ptr_bits: 64 })
+    v.push_back(Target { name: "linux-x86", triple: "i686-unknown-linux-gnu", os: "Linux", arch: "x86", ptr_bits: 32 })
+    v.push_back(Target { name: "linux-arm64", triple: "aarch64-unknown-linux-gnu", os: "Linux", arch: "aarch64", ptr_bits: 64 })
+    v.push_back(Target { name: "linux-arm32", triple: "armv7-unknown-linux-gnueabihf", os: "Linux", arch: "arm", ptr_bits: 32 })
+    v.push_back(Target { name: "windows-x64", triple: "x86_64-pc-windows-msvc", os: "Windows", arch: "x86_64", ptr_bits: 64 })
+    v.push_back(Target { name: "windows-x86", triple: "i686-pc-windows-msvc", os: "Windows", arch: "x86", ptr_bits: 32 })
+    v.push_back(Target { name: "windows-arm64", triple: "aarch64-pc-windows-msvc", os: "Windows", arch: "aarch64", ptr_bits: 64 })
+    v.push_back(Target { name: "windows-arm32", triple: "thumbv7-pc-windows-msvc", os: "Windows", arch: "arm", ptr_bits: 32 })
+    v.push_back(Target { name: "browser-wasm32", triple: "wasm32-unknown-unknown", os: "Browser", arch: "wasm32", ptr_bits: 32 })
+    v.push_back(Target { name: "none-x64", triple: "x86_64-unknown-none-elf", os: "None", arch: "x86_64", ptr_bits: 64 })
+    v.push_back(Target { name: "none-arm64", triple: "aarch64-unknown-none-elf", os: "None", arch: "aarch64", ptr_bits: 64 })
+    return v
+}
+
+// ---------------------------------------------------------------- types: indices into Compiler.types, 0 = no type.
+// Every type exists once, so two types are the same when their indices are.
+enum Kind { unit, boolean, int, float, pointer, reference, slice, text, record, choice, array, never, nothing, opt, error, union_of, pack, function, dynamic }
+
+struct Ty {
+    kind: Kind
+    items: Vector[usize]        // pack: its types; function: the parameters
+    bits: i32
+    sign: bool
+    elem: usize                 // the type inside; function: the result
+    n: i64                      // array: the length
+    name: Text                  // as it is written; function: the calling convention
+    shown: Text                 // for messages and keys
+    info: usize                 // record: StructInfo; union_of (variants, `T, !!E`): VarInfo
+    decl: usize                 // choice: the EnumDecl; dynamic: the TraitDecl
+}
+struct Field {
+    name: Text
+    ty: usize
+    is_mut: bool
+}
+struct StructInfo {
+    fields: Vector[Field]
+    ll_name: Text
+    sizing: bool                // its fields are being looked at
+    resolved: bool
+    decl: usize
+    subst: Subst
+    ll_idx: Vector[usize]       // the LLVM element of each field (packed structs carry explicit padding elements)
+    is_union: bool              // every field starts at offset 0
+    size: i64
+    align: i64
+}
+struct Case {
+    name: Text
+    payload: Vector[usize]
+    is_err: bool
+}
+struct VarInfo {
+    name: Text
+    ll_name: Text
+    cases: Vector[Case]
+    words: i64
+    is_err_union: bool
+    defined: bool
+    sizing: bool
+    soft: bool                  // the caller may leave the error unhandled (it then panics)
+    decl: usize
+    subst: Subst
+    pos: u32
+}
+struct Layout { size: i64  align: i64 }
+
+// type parameters and what they stand for
+struct Subst {
+    names: Vector[Text]
+    tys: Vector[usize]
+}
+for *mut s: Subst => {
+    func set(name: Text, ty: usize) {              // kept in the order of the names: symbols are made from them
+        for i, n in s.names { if n == name { s.tys.as_slice()[i] = ty; return } }
+        s.names.push_back(name)
+        s.tys.push_back(ty)
+        n := s.names.as_slice()
+        t := s.tys.as_slice()
+        mut i := n.len - 1
+        for i > 0 && n[i] < n[i - 1] {
+            x := n[i]
+            n[i] = n[i - 1]
+            n[i - 1] = x
+            y := t[i]
+            t[i] = t[i - 1]
+            t[i - 1] = y
+            i -= 1
+        }
+    }
+}
+for s: Subst => {
+    func get(name: Text) -> usize { for i, n in s.names { if n == name { return s.tys.as_slice()[i] } }; return 0 }
+    func copy() -> Subst {
+        mut r: Subst
+        for i, n in s.names { r.names.push_back(n); r.tys.push_back(s.tys.as_slice()[i]) }
+        return r
+    }
+}
+
+// a compile-time value
+variant Const {
+    Int (i64)
+    Float (f64)
+    Str (Text)
+    Bool (bool)
+}
+func truthy(c: Const) -> bool {
+    return match c {
+        Const::Int(i) then i != 0
+        Const::Float(f) then f != 0.0
+        Const::Str(s) then s.len > 0
+        Const::Bool(b) then b
+    }
+}
+
+// ---------------------------------------------------------------- declarations of one kind, by module
+// Two modules may declare the same name: `alpha::Point` and `beta::Point` are different declarations.
+//   "alpha::Point"   the one of module alpha (a qualifier may also be the tail of the module path: vector::Vector)
+//   "Point"          the only one with that name; when several modules declare it, the one of the module being compiled,
+//                    then the runtime's; otherwise the name is ambiguous
+// `#name` declarations are private to their file, so two files of one module may each have their own.
+struct Decl {
+    key: Text
+    name: Text
+    module_name: Text
+    file: str
+    id: usize                   // in the Ast
+}
+struct DeclTable {
+    other_names: OtherNames     // of modules
+    all: Vector[Decl]
+    by_name: Lists              // name -> indices into `all`
+}
+// `module core::vector, vector`: one module with two names. The first is the one that declarations carry, error messages show
+// and symbols are made of; the others lead to it.
+type OtherNames = core::map::HashMap[Text, Text]
+func main_name(names: &OtherNames, m: Text) -> Text {
+    if m.len == 0 { return m }
+    x := names.get(m)
+    return if x then *x else m
+}
+// the module that `q` is the tail of another name of (b for `module x, a::b`), "" when there is none
+func tail_name(names: &OtherNames, q: Text) -> Text {
+    if q.len == 0 { return "" }
+    mut best: Text = ""
+    mut of_: Text = ""
+    for x in names.entries() { n := *x.key; if n.ends_with("::$(q)") && (of_.len == 0 || n < best) { best = n; of_ = *x.value } }
+    return of_
+}
+func module_matches(m: Text, q: Text) -> bool { return m == q || m.ends_with("::$(q)") || m.starts_with("$(q)::") }     // core::vector ~ vector, core
+
+for d: Decl => {
+    func qualified() -> Text { return if d.module_name.len == 0 || d.module_name == "grt" then d.name else "$(d.module_name)::$(d.name)" }
+}
+func decl_key(name: Text, module_name: Text, file: str) -> Text {
+    k: Text = if module_name.len == 0 then name else "$(module_name)::$(name)"
+    return if name.starts_with("#") then "$(k)@$(file)" else k
+}
+for *mut t: DeclTable => {
+    // a second declaration with the same module, name (and file for #) replaces the first
+    func add(name: Text, module_name: Text, file: str, id: usize) {
+        d := Decl { key: decl_key(name, module_name, file), name: name, module_name: module_name, file: file, id: id }
+        same := t.by_name.get(name)
+        if same { for i in same { if t.all.as_slice()[i].key == d.key { t.all.as_slice()[i] = d; return } } }
+        t.all.push_back(d)
+        add_to(&t.by_name, name, t.all.len() - 1)
+    }
+}
+for t: DeclTable => {
+    // the declaration `path` means in (module_name, file), 0 when there is none. Several that fit equally well: `clash`
+    // gets their names and the first one is returned.
+    func resolve(path: Text, module_name: Text, file: str, clash: &Vector[Text]) -> usize {
+        n := norm_mod(path)
+        name := last_name(n)
+        mut qual := main_name(&t.other_names, all_but_last(n))
+        same := t.by_name.get(name) else { return 0 }
+        ds := t.all.as_slice()
+        if qual.len > 0 && qual != "main" {
+            mut fits := false
+            for i in same { if module_matches(ds[i].module_name, qual) { fits = true; break } }
+            if !fits { x := tail_name(&t.other_names, qual); if x.len > 0 { qual = x } }
+        }
+        if same.len() == 1 {                       // a module qualifier must still name its module
+            d := &ds[same.as_slice()[0]]
+            if qual.len > 0 && !module_matches(d.module_name, qual) && !(d.module_name.len == 0 && qual == "main") { return 0 }
+            return d.id
+        }
+        mut left: Vector[usize]
+        for i in same { if qual.len > 0 && ds[i].module_name == qual { return ds[i].id } }
+        if qual.len > 0 { for i in same { if module_matches(ds[i].module_name, qual) { left.push_back(i) } } }
+        if left.len() == 1 { return ds[left.as_slice()[0]].id }
+        if left.len() == 0 { for i in same { left.push_back(i) } }
+        private := name.starts_with("#")
+        if private { for i in left { if ds[i].file == file { return ds[i].id } } }
+        if !private { for i in left { if ds[i].module_name == module_name { return ds[i].id } } }
+        for i in left { if ds[i].module_name == "grt" { return ds[i].id } }
+        for i in left { d := &ds[i]; clash.push_back(d.qualified()) }
+        return ds[left.as_slice()[0]].id
+    }
+    func has(path: Text, module_name: Text, file: str) -> bool { mut clash: Vector[Text]; return t.resolve(path, module_name, file, &clash) != 0 }
+    // the name to show and mangle: the plain name, or module::name when another module declares the same name
+    func display(name: Text, module_name: Text) -> Text {
+        same := t.by_name.get(name) else { return name }
+        return if same.len() > 1 && module_name.len > 0 then "$(module_name)::$(name)" else name
+    }
+    // indices into `all`, in the order of the keys
+    func sorted() -> Vector[usize] {
+        mut keys: Vector[Text]
+        mut at := core::map::HashMap[Text, usize]::new()
+        for i in 0..t.all.len() { k := t.all.as_slice()[i].key; keys.push_back(k); at.insert(k, i) }
+        core::sort::sort(keys.as_slice())
+        mut r: Vector[usize]
+        for k in keys { i := at.get(k) else { continue }; r.push_back(*i) }
+        return r
+    }
+}
+
+// ---------------------------------------------------------------- the compiler's state
+struct Compiler {
+    tg: Target
+    std_dir: str
+    include_dirs: Vector[str]
+    ast: Ast
+    // declarations
+    funcs: Lists                // functions by simple name
+    methods: Lists              // functions with a receiver, by name
+    traits: Lists
+    structs: DeclTable
+    enums: DeclTable
+    variants: DeclTable
+    aliases: DeclTable
+    consts: DeclTable
+    // files and modules
+    units: Vector[Unit]
+    loaded: core::map::HashSet[Text]
+    file_modules: Names         // canonical path -> the modules it declares
+    module_imports: Names       // module ("" = main) -> the modules it may name
+    user_modules: core::map::HashSet[Text]
+    other_names: OtherNames     // another name of a module -> the module, as the program sees it
+    std_names: OtherNames       // the same for the std alone: a module of the program goes before another name of a std module
+    pending: Vector[Import]
+    skipped_std: Vector[str]
+    listings: core::map::HashMap[Text, Vector[str]]
+    here: str                   // the working directory
+    // types
+    types: Table[Ty]
+    type_keys: core::map::HashMap[Text, usize]
+    struct_infos: Table[StructInfo]
+    var_infos: Table[VarInfo]
+    type_defs: Vector[Text]
+    var_count: usize
+    alias_depth: i32
+    ct_depth: i32               // constants that are defined by constants that are ...
+    ct_ints: core::map::HashMap[Text, i64]     // the variables of `const for`
+    t_void: usize
+    t_bool: usize
+    t_never: usize
+    t_none: usize
+    t_i32: usize
+    t_u8: usize
+    t_u16: usize
+    t_u32: usize
+    t_i64: usize
+    t_f64: usize
+    t_usize: usize
+    t_isize: usize
+    t_char: usize
+    t_str: usize                // `str`: UTF-16 on Windows, UTF-8 elsewhere
+    t_str8: usize
+    t_str16: usize
+    // the code being compiled
+    cur_module: Text
+    cur_file: str
+    line_hint: u32
+    diags: Vector[Diag]
+    // ---- code generation (gen.gw)
+    failed: bool                // an error happened: nothing is generated until it is taken care of
+    bad: Diag
+    cur: usize                  // the function being compiled (in `fns`), 0 = none
+    fns: Table[FnState]
+    locals: Table[Local]
+    groups: Table[BindGroup]
+    globals_out: Buf
+    funcs_out: Buf
+    decls_out: Buf
+    thunks_out: Buf
+    str_count: usize
+    queue: Vector[FuncInst]
+    queue_at: usize
+    emitted: core::map::HashSet[Text]
+    declared: core::map::HashSet[Text]
+    intrinsics: Vector[Text]
+    imports: Vector[ImportSym]
+    global_places: core::map::HashMap[Text, Place]
+    thunks: core::map::HashMap[Text, Text]
+    // about values, by name; emptied for each function
+    wrap_inner: core::map::HashMap[Text, Val]      // a counted value wrapped into a type that is not counted
+    view_inner: core::map::HashMap[Text, Val]      // a value seen as a slice or pointer
+    views: core::map::HashMap[Text, usize]         // a value that looks into a local
+    dyn_sources: core::map::HashMap[Text, usize]   // a dyn box -> the type of the value put into it
+    cur_sym: Text                                  // the function being compiled
+    calls_of: Names                                // a function -> those that it uses
+    global_uses: Vector[GlobalUse]
+    thread_roots: Vector[ThreadRoot]
+    any_guarded: bool                              // something is marked __UNSAFE
+    dyn_vtables: core::map::HashMap[Text, Text]    // "<type>|<trait>" -> the vtable global
+    dyn_count: usize
+    temp_drops: Vector[TempDrop]
+    drop_cache: core::map::HashMap[usize, usize]   // type -> its drop(), 0 = none
+    drop_subst: core::map::HashMap[usize, Subst]
+    glue_cache: core::map::HashMap[usize, i32]
+    counted_cache: core::map::HashMap[usize, i32]
+    bare_str_cache: core::map::HashMap[usize, bool]
+    mut_cache: core::map::HashMap[usize, bool]
+    write_cache: core::map::HashMap[Text, bool]    // "<function>:<parameter>" -> does it change what the parameter looks at?
+    write_name: Text            // the parameter that writes_through() looks at, and the struct behind it
+    write_type: Text
+    fixed_refs: core::map::HashMap[Text, Text]     // reference value -> the variable without `mut` that it looks at
+    first_at: core::map::HashMap[Text, Text]       // a type, constant or global -> where it was defined first
+    asking: core::map::HashSet[Text]               // a trait that is being looked up does not help to have itself
+    name_uses: core::map::HashMap[usize, Vector[Text]]
+    ret_types: core::map::HashMap[Text, usize]
+    stack_place: usize          // a view of an unnamed value of this function
+    vis: Vector[VisState]       // defaults are compiled where they are used, but see what their declaration sees
+    typeof_scopes: Vector[Subst]                   // receiver / parameter types of the signature being resolved
+    borrowing: bool             // the argument being compiled is only looked at by the callee
+    strict_interp: bool
+    pending_recv: usize
+    pending_csub: Consts
+    // views that got old (views.gw)
+    source_lists: Table[SourceList]
+    view_changes: Table[Change]
+    held: Vector[Held]
+    call_ids: core::map::HashMap[usize, usize]     // a call -> the function that it called
+    done_call: usize
+    rewriting: usize            // the local that is being assigned to: naming it is no use
+    view_types: core::map::HashMap[usize, bool]
+    gives_cache: core::map::HashMap[Text, PathList]
+    changes_cache: core::map::HashMap[Text, PathList]
+    summary_ids: core::map::HashMap[Text, usize]
+    summaries: Table[Summary]
+    std_moves_cache: core::map::HashMap[usize, bool]
+    call_site_pos: u32
+    call_site_file: str
+    no_checks: bool             // --unchecked
+    check_all: bool
+    debug: bool
+    dbg: DebugState
+    // ---- for tools (tools.gw)
+    rec: Recorder
+    keep_going: bool            // go on after errors
+    whole_std: bool             // every file of the standard library is looked at completely (without the Win32 bindings)
+    aside: i32                  // > 0: code that is only looked at (the branch that a `const if` does not take): nothing is asked for
+    bound_file: str             // the file of the trait that method_of_bounds() found last
+    trying: bool                // generic code is being tried out
+    second_try: bool            // ... with other types for its type variables
+    guessed: bool               // the function that is tried out decides something at compile time, maybe by its type variables
+    certain: Vector[u32]        // where errors are that no type variable can do anything about
+    entry_file: Text
+    only_file: Text             // look at the functions of this file only (while typing)
+    focus: Text                 // the file being edited
+    focus_name: str
+    overlay: core::map::HashMap[Text, Text]        // canonical path -> the text in the editor
+    compiled: core::map::HashSet[usize]
+    stand_ins: core::map::HashMap[usize, Vector[usize]]          // -> the traits it is asked to have
+}
+func diag(file: str, pos: u32, msg: str, hint: str = "") -> Diag { return Diag { file: file, pos: pos, msg: msg, hint: hint, .. } }
+
+func new_compiler(tg: Target, std_dir: str) -> Compiler {
+    mut c := Compiler { tg: tg, std_dir: std_dir, ast: new_ast(), here: os::cwd() else "", .. }
+    c.types.push(Ty { .. })
+    c.struct_infos.push(StructInfo { .. })
+    c.var_infos.push(VarInfo { .. })
+    c.t_void = c.prim(Kind::unit, 0, false, "void")
+    c.t_bool = c.prim(Kind::boolean, 1, false, "bool")
+    c.t_never = c.prim(Kind::never, 0, false, "never")
+    c.t_none = c.prim(Kind::nothing, 0, false, "none")
+    c.t_i32 = c.int_ty(32, true)
+    c.t_u8 = c.int_ty(8, false)
+    c.t_i64 = c.int_ty(64, true)
+    c.t_u32 = c.int_ty(32, false)
+    c.t_usize = c.int_ty(c.tg.ptr_bits, false)
+    c.t_isize = c.int_ty(c.tg.ptr_bits, true)
+    c.t_f64 = c.float_ty(64)
+    c.t_u16 = c.int_ty(16, false)
+    c.t_str8 = c.str_ty(c.t_u8)
+    c.t_str16 = c.str_ty(c.t_u16)
+    c.t_str = if c.tg.wide_text() then c.t_str16 else c.t_str8
+    c.t_char = c.prim(Kind::int, 32, false, "char")
+    c.fns.push(FnState { .. })
+    c.groups.push(BindGroup { .. })
+    c.source_lists.push(SourceList { .. })
+    c.view_changes.push(Change { .. })
+    c.summaries.push(Summary { .. })
+    c.locals.push(Local { .. })
+    c.stack_place = c.locals.push(Local { .. })
+    return c
+}
+
+for *mut c: Compiler => {
+    // ---- making types
+    func known(key: Text) -> usize { r := c.type_keys.get(key) else { return 0 }; return *r }
+    func add_ty(key: Text, t: Ty) -> usize {
+        i := c.types.push(t)
+        c.type_keys.insert(key, i)
+        return i
+    }
+    func prim(kind: Kind, bits: i32, sign: bool, name: Text) -> usize {
+        k := c.known(name)
+        if k != 0 { return k }
+        return c.add_ty(name, Ty { kind: kind, bits: bits, sign: sign, name: name, shown: name, .. })
+    }
+    func int_ty(bits: i32, sign: bool) -> usize { return c.prim(Kind::int, bits, sign, "$(if sign then "i" else "u")$(bits)") }
+    func float_ty(bits: i32) -> usize { return c.prim(Kind::float, bits, true, "f$(bits)") }
+    func wrap(kind: Kind, elem: usize, shown: Text) -> usize {
+        k := c.known(shown)
+        if k != 0 { return k }
+        return c.add_ty(shown, Ty { kind: kind, elem: elem, shown: shown, .. })
+    }
+    func ptr_to(e: usize) -> usize { return c.wrap(Kind::pointer, e, "ptr[$(c.show(e))]") }
+    func ref_to(e: usize) -> usize { return c.wrap(Kind::reference, e, "&$(c.show(e))") }
+    func slice_of(e: usize) -> usize { return c.wrap(Kind::slice, e, "[]$(c.show(e))") }
+    func opt_of(e: usize) -> usize { return c.wrap(Kind::opt, e, "?$(c.show(e))") }
+    func err_of(e: usize) -> usize { return c.wrap(Kind::error, e, "!!$(c.show(e))") }
+    func array_of(e: usize, n: i64) -> usize {
+        r := c.wrap(Kind::array, e, "[$(n)]$(c.show(e))")
+        *mut c.types.at(r).n = n
+        return r
+    }
+    func str_ty(unit: usize) -> usize {
+        key: Text = "str#$(c.show(unit))"
+        k := c.known(key)
+        if k != 0 { return k }
+        name: Text = if unit == c.default_unit() then "str" else "str[$(c.show(unit))]"
+        return c.add_ty(key, Ty { kind: Kind::text, elem: unit, name: name, shown: name, .. })
+    }
+    func list_text(items: &Vector[usize]) -> Text {
+        mut s: Text = ""
+        for i, t in items { s = if i == 0 then c.show(t) else "$(s), $(c.show(t))" }
+        return s
+    }
+    func pack_of(items: Vector[usize]) -> usize {
+        mut key: Text = "pack#"
+        for t in items { key = "$(key)$(c.show(t));" }
+        k := c.known(key)
+        if k != 0 { return k }
+        shown := c.list_text(&items)
+        return c.add_ty(key, Ty { kind: Kind::pack, items: items, shown: shown, .. })
+    }
+    func fn_ty(params: Vector[usize], ret: usize, conv: Text) -> usize {
+        cc: Text = if conv == "cdecl" then "" else conv
+        mut shown: Text = "$(cc)$(if cc.len > 0 then " " else "")func($(c.list_text(&params)))"
+        if ret != c.t_void { shown = "$(shown) -> $(c.show(ret))" }
+        key: Text = "F:$(shown)"
+        k := c.known(key)
+        if k != 0 { return k }
+        return c.add_ty(key, Ty { kind: Kind::function, items: params, elem: ret, name: cc, shown: shown, .. })
+    }
+    // dyn Trait: one type per trait declaration
+    func dyn_of(tr: usize, written: Text) -> usize {
+        d := c.ast.traits.at(tr)
+        key: Text = "dyn:$(d.module_name)::$(d.name)"
+        k := c.known(key)
+        if k != 0 { return k }
+        name := if written.len == 0 then d.name else written
+        return c.add_ty(key, Ty { kind: Kind::dynamic, decl: tr, name: name, shown: "dyn $(name)", .. })
+    }
+    func enum_ty(id: usize) -> usize {
+        d := c.ast.enums.at(id)
+        key: Text = "E:$(decl_key(d.name, d.module_name, d.file))"
+        k := c.known(key)
+        if k != 0 { return k }
+        name := c.enums.display(d.name, d.module_name)
+        return c.add_ty(key, Ty { kind: Kind::choice, decl: id, name: name, shown: name, .. })
+    }
+    // the type arguments of a generic struct or variant: given, else the default; the text goes to `key`
+    func struct_inst(id: usize, given: &Vector[usize], pos: u32, file: str) -> usize, !!Diag {
+        d := c.ast.structs.at(id)
+        mut args: Vector[usize]
+        for a in given { t := c.types.at(a); if t.kind == Kind::pack { for x in t.items { args.push_back(x) } } else { args.push_back(a) } }
+        mut sub: Subst
+        mut key: Text = ""
+        if d.generics.len() > 0 {
+            key = "["
+            for i, g in d.generics {
+                if i > 0 { key = "$(key), " }
+                if g.variadic {
+                    mut rest: Vector[usize]
+                    for k in i..args.len() { rest.push_back(args.as_slice()[k]) }
+                    pk := c.pack_of(rest)
+                    sub.set(g.name, pk)
+                    key = "$(key)$(c.show(pk))"
+                    break
+                }
+                mut a: usize = if i < args.len() then args.as_slice()[i] else 0
+                if a == 0 {
+                    if g.default_type == 0 { return !!Error(diag(file, pos, "missing type argument for $(d.name)")) }
+                    none_: Subst := Subst { .. }
+                    a = c.resolve_type(g.default_type, &none_, d.module_name, file) else { return !!Error(err) }
+                }
+                sub.set(g.name, a)
+                key = "$(key)$(c.show(a))"
+            }
+            key = "$(key)]"
+            c.check_bounds(&d.generics, &sub, d.module_name, if d.file.len == 0 then file else d.file, file, pos, "struct '$(d.name)'") else { return !!Error(err) }
+        }
+        name: Text = "$(c.structs.display(d.name, d.module_name))$(key)"
+        full: Text = "S:$(decl_key(d.name, d.module_name, d.file))$(key)"
+        k := c.known(full)
+        if k != 0 { return k }
+        si := c.struct_infos.push(StructInfo { decl: id, subst: sub, ll_name: "%\"S.$(name)\"", align: 1, .. })
+        return c.add_ty(full, Ty { kind: Kind::record, name: name, shown: name, info: si, .. })
+    }
+    func variant_inst(id: usize, args: &Vector[usize], pos: u32, file: str) -> usize, !!Diag {
+        d := c.ast.variants.at(id)
+        mut sub: Subst
+        mut key: Text = ""
+        if d.generics.len() > 0 {
+            key = "["
+            for i, g in d.generics {
+                mut a: usize = if i < args.len() then args.as_slice()[i] else 0
+                if a == 0 {
+                    if g.default_type == 0 { return !!Error(diag(file, pos, "missing type argument '$(g.name)' for variant $(d.name)", "write it as $(d.name)[...]")) }
+                    none_: Subst := Subst { .. }
+                    a = c.resolve_type(g.default_type, &none_, d.module_name, file) else { return !!Error(err) }
+                }
+                sub.set(g.name, a)
+                key = "$(key)$(if i > 0 then ", " else "")$(c.show(a))"
+            }
+            key = "$(key)]"
+        }
+        name: Text = "$(c.variants.display(d.name, d.module_name))$(key)"
+        full: Text = "V:$(decl_key(d.name, d.module_name, d.file))$(key)"
+        k := c.known(full)
+        if k != 0 { return k }
+        vi := c.var_infos.push(VarInfo { name: name, decl: id, subst: sub, pos: pos, words: 1, .. })
+        return c.add_ty(full, Ty { kind: Kind::union_of, name: name, shown: name, info: vi, .. })
+    }
+
+    // ---- layout
+    func llvm(t: usize) -> Text, !!Diag {
+        y := c.types.at(t)
+        p := c.tg.ptr_bits
+        match y.kind {
+            .unit, .never then return "void"
+            .boolean then return "i1"
+            .int then return "i$(y.bits)"
+            .float then return if y.bits == 32 then "float" else if y.bits == 64 then "double" else "fp128"
+            .pointer, .reference, .function then return "ptr"
+            .slice then return "{ ptr, i$(p) }"
+            .dynamic then return "{ ptr, ptr }"                    // the value (on the heap), its vtable
+            .text then return "{ ptr, i$(p), ptr }"                // data, length, owner (null: not counted)
+            .choice then return "i32"
+            .nothing then return "{ i1, i8 }"
+            .opt then { e := c.llvm(y.elem) else { return !!Error(err) }; return "{ i1, $(e) }" }
+            .error then { e := c.llvm(y.elem) else { return !!Error(err) }; return e }
+            .array then { e := c.llvm(y.elem) else { return !!Error(err) }; return "[$(y.n) x $(e)]" }
+            .pack then {
+                mut s: Text = "{ "
+                for i, x in y.items { e := c.llvm(x) else { return !!Error(err) }; s = "$(s)$(if i > 0 then ", " else "")$(e)" }
+                return "$(s)$(if y.items.len() == 0 then "i8 }" else " }")"
+            }
+            .record then { c.define_struct(t) else { return !!Error(err) }; return c.struct_infos.at(y.info).ll_name }
+            .union_of then { c.define_variant(t) else { return !!Error(err) }; return c.var_infos.at(y.info).ll_name }
+        }
+        return "void"
+    }
+    // size and alignment in memory, as the target's C compiler (and LLVM) lays a type out
+    func layout(t: usize) -> Layout, !!Diag {
+        y := c.types.at(t)
+        p := c.tg.ptr_bits as i64 / 8
+        eight: i64 = if c.tg.arch == "x86" && c.tg.os != "Windows" then 4 else 8          // i64 and f64 are 4-aligned on i386 Linux
+        match y.kind {
+            .unit, .never then return Layout { size: 0, align: 1 }
+            .boolean then return Layout { size: 1, align: 1 }
+            .int then {
+                s := (y.bits as i64 + 7) / 8
+                if s <= 1 { return Layout { size: 1, align: 1 } }
+                if s <= 2 { return Layout { size: 2, align: 2 } }
+                if s <= 4 { return Layout { size: 4, align: 4 } }
+                if s <= 8 { return Layout { size: 8, align: eight } }
+                return Layout { size: round_up(s, 16), align: if c.tg.arch == "arm" then 8 else 16 }
+            }
+            .float then return if y.bits == 32 then Layout { size: 4, align: 4 } else if y.bits == 64 then Layout { size: 8, align: eight } else Layout { size: 16, align: 16 }
+            .pointer, .reference, .function then return Layout { size: p, align: p }
+            .slice, .dynamic then return Layout { size: 2 * p, align: p }
+            .text then return Layout { size: 3 * p, align: p }
+            .choice then return Layout { size: 4, align: 4 }
+            .nothing then return Layout { size: 2, align: 1 }
+            .opt then { mut parts: Vector[usize]; parts.push_back(c.t_bool); parts.push_back(y.elem); r := c.layout_of(&parts) else { return !!Error(err) }; return r }
+            .error then { r := c.layout(y.elem) else { return !!Error(err) }; return r }
+            .array then { l := c.layout(y.elem) else { return !!Error(err) }; return Layout { size: l.size * y.n, align: l.align } }
+            .pack then { r := c.layout_of(&y.items) else { return !!Error(err) }; return r }
+            .record then { c.define_struct(t) else { return !!Error(err) }; s := c.struct_infos.at(y.info); return Layout { size: s.size, align: s.align } }
+            .union_of then {
+                c.define_variant(t) else { return !!Error(err) }
+                a: i64 = if eight > 4 then eight else 4
+                return Layout { size: round_up(round_up(4, eight) + 8 * c.var_infos.at(y.info).words, a), align: a }
+            }
+        }
+        return Layout { size: p, align: p }
+    }
+    func layout_of(parts: &Vector[usize]) -> Layout, !!Diag {
+        mut off: i64 = 0
+        mut align: i64 = 1
+        for x in parts { l := c.layout(x) else { return !!Error(err) }; off = round_up(off, l.align) + l.size; align = larger(align, l.align) }
+        return Layout { size: round_up(off, align), align: align }
+    }
+    // not less than the size in bytes: how much room the values of a variant need
+    func size_bound(t: usize) -> i64, !!Diag {
+        y := c.types.at(t)
+        p := c.tg.ptr_bits as i64 / 8
+        match y.kind {
+            .unit, .never, .nothing then return 0
+            .boolean then return 1
+            .int then return (y.bits as i64 + 7) / 8
+            .float then return y.bits as i64 / 8
+            .pointer, .reference, .function then return p
+            .slice, .dynamic then return 2 * p
+            .text then return 3 * p
+            .choice then return 4
+            .array then { s := c.size_bound(y.elem) else { return !!Error(err) }; return y.n * round_up(s, 8) }
+            .opt then { s := c.size_bound(y.elem) else { return !!Error(err) }; return 8 + round_up(s, 8) }
+            .error then { s := c.size_bound(y.elem) else { return !!Error(err) }; return s }
+            .union_of then { c.define_variant(t) else { return !!Error(err) }; return 8 + 8 * c.var_infos.at(y.info).words }
+            .record then {
+                c.define_struct(t) else { return !!Error(err) }
+                mut n: i64 = 0
+                for f in c.struct_infos.at(y.info).fields { s := c.size_bound(f.ty) else { return !!Error(err) }; n += round_up(s, 8) }
+                return n
+            }
+            .pack then { mut n: i64 = 0; for x in y.items { s := c.size_bound(x) else { return !!Error(err) }; n += round_up(s, 8) }; return n }
+        }
+        return 8
+    }
+    func define_variant(t: usize) -> !!Diag {
+        vi := c.var_infos.at(c.types.at(t).info)
+        if vi.defined { return }
+        if vi.sizing { return !!Error(diag(if vi.decl != 0 then c.ast.variants.at(vi.decl).file else "?", vi.pos, "variant '$(vi.name)' contains itself without indirection", "store the recursive part behind a pointer: ptr[$(vi.name)]")) }
+        *mut vi.sizing = true
+        if vi.decl != 0 {
+            d := c.ast.variants.at(vi.decl)
+            for vc in d.cases {
+                mut k := Case { name: vc.name, is_err: vc.is_error, .. }
+                for pt in vc.payload { x := c.resolve_type(pt, &vi.subst, d.module_name, d.file) else { return !!Error(err) }; k.payload.push_back(x) }
+                vi.cases.push_back(k)
+            }
+        }
+        mut words: i64 = 1
+        for k in vi.cases {
+            mut n: i64 = 0
+            for x in k.payload { s := c.size_bound(x) else { return !!Error(err) }; n += round_up(s, 8) }
+            words = larger(words, n / 8)
+        }
+        *mut vi.words = words
+        *mut vi.sizing = false
+        *mut vi.defined = true
+        *mut vi.ll_name = "%\"gw.var.$(c.var_count)\""
+        c.var_count += 1
+        c.type_defs.push_back("$(vi.ll_name) = type { i32, [$(words) x i64] }")
+    }
+    func define_struct(t: usize) -> !!Diag {
+        si := c.struct_infos.at(c.types.at(t).info)
+        if si.sizing {
+            d := c.ast.structs.at(si.decl)
+            return !!Error(diag(d.file, d.pos, "struct '$(d.name)' contains itself, so it would never end", "store the inner one in a Vector[$(d.name)] or behind a pointer: ptr[$(d.name)]"))
+        }
+        if si.resolved { return }
+        *mut si.resolved = true
+        *mut si.sizing = true
+        c.define_fields(si) else {                 // nobody may use half a struct: the next use reports it again
+            nothing: Vector[Field]
+            no_index: Vector[usize]
+            *mut si.resolved = false
+            *mut si.fields = nothing
+            *mut si.ll_idx = no_index
+            *mut si.sizing = false
+            return !!Error(err)
+        }
+        *mut si.sizing = false
+    }
+    func define_fields(si: &StructInfo) -> !!Diag {
+        d := c.ast.structs.at(si.decl)
+        for f in d.fields {
+            ft := c.resolve_type(f.ty, &si.subst, d.module_name, d.file) else { return !!Error(err) }
+            si.fields.push_back(Field { name: f.name, ty: ft, is_mut: f.is_mut })
+        }
+        for x in d.ct_fors { c.generated_fields(si, d, x) else { return !!Error(err) } }
+        // C layout: natural, packed (__PACK[n]: explicit padding in an LLVM packed struct) or a union (everything at offset
+        // 0; the LLVM type only provides the size and alignment)
+        pack := d.pack as i64
+        *mut si.is_union = d.is_union
+        mut lays: Vector[Layout]
+        mut lls: Vector[Text]
+        if !d.is_union && pack == 0 {              // (the order in which the parts are defined is that of the C++ compiler)
+            for f in si.fields { x := c.llvm(f.ty) else { return !!Error(err) }; lls.push_back(x); l := c.layout(f.ty) else { return !!Error(err) }; lays.push_back(l) }
+        } else {
+            for f in si.fields { l := c.layout(f.ty) else { return !!Error(err) }; lays.push_back(l); if !d.is_union { x := c.llvm(f.ty) else { return !!Error(err) }; lls.push_back(x) } }
+        }
+        mut body: Text = ""
+        mut off: i64 = 0
+        mut align: i64 = 1
+        if d.is_union {
+            mut best: usize = 0
+            mut best_align: i64 = 0
+            for i, l in lays {
+                off = larger(off, l.size)
+                align = larger(align, if pack > 0 && pack < l.align then pack else l.align)
+                if l.align > best_align { best_align = l.align; best = i }
+                si.ll_idx.push_back(0)
+            }
+            *mut si.size = round_up(off, align)
+            if lays.len() == 0 { body = "{}" }
+            else if pack == 0 || pack >= best_align {
+                rest := si.size - lays.as_slice()[best].size
+                x := c.llvm(si.fields.as_slice()[best].ty) else { return !!Error(err) }
+                body = if rest > 0 then "{ $(x), [$(rest) x i8] }" else "{ $(x) }"
+            } else { body = "{ [$(si.size / align) x i$(align * 8)] }" }
+        } else if pack > 0 {
+            mut idx: usize = 0
+            for i, l in lays {
+                a := if pack < l.align then pack else l.align
+                at := round_up(off, a)
+                if at > off { body = "$(body)$(comma(body))[$(at - off) x i8]"; idx += 1 }
+                body = "$(body)$(comma(body))$(lls.as_slice()[i])"
+                si.ll_idx.push_back(idx)
+                idx += 1
+                off = at + l.size
+                align = larger(align, a)
+            }
+            *mut si.size = round_up(off, align)
+            if si.size > off { body = "$(body)$(comma(body))[$(si.size - off) x i8]" }
+            body = "<{ $(body) }>"
+        } else {
+            for i, l in lays {
+                body = "$(body)$(if i > 0 then ", " else "")$(lls.as_slice()[i])"
+                si.ll_idx.push_back(i)
+                off = round_up(off, l.align) + l.size
+                align = larger(align, l.align)
+            }
+            *mut si.size = round_up(off, align)
+            body = "{ $(body) }"
+        }
+        *mut si.align = align
+        c.type_defs.push_back("$(si.ll_name) = type $(body)")
+    }
+    // the fields of a `const for` in a struct
+    // a `const for` may run inside another one with the same counter name (a type made in its body): the outer one comes back
+    func counter(name: Text) -> ?i64 { n := c.ct_ints.get(name) else { return none }; return *n }
+    func counter_back(name: Text, old: ?i64) { match old { none then { c.ct_ints.remove(name) }
+        n then { c.ct_ints.insert(name, n) } } }
+    func generated_fields(si: &StructInfo, d: &StructDecl, x: usize) -> !!Diag {
+        name := c.ast.ct(x).idx
+        old := c.counter(name)
+        c.generate_fields(si, d, x) else { c.counter_back(name, old); return !!Error(err) }
+        c.counter_back(name, old)
+    }
+    func generate_fields(si: &StructInfo, d: &StructDecl, x: usize) -> !!Diag {
+        f := c.ast.ct(x)
+        mut pack: usize = 0
+        if f.pack.len > 0 {
+            pack = si.subst.get(f.pack)
+            if pack == 0 || c.types.at(pack).kind != Kind::pack { return !!Error(diag(d.file, f.pos, "'$(f.pack)' is not a variadic type parameter")) }
+        }
+        st := c.ceval(f.start, d.file) else { return !!Error(err) }
+        first := int_of(st)
+        mut i := first
+        for true {
+            if pack != 0 && (i - first) as usize >= c.types.at(pack).items.len() { break }
+            c.ct_ints.insert(f.idx, i)
+            if pack == 0 {
+                v := c.ceval(f.cond, d.file) else { return !!Error(err) }
+                go := v else { return !!Error(diag(d.file, f.pos, "const-for condition must be a compile-time constant")) }
+                if !truthy(go) { break }
+            }
+            mut sub := si.subst.copy()
+            if pack != 0 { sub.set(f.ty_var, c.types.at(pack).items.as_slice()[(i - first) as usize]) }
+            mut name := c.ct_string(f.name_tmpl, d.file) else { return !!Error(err) }
+            if name.starts_with(".") { name = cut(name, 1, name.len) }
+            ft := c.resolve_type(f.field_type, &sub, d.module_name, d.file) else { return !!Error(err) }
+            si.fields.push_back(Field { name: name, ty: ft, is_mut: true })
+            if i - first > 4096 { break }
+            i += 1
+        }
+    }
+}
+for c: Compiler => {
+    func show(t: usize) -> Text { return c.types.at(t).shown }
+    func default_unit() -> usize { return if c.tg.wide_text() then c.t_u16 else c.t_u8 }
+}
+func round_up(n: i64, a: i64) -> i64 { return (n + a - 1) / a * a }
+func larger(a: i64, b: i64) -> i64 { return if a > b then a else b }
+func comma(s: Text) -> Text { return if s.len == 0 then "" else ", " }
+func int_of(v: ?Const) -> i64 {
+    x := v else { return 0 }
+    return match x { Const::Int(i) then i
+        default then 0 }
+}

@@ -1,4 +1,10 @@
-module std::core
-module core
-
+module std::core, core
 //@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+
+/*
+
+    For anybody wondering:
+        Yes, this also means all of std::core::* aka core::* is included as-well.
+
+*/

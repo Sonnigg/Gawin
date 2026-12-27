@@ -1,0 +1,10 @@
+// error: 'v' may have been moved on some paths
+import core::vector
+func eat(v: core::vector::Vector[i32]) { }
+func main() {
+    mut v: core::vector::Vector[i32]
+    for i in 0..3 {
+        if i == 1 { eat(v); continue }
+        println(v.len())
+    }
+}

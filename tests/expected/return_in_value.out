@@ -1,0 +1,9 @@
+drop 1
+after
+8
+drop 1
+5
+zero a b many 3
+drop 10
+end
+drop 11

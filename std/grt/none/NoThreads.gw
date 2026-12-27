@@ -1,0 +1,10 @@
+module grt
+//@GRT-GW
+// Bare metal: one thread. A kernel that switches between tasks does it itself.
+func sys_threads_begin(main: ptr[ThreadState]) -> bool { return false }
+func sys_state() -> ptr[ThreadState] { return &main_state as ptr[ThreadState] }
+func sys_thread(st: ptr[ThreadState]) -> bool { return false }
+func sys_join(st: ptr[ThreadState]) { }
+func sys_wait(p: ptr[u32], v: u32) { panic("nothing can end this wait: there is only one thread", 0) }
+func sys_wake(p: ptr[u32], all: bool) { }
+func sys_cores() -> usize { return 1 }

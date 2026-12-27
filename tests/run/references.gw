@@ -1,0 +1,58 @@
+// changing things through references: always marked with *mut
+import core::vector
+import core::map
+struct Point { x: i32  y: i32 }
+struct Shape { at: Point  name: str  sizes: [3]i32 }
+for p: Point => { func sum() -> i32 { return p.x + p.y } }                    // only reads: works on everything
+for mut p: Point => { func bump() { p.x += 1 } }                              // changes it: on a `mut` value
+for *mut p: Point => { func shift(n: i32) { p.x += n; p.y += n; p.bump() } }  // changes it: also through a reference
+for s: Shape => { func origin() -> &Point { return &s.at } }
+
+func poke(p: &Point) { *mut p.x = 20 }
+func through(p: &Point) { q := p; poke(q) }
+func count(n: &i32) { *mut n += 1 }
+func fill(v: &core::vector::Vector[str], m: &core::map::HashMap[str, i32]) { v.push_back("a"); m.insert("a", 1) }
+func look(p: &Point) -> i32 { return p.x + p.sum() }
+func first(a: &Point, b: &Point) -> &Point { return if a.x < b.x then a else b }
+
+func main() {
+    fixed := Point { x: 1, y: 2 }
+    println(look(&fixed), " ", (&fixed).sum())                                // reading needs no `mut`
+    mut p := Point { x: 1, y: 2 }
+    r := &p
+    poke(&p)
+    println(p)
+    through(r)
+    r.shift(5)
+    *mut r.y -= 1
+    count(&p.y)
+    println(p)
+    *mut r = Point { x: 0, y: 0 }
+    println(p, " ", r.sum())
+
+    mut s := Shape { at: p, name: "one", sizes: [1, 2, 3] }
+    t := &s
+    *mut t.name = "two"
+    *mut t.at.x = 7
+    *mut t.sizes[1] = 9
+    *mut s.origin().y = 8
+    *mut (t.at.x) += 1
+    println(s)
+    mut small := Point { x: -1, y: 0 }
+    *mut first(&s.at, &small).x = 100
+    println(small)
+
+    mut v: core::vector::Vector[str]
+    mut m: core::map::HashMap[str, i32]
+    fill(&v, &m)
+    println(v.len(), " ", m.len())
+    v.as_slice()[0] = "b"                                                     // a slice is no reference: its elements may change
+    w := &v
+    w.as_slice()[0] = "c"
+    println(v.as_slice())
+    mut cur: ?&Point = none                                                   // what has to look at something else is an optional
+    cur = &p
+    cur = &small
+    c := cur else { return }
+    println(c.x)
+}

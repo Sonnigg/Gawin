@@ -1,0 +1,3 @@
+// error: a reference to an atomic variable would not be atomic
+atomic mut n: i32
+func main() { r := &n; println(r) }

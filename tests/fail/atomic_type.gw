@@ -1,0 +1,7 @@
+// error: 's' cannot be atomic: a 'S' is not read or written in one step
+// error: 't' cannot be atomic
+struct S { a: i32  b: i32 }
+atomic mut s: S
+atomic mut t: str
+func a() { s.a = 1 }
+func main() { t = "x"; a() }

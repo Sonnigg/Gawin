@@ -1,0 +1,48 @@
+// what a value is expected to be reaches literals inside `?T` and `T, !!E`; soft results; the last statement of `-> !!E`
+import core::vector
+import core::map
+func count(x: i32) -> u64, !!str { if x < 0 { return !!Error("negative") }; if x == 0 { return 0 }; return 7 }
+func maybe(x: i32) -> ?i64 { if x == 0 { return none }; return 5 }
+func both(x: i32) -> ?u8, !!str { if x == 0 { return none }; if x < 0 { return !!Error("no") }; return 200 }
+func name(b: bool) -> str, !!str { return if b then "yes" else "no" }
+func pick(x: i32) -> str, !!str {
+    return match x {
+        1 then "one"
+        2 then !!Error("two")
+        default then if x > 9 then "big" else "small"
+    }
+}
+func add(v: &Vector[i32], x: i32) -> !!str { if x < 0 { return !!Error("below zero") }; v.push_back(x) }
+struct Box { v: Vector[i32]  s: String }
+func fill(k: i32, v: &Vector[i32], m: &core::map::HashMap[str, i32]) {
+    for i in 0..3 {
+        match k + i {                          // arms with and without a value
+            0 then v.push_back(i)
+            1 then { m.insert("a$(i)", i) }
+            default then { }
+        }
+    }
+}
+func round() {
+    println(count(0) else 99, " ", count(3) else 99, " ", count(-1) else 99, " ", maybe(1) else 0)
+    b := both(1) else { none }
+    println(b, " ", both(0) else { none }, " ", name(true) else "?", " ", pick(1) else err, " ", pick(2) else err, " ", pick(12) else err)
+    mut x := Box { s: String::new(), .. }
+    x.s.push(65)
+    add(&x.v, 4) else { println(err) }
+    add(&x.v, -4) else { println(err) }
+    println(x.s, " ", x.v.len())               // print only looks at a field
+    mut seen := core::map::HashSet[str]::new()
+    for w in "a b a c b".split(' ') { if !seen.insert(w) { print("again ", w, "  ") } }
+    mut m := core::map::HashMap[str, i32]::new()
+    fill(0, &x.v, &m)
+    println(x.v.len(), " ", m.len())
+    t: str[u8] := "utf-8: $(x.v.len()) \u00e4"
+    println(t.len, " ", t)
+}
+func main() {
+    round()
+    before := grt::live_allocations()
+    round()
+    println("leaked blocks: ", grt::live_allocations() - before)
+}

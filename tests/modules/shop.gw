@@ -1,0 +1,43 @@
+// helper module for the module tests (tests/run/modules_*.gw, tests/fail/modules_*.gw).
+// Module `shop` is two files: this one and shop_extra.gw. `import shop` must bring both.
+module shop
+
+pub struct Item {
+    pub:
+    name: str
+    price: i64
+    exposed:
+    stock: i64                 // module only
+    #code: i32                 // this file only
+}
+exposed struct Cart { total: i64 }   // `exposed` written out: the same as no marker
+enum Tier { basic, gold }
+variant Coupon { Off(i64), Free }
+type Money = i64
+const TAX := 19
+mut sold: i64 = 0
+func #note() -> i64 { return 1 }     // file-private; shop_extra.gw has its own #note
+
+pub enum Size { small, large }
+pub variant Pick { One(Item), Nothing }
+pub type Price = i64
+pub const SHOP_NAME := "corner shop"
+
+pub for Labeled => { func label() -> str }   // a public trait
+for Priced => { func cost() -> i64 }         // a module-private trait
+
+for static Item => {
+    pub func new(n: str, p: i64) -> Item { return Item { name: n, price: p, stock: 5, #code: 7 } }
+    func secret_new() -> Item { return Item { name: "secret", price: 1, stock: 0, #code: 0 } }
+}
+for it: Item => {
+    pub func label() -> str { return "$(it.name): $(it.price)" }
+    func restock() -> i64 { return it.stock + 10 }
+    pub func code() -> i32 { return it.#code + #note() as i32 }
+}
+func double[type T](v: T) -> T { return v }
+pub func total(items: []Item) -> Price {
+    mut s: i64 = 0
+    for it in items { s += it.price }
+    return s
+}

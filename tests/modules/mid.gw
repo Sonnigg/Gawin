@@ -1,0 +1,6 @@
+// imports shop and hands out shop values: a program that only imports mid may use them, but not name shop
+module mid
+import shop
+
+pub func item() -> shop::Item { return shop::Item::new("via mid", 9) }
+pub func price_of(name: str) -> shop::Price { return shop::Item::new(name, 4).price }

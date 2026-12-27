@@ -1,0 +1,55 @@
+// __UNSAFE: functions and structs that only unsafe code may use
+import core::vector
+
+__UNSAFE func poke(p: ptr[i32], v: i32) { *p = v }                 // its own body is unsafe code
+__UNSAFE pub func twice[type T](x: T) -> T { return x + x }
+__UNSAFE extern "C" func abs_i32(x: i32) -> i32
+__UNSAFE const func answer() -> i32 { return 42 }
+
+__UNSAFE struct Raw { at: ptr[i32]  n: usize }
+__UNSAFE union Bits { f: f32  u: u32 }
+for static Raw => { func of(p: ptr[i32], n: usize) -> Raw { return Raw { at: p, n: n } }  func count() -> i32 { return 1 } }
+for *mut r: Raw => {
+    func size() -> usize { return r.n }                            // the struct's own methods may use it
+    func shrink() { r.n -= 1 }
+    func get(i: usize) -> i32 { return unsafe { r.at[i] } }
+}
+
+// a safe struct around an unsafe one
+struct Three { raw: Raw  _room: i32 }
+for *mut t: Three => {
+    func at(i: usize) -> i32 { return if i < 3 then unsafe { t.raw.get(i) } else 0 }
+    func set(i: usize, v: i32) { unsafe { poke(t.raw.at + i, v) } }
+}
+struct Dog { name: str }
+for d: Dog => { __UNSAFE func as_text() -> str { return "raw $(d.name)" }  func ok() -> str { return d.name } }
+struct Cat { n: i32 }
+for c: Cat => { __UNSAFE func as_str() -> str { return "raw cat $(c.n)" } }
+
+unsafe func sum(r: Raw) -> i32 { mut s := 0; for i in 0..r.size() { s += r.get(i) }; return s }
+func same[type T](x: T) -> T { return x }
+
+func main() {
+    mut a: [3]i32 := [1, 2, 3]
+    unsafe {
+        poke(&a[0] as ptr[i32], 10)
+        mut r := Raw::of(&a[0] as ptr[i32], 3)
+        println(sum(r), " ", Raw::count(), " ", sizeof(Raw) > 0)
+        r.shrink()
+        println(same(r).size())
+        mut v: core::vector::Vector[Raw]
+        v.push_back(r)
+        for x in v { println(x.n) }
+        b := Bits { f: 1.0 }
+        println(b.u)
+        f := poke
+        f(&a[1] as ptr[i32], 20)
+        println(Dog { name: "Rex" }.as_text())
+    }
+    println(unsafe { twice(21) }, " ", unsafe { twice[f64](1.5) }, " ", unsafe { answer() })
+    mut t := unsafe { Three { raw: Raw::of(&a[0] as ptr[i32], 3), _room: 0 } }
+    t.set(2, 30)
+    println(t.at(0), " ", t.at(1), " ", t.at(2), " ", t.at(3))
+    println(Dog { name: "Rex" }.ok())
+    println(Cat { n: 1 }, " $(Cat { n: 2 }) ", unsafe { Cat { n: 3 }.as_str() })          // println does not use an unsafe as_str()
+}

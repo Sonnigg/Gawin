@@ -1,0 +1,595 @@
+// gwpm: dependency resolution (with backtracking) and the lock file
+module gwpm
+import plconf
+import semver
+
+pub struct Candidate {
+    pub:
+    version: semver::Version
+    rev: str                     // empty for path packages
+    checksum: str                // from the registry
+    yanked: bool
+    deps_known: bool
+    bad: bool
+    from_tag: bool               // a git version tag: the version is known before the manifest is read
+    deps: core::vector::Vector[Dep]
+}
+func new_candidate() -> Candidate {
+    return Candidate { version: semver::zero(), rev: "", checksum: "", yanked: false, deps_known: false, bad: false, from_tag: false, deps: deps_vec() }
+}
+
+pub struct Source {
+    pub:
+    id: str                      // "path+<abs dir>" | "git+<url>" | "registry+<location>"
+    kind: str                    // path | git | registry
+    url: str                     // the git URL (git and registry)
+    registry: str                // registry location (registry)
+    dep: Dep                     // the dependency that named it first (its pin is used)
+    pinned_by: str
+    dir: str                     // path packages
+    cands: core::vector::Vector[Candidate]
+    loaded: bool
+}
+func cands_vec() -> core::vector::Vector[Candidate] { return core::vector::Vector[Candidate]::new(8) else { panic("out of memory") } }
+for s: Source => {
+    func shallow() -> Source {    // the description, without candidates
+        return Source { id: s.id, kind: s.kind, url: s.url, registry: s.registry, dep: s.dep, pinned_by: s.pinned_by, dir: s.dir, cands: cands_vec(), loaded: false }
+    }
+}
+
+pub struct Req {
+    pub:
+    name: str
+    from: str
+    text: str
+}
+
+pub struct Package {
+    pub:
+    name: str
+    source: str
+    rev: str
+    checksum: str
+    version: semver::Version
+    dir: str
+    manifest: Manifest
+    deps: core::vector::Vector[str]
+}
+
+pub struct Resolver {
+    pub:
+    root: Manifest
+    lock: core::vector::Vector[Locked]
+    refresh: bool                // gwpm update: ignore the lock, fetch the newest
+    refresh_only: core::vector::Vector[str]
+    chosen: core::vector::Vector[Package]      // sorted by name
+    sources: core::vector::Vector[Source]
+    pick_names: core::vector::Vector[str]
+    pick_idx: core::vector::Vector[usize]
+    described_keys: core::vector::Vector[str]
+    described: core::vector::Vector[Source]
+    steps: i64
+    have_conflict: bool
+    conflict_msg: str
+    conflict_hint: str
+}
+
+func new_resolver() -> Resolver {
+    return Resolver { root: empty_manifest(), lock: locks_vec(), refresh: false, refresh_only: strs(),
+        chosen: core::vector::Vector[Package]::new(8) else { panic("out of memory") },
+        sources: core::vector::Vector[Source]::new(8) else { panic("out of memory") },
+        pick_names: strs(), pick_idx: core::vector::Vector[usize]::new(8) else { panic("out of memory") },
+        described_keys: strs(), described: core::vector::Vector[Source]::new(8) else { panic("out of memory") },
+        steps: 0, have_conflict: false, conflict_msg: "", conflict_hint: "" }
+}
+
+func req_of(text: str) -> semver::Requirement { return semver::parse_req(text) else semver::any() }
+
+for r: Resolver => {
+    func ignores_lock(name: str) -> bool { return r.refresh || contains_str(&r.refresh_only, name) }
+    func source_index(name: str) -> ?usize {
+        items := r.sources.as_slice()
+        for i in 0..items.len { if items[i].dep.name == name { return i } }
+        return none
+    }
+    func pick_of(name: str) -> ?usize {
+        ns := r.pick_names.as_slice()
+        for i in 0..ns.len { if ns[i] == name { return r.pick_idx.as_slice()[i] } }
+        return none
+    }
+    func chosen_index(name: str) -> ?usize {
+        items := r.chosen.as_slice()
+        for i in 0..items.len { if items[i].name == name { return i } }
+        return none
+    }
+    // the lock entry for this package, when it came from the same place
+    func locked_for(name: str, si: usize) -> ?usize {
+        if r.ignores_lock(name) { return none }
+        li := find_lock(&r.lock, name) else { return none }
+        if r.lock.as_slice()[li].source != r.sources.as_slice()[si].id { return none }
+        return li
+    }
+}
+
+for mut r: Resolver => {
+    func set_pick(name: str, i: usize) {
+        ns := r.pick_names.as_slice()
+        for k in 0..ns.len { if ns[k] == name { r.pick_idx.as_slice()[k] = i; return } }
+        r.pick_names.push_back(name)
+        r.pick_idx.push_back(i)
+    }
+    func erase_pick(name: str) {
+        mut ns := strs()
+        mut is := core::vector::Vector[usize]::new(8) else { panic("out of memory") }
+        for k in 0..r.pick_names.len() {
+            if r.pick_names.as_slice()[k] != name { ns.push_back(r.pick_names.as_slice()[k]); is.push_back(r.pick_idx.as_slice()[k]) }
+        }
+        r.pick_names = ns
+        r.pick_idx = is
+    }
+}
+
+for mut g: Gwpm => {
+    // the place a dependency comes from; `from_git`: it was named by a package that lives in git or a registry
+    func describe(d: &Dep, from_dir: str, from_git: bool, from_registry: str, from: str) -> Source, !!Fail {
+        mut s := Source { id: "", kind: "", url: "", registry: "", dep: *d, pinned_by: from, dir: "", cands: cands_vec(), loaded: false }
+        if d.path.len > 0 {
+            if from_git {
+                return !!Error(fail("$(from) has a path dependency on \"$(d.name)\" ($(d.path)); only local packages may have path dependencies",
+                    "packages from git or a registry must name their dependencies by git URL or registry"))
+            }
+            p := absolute(if is_absolute(d.path) then d.path else join(from_dir, d.path))
+            s.kind = "path"
+            s.dir = p
+            s.id = "path+$(generic(p))"
+            return s
+        }
+        if d.git.len > 0 {
+            ri := g.repo(d.git) else { return !!Error(err) }
+            s.kind = "git"
+            s.url = g.repo_url(ri)
+            s.id = "git+$(s.url)"
+            return s
+        }
+        loc := if d.registry.len == 0 then (if from_registry.len == 0 then g.default_registry() else from_registry) else g.registry_location(d.registry) else { return !!Error(err) }
+        if loc.len == 0 {
+            return !!Error(fail("dependency \"$(d.name)\" has no \"path\" or \"git\" and no registry is configured",
+                "add \"git\" => \"<url>\" or \"path\" => \"<folder>\", or set GAWIN_REGISTRY / \"registry\" in $(join(gawin_home(), "config.pl"))"))
+        }
+        reg := g.registry(loc)
+        mut e := g.reg_find(reg, d.name) else { return !!Error(err) }
+        if e == none && !g.registries.as_slice()[reg].refreshed {
+            g.reg_refresh(reg) else { return !!Error(err) }
+            e = g.reg_find(reg, d.name) else { return !!Error(err) }
+        }
+        ei := e else { return !!Error(fail("package \"$(d.name)\" is not in the registry $(loc)", "search it with `gwpm search $(d.name)`")) }
+        git_url := g.entries.as_slice()[ei].git
+        rr := g.repo(git_url) else { return !!Error(err) }
+        if g.entries.as_slice()[ei].legacy {
+            s.kind = "git"
+            s.url = g.repo_url(rr)
+            s.id = "git+$(s.url)"
+            return s
+        }
+        s.kind = "registry"
+        s.registry = loc
+        s.url = g.repo_url(rr)
+        s.id = "registry+$(loc)"
+        return s
+    }
+
+    func source(d: &Dep, from_dir: str, from_git: bool, from_registry: str, from: str) -> usize, !!Fail {
+        dir_part := if d.path.len == 0 then "" else (if from_git then "$(from_dir)g" else from_dir)
+        reg_part := if d.kind() == "registry" then from_registry else ""
+        key := "$(d.name)|$(d.path)|$(dir_part)|$(d.git)|$(d.registry)|$(reg_part)|$(d.pin())"
+        mut s := Source { id: "", kind: "", url: "", registry: "", dep: *d, pinned_by: from, dir: "", cands: cands_vec(), loaded: false }
+        mut memo := false
+        dk := g.res.described_keys.as_slice()
+        for i in 0..dk.len { if !memo && dk[i] == key { s = g.res.described.as_slice()[i].shallow(); memo = true } }
+        if !memo {
+            s = g.describe(d, from_dir, from_git, from_registry, from) else { return !!Error(err) }
+            g.res.described_keys.push_back(key)
+            g.res.described.push_back(s.shallow())
+        }
+        s.pinned_by = from
+        si := g.res.source_index(d.name) else {
+            g.res.sources.push_back(s)
+            return g.res.sources.len() - 1
+        }
+        cur := &g.res.sources.as_slice()[si]
+        if cur.id != s.id {
+            return !!Error(fail("package \"$(d.name)\" comes from two different places:\n    $(cur.id) (required by $(cur.pinned_by))\n    $(s.id) (required by $(from))",
+                "one package name can only have one source in a build"))
+        }
+        if cur.dep.pin() != d.pin() && d.pin().len > 0 {
+            if cur.dep.pin().len == 0 && !cur.loaded {
+                g.res.sources.as_slice()[si].dep = *d
+                g.res.sources.as_slice()[si].pinned_by = from
+            } else {
+                uses := if cur.dep.pin().len == 0 then "its versions" else "\"$(cur.dep.pin())\""
+                return !!Error(fail("package \"$(d.name)\" is pinned to \"$(d.pin())\" by $(from), but $(cur.pinned_by) uses $(uses)",
+                    "give the same tag, branch or rev in $(MANIFEST) of $(g.res.root.name)"))
+            }
+        }
+        return si
+    }
+
+    // the dependencies (and, for a pinned commit, the version) of a git candidate, from its manifest
+    func manifest_deps(si: usize, ci: usize) -> !!Fail {
+        if g.res.sources.as_slice()[si].cands.as_slice()[ci].deps_known { return }
+        g.res.sources.as_slice()[si].cands.as_slice()[ci].deps_known = true
+        url := g.res.sources.as_slice()[si].url
+        name := g.res.sources.as_slice()[si].dep.name
+        rev := g.res.sources.as_slice()[si].cands.as_slice()[ci].rev
+        ri := g.repo(url) else { return !!Error(err) }
+        if !g.has_commit(ri, rev) {
+            g.ensure(ri, true) else { return !!Error(err) }
+            if !g.has_commit(ri, rev) { return !!Error(fail("$(url) has no commit $(rev)")) }
+        }
+        text := g.file_at(ri, rev, MANIFEST) else {
+            warn("$(url) at $(rev.substr(0, 10)) has no $(MANIFEST); ignoring it")
+            g.res.sources.as_slice()[si].cands.as_slice()[ci].bad = true
+            return
+        }
+        m := parse_manifest(text, "$(url)@$(rev.substr(0, 10)):$(MANIFEST)", "") else { return !!Error(err) }
+        if m.name != name { return !!Error(fail("dependency \"$(name)\" points to a package named \"$(m.name)\" ($(url))", "the \"name\" of a dependency must match the name in its gawin.pl")) }
+        cand := &g.res.sources.as_slice()[si].cands.as_slice()[ci]
+        if cand.from_tag {
+            if !semver::same(&m.version, &cand.version) {
+                warn("tag $(cand.version.as_str()) of $(name) ($(url)) has version $(m.version.as_str()) in its gawin.pl; ignoring that tag")
+                g.res.sources.as_slice()[si].cands.as_slice()[ci].bad = true
+                return
+            }
+        } else { g.res.sources.as_slice()[si].cands.as_slice()[ci].version = m.version }
+        mut ds := deps_vec()
+        for d in m.deps.as_slice() { ds.push_back(d) }
+        g.res.sources.as_slice()[si].cands.as_slice()[ci].deps = ds
+    }
+
+    func load(si: usize) -> !!Fail {
+        if g.res.sources.as_slice()[si].loaded { return }
+        g.res.sources.as_slice()[si].loaded = true
+        g.res.sources.as_slice()[si].cands = cands_vec()
+        name := g.res.sources.as_slice()[si].dep.name
+        kind := g.res.sources.as_slice()[si].kind
+        lk := g.res.locked_for(name, si)
+        if kind == "path" {
+            dir := g.res.sources.as_slice()[si].dir
+            if !os::is_dir(dir) { return !!Error(fail("dependency \"$(name)\": the folder $(dir) does not exist")) }
+            m := load_manifest(dir) else { return !!Error(err) }
+            if m.name != name { return !!Error(fail("dependency \"$(name)\" points to a package named \"$(m.name)\" ($(dir))", "the \"name\" of a dependency must match the name in its gawin.pl")) }
+            mut c := new_candidate()
+            c.version = m.version
+            for d in m.deps.as_slice() { c.deps.push_back(d) }
+            c.deps_known = true
+            g.res.sources.as_slice()[si].cands.push_back(c)
+            return
+        }
+        url := g.res.sources.as_slice()[si].url
+        ri := g.repo(url) else { return !!Error(err) }
+        refresh := g.res.refresh || contains_str(&g.res.refresh_only, name)
+        if kind == "registry" {
+            loc := g.res.sources.as_slice()[si].registry
+            reg := g.registry(loc)
+            if refresh { g.reg_refresh(reg) else { return !!Error(err) } }
+            ei := g.reg_find(reg, name) else { return !!Error(err) }
+            e := ei else { return !!Error(fail("package \"$(name)\" is no longer in the registry $(loc)")) }
+            for v in g.entries.as_slice()[e].versions.as_slice() {
+                mut c := new_candidate()
+                c.version = v.version
+                c.rev = v.rev
+                c.checksum = v.checksum
+                c.yanked = v.yanked
+                if v.has_deps {
+                    c.deps_known = true
+                    for d in v.deps.as_slice() {
+                        mut dd := d
+                        if dd.kind() == "registry" && dd.registry.len == 0 { dd.registry = loc }
+                        c.deps.push_back(dd)
+                    }
+                }
+                g.res.sources.as_slice()[si].cands.push_back(c)
+            }
+            return
+        }
+        // git
+        g.ensure(ri, refresh) else { return !!Error(err) }
+        dep := g.res.sources.as_slice()[si].dep
+        if dep.pin().len > 0 {
+            mut rev := ""
+            if lk != none && dep.branch.len > 0 {                    // a branch moves; the lock holds it still
+                lrev := g.res.lock.as_slice()[lk].rev
+                if g.has_commit(ri, lrev) { rev = lrev }
+            }
+            if rev.len == 0 { rev = g.resolve_ref(ri, dep.pin()) else { return !!Error(err) } }
+            if rev.len == 0 { g.ensure(ri, true) else { return !!Error(err) }; rev = g.resolve_ref(ri, dep.pin()) else { return !!Error(err) } }
+            if rev.len == 0 { return !!Error(fail("dependency \"$(name)\": $(url) has no tag, branch or commit \"$(dep.pin())\"")) }
+            mut c := new_candidate()
+            c.rev = rev
+            g.res.sources.as_slice()[si].cands.push_back(c)
+            return
+        }
+        vs := g.versions(ri) else { return !!Error(err) }
+        if vs.len() == 0 {                                           // no version tags: the default branch
+            mut rev := ""
+            if lk != none { lrev := g.res.lock.as_slice()[lk].rev; if g.has_commit(ri, lrev) { rev = lrev } }
+            if rev.len == 0 { rev = g.resolve_ref(ri, "HEAD") else { return !!Error(err) } }
+            if rev.len == 0 { return !!Error(fail("dependency \"$(name)\": $(url) has no commits")) }
+            mut c := new_candidate()
+            c.rev = rev
+            g.res.sources.as_slice()[si].cands.push_back(c)
+            return
+        }
+        for tv in vs.as_slice() {
+            mut c := new_candidate()
+            c.version = tv.version
+            c.rev = tv.sha
+            c.from_tag = true
+            g.res.sources.as_slice()[si].cands.push_back(c)
+        }
+    }
+
+    // requirements on every package, from the root and the packages picked so far; `order`: names in discovery order
+    func requirements(mut order: &core::vector::Vector[str]) -> core::vector::Vector[Req], !!Fail {
+        mut reqs := core::vector::Vector[Req]::new(16) else { panic("out of memory") }
+        root_deps := deps_vec()
+        for d in g.res.root.deps.as_slice() {
+            g.source(&d, g.res.root.dir, false, "", g.res.root.name) else { return !!Error(err) }
+            reqs.push_back(Req { name: d.name, from: g.res.root.name, text: d.req })
+            if !contains_str(order, d.name) { order.push_back(d.name) }
+        }
+        _unused := root_deps
+        mut i: usize := 0
+        for i < order.len() {
+            n := order.as_slice()[i]
+            i += 1
+            p := g.res.pick_of(n) else { continue }
+            si := g.res.source_index(n) else { continue }
+            kind := g.res.sources.as_slice()[si].kind
+            dir := g.res.sources.as_slice()[si].dir
+            reg := if kind == "registry" then g.res.sources.as_slice()[si].registry else ""
+            from := "$(n) $(g.res.sources.as_slice()[si].cands.as_slice()[p].version.as_str())"
+            mut ds := deps_vec()
+            for d in g.res.sources.as_slice()[si].cands.as_slice()[p].deps.as_slice() { ds.push_back(d) }
+            for d in ds.as_slice() {
+                g.source(&d, dir, kind != "path", reg, from) else { return !!Error(err) }
+                reqs.push_back(Req { name: d.name, from: from, text: d.req })
+                if !contains_str(order, d.name) { order.push_back(d.name) }
+            }
+        }
+        return reqs
+    }
+
+    func conflict(name: str, reqs: &core::vector::Vector[Req], si: usize, extra: str = "") {
+        if g.res.have_conflict { return }
+        g.res.have_conflict = true
+        mut msg := "no version of \"$(name)\" satisfies every requirement:"
+        mut seen := strs()
+        for r in reqs.as_slice() {
+            if r.name != name { continue }
+            l := "\n    $(r.from) requires $(if r.text.len == 0 then "*" else r.text)"
+            if !contains_str(&seen, l) { seen.push_back(l); msg = "$(msg)$(l)" }
+        }
+        msg = "$(msg)$(extra)"
+        mut avail := ""
+        mut k := 0
+        mut yanked := 0
+        s := &g.res.sources.as_slice()[si]
+        for c in s.cands.as_slice() {
+            if c.bad { continue }
+            if c.yanked { yanked += 1; continue }
+            if k < 8 { avail = if k > 0 then "$(avail), $(c.version.as_str())" else c.version.as_str() }
+            k += 1
+        }
+        g.res.conflict_msg = msg
+        if s.kind == "path" {
+            v := if s.cands.len() == 0 then "?" else s.cands.as_slice()[0].version.as_str()
+            g.res.conflict_hint = "the version in $(join(s.dir, MANIFEST)) is $(v)"
+        } else {
+            base := if avail.len == 0 then "there are no usable versions" else "available versions: $(avail)"
+            g.res.conflict_hint = if yanked > 0 then "$(base) ($(yanked) yanked)" else base
+        }
+    }
+
+    func solve() -> bool, !!Fail {
+        g.res.steps += 1
+        if g.res.steps > 20000 { return !!Error(fail("dependency resolution gave up after 20000 steps", "pin some dependencies to exact versions (\"=1.2.3\") to narrow the search")) }
+        mut order := strs()
+        reqs := g.requirements(&order) else { return !!Error(err) }
+        mut next := ""
+        for n in order.as_slice() { if next.len == 0 && g.res.pick_of(n) == none { next = n } }
+        if next.len == 0 { return true }
+        if next == g.res.root.name { return !!Error(fail("dependency cycle: a dependency of $(g.res.root.name) depends on $(g.res.root.name)")) }
+        si := g.res.source_index(next) else { return !!Error(fail("internal error: no source for $(next)")) }
+        g.load(si) else { return !!Error(err) }
+        lk := g.res.locked_for(next, si)
+        kind := g.res.sources.as_slice()[si].kind
+        mut first := core::vector::Vector[usize]::new(4) else { panic("out of memory") }
+        mut rest := core::vector::Vector[usize]::new(8) else { panic("out of memory") }
+        n := g.res.sources.as_slice()[si].cands.len()
+        for i in 0..n {
+            if kind == "git" && !g.res.sources.as_slice()[si].cands.as_slice()[i].from_tag {
+                g.manifest_deps(si, i) else { return !!Error(err) }       // a pinned commit: its version is in its manifest
+            }
+            if g.res.sources.as_slice()[si].cands.as_slice()[i].bad { continue }
+            mut ok := true
+            for r in reqs.as_slice() {
+                if r.name == next && !req_of(r.text).matches(&g.res.sources.as_slice()[si].cands.as_slice()[i].version) { ok = false }
+            }
+            if !ok { continue }
+            if kind == "git" { g.manifest_deps(si, i) else { return !!Error(err) }; if g.res.sources.as_slice()[si].cands.as_slice()[i].bad { continue } }
+            c := &g.res.sources.as_slice()[si].cands.as_slice()[i]
+            is_locked := lk != none && c.rev.len > 0 && g.res.lock.as_slice()[lk].rev == c.rev
+            if c.yanked && !is_locked { continue }
+            if is_locked { first.push_back(i) } else { rest.push_back(i) }
+        }
+        for i in rest.as_slice() { first.push_back(i) }
+        if first.len() == 0 { g.conflict(next, &reqs, si); return false }
+        for i in first.as_slice() {
+            if kind == "git" { g.manifest_deps(si, i) else { return !!Error(err) } }
+            if kind == "registry" && !g.res.sources.as_slice()[si].cands.as_slice()[i].deps_known {
+                // an entry without dependency lists (written by hand): read them from git
+                g.manifest_deps(si, i) else { return !!Error(err) }
+                loc := g.res.sources.as_slice()[si].registry
+                ds := g.res.sources.as_slice()[si].cands.as_slice()[i].deps.as_slice()
+                for k in 0..ds.len { if ds[k].kind() == "registry" && ds[k].registry.len == 0 { ds[k].registry = loc } }
+            }
+            // forward check: what this version requires of packages that are already picked
+            mut ok := true
+            ver := g.res.sources.as_slice()[si].cands.as_slice()[i].version.as_str()
+            mut ds := deps_vec()
+            for d in g.res.sources.as_slice()[si].cands.as_slice()[i].deps.as_slice() { ds.push_back(d) }
+            for d in ds.as_slice() {
+                if !ok { break }
+                p := g.res.pick_of(d.name) else { continue }
+                dsi := g.res.source_index(d.name) else { continue }
+                if !req_of(d.req).matches(&g.res.sources.as_slice()[dsi].cands.as_slice()[p].version) {
+                    mut all := core::vector::Vector[Req]::new(8) else { panic("out of memory") }
+                    for r in reqs.as_slice() { all.push_back(r) }
+                    all.push_back(Req { name: d.name, from: "$(next) $(ver)", text: d.req })
+                    g.conflict(d.name, &all, dsi)
+                    ok = false
+                }
+            }
+            if !ok { continue }
+            g.res.set_pick(next, i)
+            done := g.solve() else { return !!Error(err) }
+            if done { return true }
+            g.res.erase_pick(next)
+        }
+        return false
+    }
+
+    func resolve() -> !!Fail {
+        mut attempt := 0
+        for true {
+            g.res.sources = core::vector::Vector[Source]::new(8) else { panic("out of memory") }
+            g.res.pick_names = strs()
+            g.res.pick_idx = core::vector::Vector[usize]::new(8) else { panic("out of memory") }
+            g.res.have_conflict = false
+            g.res.steps = 0
+            mut fail_msg := ""
+            mut fail_hint := ""
+            ok := g.solve() else { fail_msg = err.msg; fail_hint = err.hint; false }
+            if ok { break }
+            // maybe the cache is just old: fetch every repository and registry once and try again
+            mut remote := false
+            for s in g.res.sources.as_slice() { if s.kind != "path" { remote = true } }
+            if attempt == 0 && remote && !offline && !g.res.refresh {
+                attempt += 1
+                mut any := false
+                for k in 0..g.res.sources.len() {
+                    s := &g.res.sources.as_slice()[k]
+                    if s.kind == "path" { continue }
+                    url := s.url
+                    loc := s.registry
+                    isreg := s.kind == "registry"
+                    ri := g.repo(url) else { return !!Error(err) }
+                    if !g.repos.as_slice()[ri].fetched { g.ensure(ri, true) else { return !!Error(err) }; any = true }
+                    if isreg {
+                        reg := g.registry(loc)
+                        if !g.registries.as_slice()[reg].refreshed { g.reg_refresh(reg) else { return !!Error(err) }; any = true }
+                    }
+                }
+                if any { continue }
+            }
+            if fail_msg.len > 0 { return !!Error(fail(fail_msg, fail_hint)) }
+            return !!Error(fail(g.res.conflict_msg, g.res.conflict_hint))
+        }
+        // the build: check out every picked package and verify it
+        g.res.chosen = core::vector::Vector[Package]::new(8) else { panic("out of memory") }
+        mut names := strs()
+        for n in g.res.pick_names.as_slice() { names.push_back(n) }
+        core::sort::sort(names.as_slice())
+        for n in names.as_slice() {
+            i := g.res.pick_of(n) else { continue }
+            si := g.res.source_index(n) else { continue }
+            s := &g.res.sources.as_slice()[si]
+            kind := s.kind
+            sid := s.id
+            url := s.url
+            sdir := s.dir
+            c := &s.cands.as_slice()[i]
+            cver := c.version
+            crev := c.rev
+            csum := c.checksum
+            cyanked := c.yanked
+            mut cdeps := strs()
+            for d in c.deps.as_slice() { cdeps.push_back(d.name) }
+            mut dir := sdir
+            mut checksum := ""
+            if kind != "path" {
+                ri := g.repo(url) else { return !!Error(err) }
+                co := g.checkout(ri, crev) else { return !!Error(err) }
+                dir = co.dir
+                checksum = co.checksum
+                if csum.len > 0 && csum != co.checksum {
+                    return !!Error(fail("checksum mismatch for $(n) $(cver.as_str()) ($(url) @ $(crev.substr(0, 12)))\n    the registry says $(csum)\n    the download is   $(co.checksum)",
+                        "the files differ from the ones that were published; do not use this version until the reason is known"))
+                }
+                li := find_lock(&g.res.lock, n)
+                if li != none {
+                    l := &g.res.lock.as_slice()[li]
+                    if l.source == sid && l.rev == crev && l.checksum.len > 0 && l.checksum != co.checksum {
+                        return !!Error(fail("checksum mismatch for $(n) $(cver.as_str()): $(LOCK) records $(l.checksum), the cached copy is $(co.checksum)",
+                            "the copy in $(co.dir) was changed; delete that folder and run the command again"))
+                    }
+                }
+                if cyanked { warn("$(n) $(cver.as_str()) is yanked in the registry ($(LOCK) keeps it); run `gwpm update $(n)` to move off it") }
+            }
+            m := load_manifest(dir) else { return !!Error(err) }
+            if m.name != n { return !!Error(fail("dependency \"$(n)\" points to a package named \"$(m.name)\"", "the \"name\" of a dependency must match the name in its gawin.pl")) }
+            if kind != "path" && !semver::same(&m.version, &cver) {
+                return !!Error(fail("$(n) at $(crev.substr(0, 12)) has version $(m.version.as_str()) in its gawin.pl, but $(cver.as_str()) was expected"))
+            }
+            v := m.version
+            g.res.chosen.push_back(Package { name: n, source: sid, rev: crev, checksum: checksum, version: v, dir: dir, manifest: m, deps: cdeps })
+        }
+        // a dependency cycle is allowed by the build (gawinc sees every package at once) but is almost always a mistake
+        mut seen := strs()
+        path := strs()
+        mut roots := strs()
+        for d in g.res.root.deps.as_slice() { roots.push_back(d.name) }
+        for d in roots.as_slice() { g.cycle_check(d, &seen, &path) else { return !!Error(err) } }
+    }
+
+    func cycle_check(n: str, mut seen: &core::vector::Vector[str], path: &core::vector::Vector[str]) -> !!Fail {
+        if contains_str(path, n) { return !!Error(fail("dependency cycle involving \"$(n)\"")) }
+        if contains_str(seen, n) { return }
+        seen.push_back(n)
+        mut next := strs()
+        for x in path.as_slice() { next.push_back(x) }
+        next.push_back(n)
+        ci := g.res.chosen_index(n) else { return }
+        mut ds := strs()
+        for d in g.res.chosen.as_slice()[ci].deps.as_slice() { ds.push_back(d) }
+        for d in ds.as_slice() { g.cycle_check(d, seen, &next) else { return !!Error(err) } }
+    }
+
+    func lock_text() -> str {
+        mut lk := plconf::new_hash()
+        lk.set("version", plconf::num("2"))
+        mut list := plconf::new_list()
+        for p in g.res.chosen.as_slice() {
+            mut e := plconf::new_hash()
+            e.set("name", plconf::text(p.name))
+            e.set("version", plconf::text(p.version.as_str()))
+            mut src := p.source
+            if src.starts_with("path+") {                // path sources are stored relative to the project when possible
+                rel := relative(src.substr(5, -1), g.res.root.dir)
+                if rel.len > 0 { src = "path+$(generic(rel))" }
+            }
+            e.set("source", plconf::text(src))
+            if p.rev.len > 0 { e.set("rev", plconf::text(p.rev)) }
+            if p.checksum.len > 0 { e.set("checksum", plconf::text(p.checksum)) }
+            if p.deps.len() > 0 {
+                mut d := plconf::new_list()
+                for x in p.deps.as_slice() { d.push(plconf::text(x)) }
+                e.set("dependencies", d)
+            }
+            list.push(e)
+        }
+        lk.set("packages", list)
+        return "# gawin.lock - written by gwpm; it records the exact dependency versions. Do not edit by hand.\n$(plconf::statement("lock", &lk))"
+    }
+}

@@ -1,0 +1,6 @@
+// error: cannot move a value of type 'Res' out of a field
+struct Res { id: i32 }
+for static Res => { func drop(r: Res) { println(r.id) } }
+struct Box { r: Res }
+func take(r: Res) { println(r.id) }
+func main() { b := Box { r: Res { id: 2 } }; take(b.r) }

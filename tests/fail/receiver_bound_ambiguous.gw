@@ -1,0 +1,9 @@
+// error: 'go' of 'Box[X]' could be this method or the one at
+for A => { func a() -> i32 }
+for B => { func b() -> i32 }
+struct Box[T] { v: T }
+struct X { n: i32 }
+for x: X => { func a() -> i32 { return 1 }  func b() -> i32 { return 2 } }
+for b: Box[type T: A] => { func go() -> i32 { return 1 } }
+for b: Box[type T: B] => { func go() -> i32 { return 2 } }
+func main() { println(Box[X] { v: X { n: 1 } }.go()) }

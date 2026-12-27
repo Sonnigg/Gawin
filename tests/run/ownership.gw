@@ -1,0 +1,20 @@
+struct Res { id: i32 }
+for static Res => {
+    func drop(r: Res) { println("drop $(r.id)") }
+}
+struct Box { r: Res }
+func make(id: i32) -> Res { return Res { id: id } }
+func take(r: Res) { println("take $(r.id)") }
+func main() {
+    a := make(1)
+    b := make(2)
+    take(b)
+    {
+        _c := make(3)
+        println("inner")
+    }
+    mut d := make(4)
+    d = make(5)
+    bx := Box { r: a }
+    println("end $(bx.r.id)")
+}

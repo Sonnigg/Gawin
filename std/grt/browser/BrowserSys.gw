@@ -1,0 +1,106 @@
+module grt
+//@GRT-BROWSER
+// Browser layer of the Gawin runtime (target browser-wasm32, WebAssembly). gawin.js, next to this file, provides the
+// functions of "gawin"; it is written beside the .wasm (or into the page) by gawinc.
+//
+//   output / input   the page or the console; the line for readln comes from the page (or prompt())
+//   memory           grows in pages of 64 KiB
+//   strings          UTF-16, like JavaScript's
+
+extern "gawin" func gw_write(fd: i32, p: ptr[u8], n: usize) -> void
+extern "gawin" func gw_exit(code: i32) -> void
+extern "gawin" func gw_arg_count() -> i32
+extern "gawin" func gw_arg_len(i: i32) -> usize                   // UTF-16 units
+extern "gawin" func gw_arg(i: i32, p: ptr[u16]) -> void
+
+func sys_write(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    gw_write(fd, buf, n)
+    return n as isize
+}
+func sys_exit(code: i32) {
+    gw_exit(code)                       // throws a JavaScript exception: does not come back
+    for true { }
+}
+
+// ---------------------------------------------------------------- memory: pages of 64 KiB; freed ones are used again
+const WASM_PAGE: usize = 65536
+mut pages_free: ptr[u8]                 // by address; word 0 = the next one, word 1 = its size in bytes
+
+__ABI __LLVM func __gw_grow(pages: usize) -> usize {
+    "LLVM" => { r'call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 $0)'(pages) }
+}
+func pages_next(p: ptr[u8]) -> ptr[ptr[u8]] { return p as ptr[ptr[u8]] }
+func pages_size(p: ptr[u8]) -> ptr[usize] { return (p + 4) as ptr[usize] }
+
+func sys_alloc(n: usize) -> ptr[u8] {
+    size := (n + (WASM_PAGE - 1)) / WASM_PAGE * WASM_PAGE
+    mut prev: ptr[u8] = null_ptr()
+    mut cur := pages_free
+    for !is_null(cur) {
+        have := *pages_size(cur)
+        if have >= size {
+            mut rest := *pages_next(cur)
+            if have > size {                                    // the end of it stays free
+                rest = cur + size
+                *pages_next(rest) = *pages_next(cur)
+                *pages_size(rest) = have - size
+            }
+            if is_null(prev) { pages_free = rest } else { *pages_next(prev) = rest }
+            return cur
+        }
+        prev = cur
+        cur = *pages_next(cur)
+    }
+    first := __gw_grow(size / WASM_PAGE)
+    if first == 4294967295 { return null_ptr() }
+    return (first * WASM_PAGE) as ptr[u8]
+}
+
+func sys_free(p: ptr[u8], n: usize) {
+    mut size := (n + (WASM_PAGE - 1)) / WASM_PAGE * WASM_PAGE
+    mut prev: ptr[u8] = null_ptr()
+    mut next := pages_free
+    for !is_null(next) && (next as usize) < (p as usize) { prev = next; next = *pages_next(next) }
+    if !is_null(next) && (p as usize) + size == next as usize { size += *pages_size(next); next = *pages_next(next) }          // joins its neighbours
+    if !is_null(prev) && (prev as usize) + *pages_size(prev) == p as usize {
+        *pages_size(prev) = *pages_size(prev) + size
+        *pages_next(prev) = next
+        return
+    }
+    *pages_next(p) = next
+    *pages_size(p) = size
+    if is_null(prev) { pages_free = p } else { *pages_next(prev) = p }
+}
+
+// ---------------------------------------------------------------- entry points, called by gawin.js
+extern func __gw_user_main(argc: i32, argv: ptr[void]) -> i32
+
+__ABI func __gw_start() -> void {
+    n := gw_arg_count()
+    argv := alloc((n as usize + 1) * sizeof(str[u16])) as ptr[str[u16]]
+    mut i: i32 = 0
+    for i < n {
+        len := gw_arg_len(i)
+        p := alloc((len + 1) * 2) as ptr[u16]
+        gw_arg(i, p)
+        argv[i as usize] = ([]u16 { data: p, len: len }) as str[u16]
+        i += 1
+    }
+    code := __gw_user_main(n, argv as ptr[void])
+    if code != 0 { exit(code) }
+    flush()                             // the program may go on with browser::on_frame
+}
+func make_args(argc: i32, argv: ptr[str[u16]]) -> []str[u16] {
+    return []str[u16] { data: argv, len: argc as usize }
+}
+
+mut frame_function: func(f64) -> void
+mut frame_given: bool
+func set_frame(f: func(f64) -> void) { frame_function = f; frame_given = true }
+// before the browser shows the next picture; false when there is nothing to call
+__ABI func __gw_frame(ms: f64) -> i32 {
+    if !frame_given { return 0 }
+    frame_function(ms)
+    flush()
+    return 1
+}

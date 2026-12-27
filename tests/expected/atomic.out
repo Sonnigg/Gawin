@@ -1,0 +1,9 @@
+21 31 true false 9
+255 4 -3
+true false 2
+3.25
+true over over
+5 6
+8
+panic: integer overflow in '+' (line 28)
+[exit 101]

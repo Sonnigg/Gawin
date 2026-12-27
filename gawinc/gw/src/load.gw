@@ -1,0 +1,544 @@
+// Reading the program: files, imports, modules, and the tables of what they declare.
+module gawinc
+import core::vector
+
+func to_slash(p: str) -> str { return p.replace("\\", "/") }
+func join_file(dir: str, name: str) -> str { return if dir.ends_with("/") || dir.ends_with("\\") then "$(dir)$(name)" else "$(dir)/$(name)" }
+func last_slash(p: str) -> ?usize {
+    mut i := p.len
+    for i > 0 { i -= 1; if p.data[i] == '/' || p.data[i] == '\\' { return i } }
+    return none
+}
+func dir_of(p: str) -> str { i := last_slash(p) else { return "." }; return p.substr(0, i as isize) }
+func file_name(p: str) -> str { i := last_slash(p) else { return p }; return p.substr(i + 1, p.len as isize) }
+func stem_of(p: str) -> str { f := file_name(p); d := f.rfind(".") else { return f }; return f.substr(0, d as isize) }
+func short_file(f: str) -> str { return file_name(f) }
+func same_name(a: str, b: str) -> bool { return a.to_lower() == b.to_lower() }
+
+// file name patterns: `*`, `?`, `[abc]`, `[a-z]`, `[!x]`; case does not matter
+func glob_match(pattern: str, name: str) -> bool {
+    p := pattern.to_lower()
+    s := name.to_lower()
+    mut pi: usize = 0
+    mut i: usize = 0
+    mut star := p.len                              // none so far
+    mut star_i: usize = 0
+    for i < s.len {
+        if pi < p.len && p.data[pi] == '[' {
+            e := p.find_from("]", pi + 1) else 0
+            if e > 0 {
+                neg := pi + 1 < e && (p.data[pi + 1] == '!' || p.data[pi + 1] == '^')
+                mut hit := false
+                mut k := pi + 1 + (if neg then 1 else 0)
+                for k < e {
+                    if k + 2 < e && p.data[k + 1] == '-' { if s.data[i] >= p.data[k] && s.data[i] <= p.data[k + 2] { hit = true }; k += 2 }
+                    else if p.data[k] == s.data[i] { hit = true }
+                    k += 1
+                }
+                if hit != neg { pi = e + 1; i += 1; continue }
+            }
+        } else if pi < p.len && (p.data[pi] == '?' || p.data[pi] == s.data[i]) { pi += 1; i += 1; continue }
+        if pi < p.len && p.data[pi] == '*' { star = pi; pi += 1; star_i = i; continue }
+        if star < p.len { pi = star + 1; star_i += 1; i = star_i; continue }
+        return false
+    }
+    for pi < p.len && p.data[pi] == '*' { pi += 1 }
+    return pi == p.len
+}
+
+for *mut c: Compiler => {
+    // the one name of a file, however it was reached: absolute, without `.` and `..`
+    func canon(path: str) -> Text {
+        p := to_slash(path)
+        full := if p.starts_with("/") || (p.len > 1 && p.data[1] == ':') then p else "$(to_slash(c.here))/$(p)"
+        mut parts: Vector[str]
+        for x in full.split('/') {
+            if x == "" || x == "." { continue }
+            if x == ".." { if parts.len() > 0 { parts = first_parts(&parts, parts.len() - 1) }; continue }
+            parts.push_back(x)
+        }
+        mut r: Text = ""
+        for x in parts { r = "$(r)/$(x)" }
+        return if os::os_name() == "Windows" then r.to_lower() else r         // Windows does not tell cases apart
+    }
+    func is_std(path: str) -> bool {
+        f := to_slash(path)
+        return f.contains("/std/") || f.starts_with("std/") || (c.std_dir.len > 0 && f.starts_with(to_slash(c.std_dir)))
+    }
+    func skip_for_target(path: str) -> bool {
+        l := to_slash(path).to_lower()
+        if l.contains("/windows/") { return c.tg.os != "Windows" }
+        if l.contains("/linux/") { return c.tg.os != "Linux" }
+        if l.contains("/macos/") { return c.tg.os != "MacOS" }
+        if l.contains("/browser/") && c.is_std(path) { return c.tg.os != "Browser" }
+        if l.contains("/none/") { return c.tg.os != "None" }
+        return false
+    }
+    // the .gw files of a folder (with its subfolders), sorted; the listings of whole trees are kept
+    func list_gw(dir: str, deep: bool) -> Vector[str] {
+        key: Text = dir.to_utf8()
+        if deep { known := c.listings.get(key); if known { return known.clone() } }
+        mut v: Vector[str]
+        walk_gw(dir, deep, &v)
+        core::sort::sort(v.as_slice())
+        if deep { c.listings.insert(key, v.clone()) }
+        return v
+    }
+    func modules_in(path: str) -> &Vector[Text] {
+        key := c.canon(path)
+        if !c.file_modules.contains(key) { mut v: Vector[Text]; c.file_modules.insert(key, v) }
+        r := c.file_modules.get(key) else { panic("unreachable") }
+        return r
+    }
+    // the modules a file declares (`module a::b` lines), read without parsing it
+    func declared_modules(path: str) -> Vector[Text], !!Diag {
+        known := c.file_modules.get(c.canon(path))
+        if known { return known.clone() }
+        mut out: Vector[Text]
+        src := c.read_source(path) else { return !!Error(err) }
+        mut in_comment := false
+        mut more := false
+        for l in src.split('\n') {
+            line := l.trim()
+            if more && line.len > 0 && !line.starts_with("//") { more = add_names(line, &out); continue }          // after `module a,`
+            if in_comment { if line.contains("*/") { in_comment = false }; continue }
+            if line.starts_with("/*") { if !cut(line, 2, line.len).contains("*/") { in_comment = true }; continue }
+            if !line.starts_with("module ") && !line.starts_with("module\t") { continue }
+            more = add_names(cut(line, 7, line.len), &out)
+        }
+        return out
+    }
+    func read_source(path: str) -> Text, !!Diag {
+        if c.overlay.len() > 0 { t := c.overlay.get(c.canon(path)); if t { return *t } }
+        bytes := os::read_file(path) else { return !!Error(diag(path, 0, "cannot open file")) }
+        t := text_of(bytes)
+        unsafe { free(bytes.ptr as ptr[void]) }
+        return t
+    }
+
+    func load_std() -> !!Diag {
+        for f in c.list_gw(c.std_dir, true) {
+            if c.skip_for_target(f) { continue }
+            src := c.read_source(f) else { return !!Error(err) }
+            head := cut(src, 0, if src.len < 4096 then src.len else 4096)
+            if !head.contains("@GRT-GW") && !head.contains("@GRT-BROWSER") { continue }
+            c.load_file(f) else { if c.in_focus(f) || (c.focus.len > 0 && c.in_focus(err.file)) { c.diags.push_back(err) }; c.skipped_std.push_back("$(err.file):$(pos_line(err.pos)): $(err.msg)") }
+        }
+    }
+    func load_file(path: str) -> !!Diag {
+        key := c.canon(path)
+        if !c.loaded.insert(key) { return }
+        if c.rec.on { c.rec.files.push_back(path) }
+        src := c.read_source(path) else { return !!Error(err) }
+        lx := lex(src, path) else { return !!Error(err) }
+        mut p := new_parser(lx, path, take(&c.ast))
+        u := p.parse_unit()
+        c.ast = take(&p.ast)
+        for e in p.errors { c.diags.push_back(e) }
+        user := !c.is_std(path)
+        for i in u.items { match c.ast.item(i).data {
+            ItemData::Module(ns) then {
+                c.join_names(&ns, !user)
+                mods := c.modules_in(path)
+                for n in ns { add_new(mods, norm_mod(n)) }
+            }
+            default then { }
+        } }
+        mine := c.modules_in(path).clone()
+        own := norm_mod(u.module_name)
+        items := u.items.clone()
+        c.units.push_back(u)
+        c.collect(&items, path) else { return !!Error(err) }
+        imports := take(&c.pending)
+        // a module is all of its files: the other files in this folder that declare the same module come with it
+        if user && mine.len() > 0 {
+            for f in c.list_gw(dir_of(path), false) {
+                if c.skip_for_target(f) || c.loaded.contains(c.canon(f)) { continue }
+                theirs := c.declared_modules(f) else { return !!Error(err) }
+                mut same := false
+                for m in theirs { if has_text(&mine, m) { same = true } }
+                if same { c.load_file(f) else { if c.keep_going { c.diags.push_back(err); continue }; return !!Error(err) } }
+            }
+        }
+        for x in imports {                             // what they load becomes nameable from this module
+            got := (if x.is_path then c.path_import(x.name, dir_of(path), path) else c.name_import(x.name, dir_of(path), path)) else { if c.keep_going { c.diags.push_back(err); continue }; return !!Error(err) }
+            for m in got { add_name(&c.module_imports, c.declared_name(own, !user), m) }
+        }
+    }
+
+    // `import a::b::c` (or `import c`). Looked up, in order:
+    //   1. in the importing file's folder and every -I folder: a/b/c.gw, a/b/c/ (a folder: its files of module a::b::c or
+    //      c), c.gw, and files that declare `module a::b::c` (or `module c` for a one-part name);
+    //   2. in the standard library, where the path picks the folder (core::vector -> core/vector/Vector.gw).
+    // Every file found brings the rest of its module. Returns the modules that the import makes nameable.
+    func name_import(name: Text, from_dir: str, from_file: str) -> Vector[Text], !!Diag {
+        full := norm_mod(name)
+        segs := name_parts(name)
+        last := segs.as_slice()[segs.len() - 1]
+        mut got: Vector[Text]
+        mut found: usize = 0
+        mut dirs: Vector[str]
+        dirs.push_back(from_dir)
+        for d in c.include_dirs { dirs.push_back(d) }
+        for d in dirs {
+            if d.len == 0 { continue }
+            mut base := d
+            for i in 0..segs.len() - 1 { if base.len > 0 { base = child(base, segs.as_slice()[i], true) } }
+            if base.len > 0 {
+                if segs.len() > 1 {                    // a/b/c.gw
+                    f := child(base, last, false)
+                    if f.len > 0 { found += c.take_file(f, &got) else { return !!Error(err) } }
+                }
+                folder := child(base, last, true)      // a/b/c/
+                if folder.len > 0 {
+                    for f in c.list_gw(folder, false) {
+                        ms := c.declared_modules(f) else { return !!Error(err) }
+                        if has_text(&ms, full) || (segs.len() > 1 && has_text(&ms, last)) { found += c.take_file(f, &got) else { return !!Error(err) } }
+                    }
+                }
+            }
+            for f in c.list_gw(d, false) {
+                if segs.len() == 1 && same_name(stem_of(f), "$(last)") { found += c.take_file(f, &got) else { return !!Error(err) }; continue }
+                ms := c.declared_modules(f) else { return !!Error(err) }
+                if has_text(&ms, full) { found += c.take_file(f, &got) else { return !!Error(err) } }
+            }
+        }
+        if found == 0 {
+            // in the standard library a path picks the file:  win32::ui::shell::common -> .../win32/ui/shell/common.gw.
+            // Without a matching folder path any file of that name is used.
+            mut any: Vector[str]
+            mut exact: Vector[str]
+            for f in c.list_gw(c.std_dir, true) {
+                if !same_name(stem_of(f), "$(last)") || c.skip_for_target(f) { continue }
+                any.push_back(f)
+                if in_folders(f, &segs) { exact.push_back(f) }
+            }
+            for f in (if segs.len() > 1 && exact.len() > 0 then exact else any) { found += c.take_file(f, &got) else { return !!Error(err) } }
+        }
+        if found == 0 {                                // already there: `import core::map` (std/core/map/HashMap.gw)
+            for ms in c.file_modules.values() { if has_text(ms, full) { got.push_back(full); return got } }
+        }
+        if found == 0 {                                // another name of a std module whose files are called differently
+            for f in c.list_gw(c.std_dir, true) {
+                if c.skip_for_target(f) || to_slash(f).contains("/win32/") { continue }
+                ms := c.declared_modules(f) else { continue }
+                if has_text(&ms, full) { found += c.take_file(f, &got) else { return !!Error(err) } }
+            }
+        }
+        if found == 0 && name == "browser" && c.tg.os != "Browser" { return !!Error(diag(from_file, 0, "module 'browser' only exists for the browser", "build with --target browser-wasm32, or put the import in a `const if __MYOS == \"Browser\"` block")) }
+        if found == 0 && (name == "win32" || name.starts_with("win32::")) {
+            if c.tg.os != "Windows" { return !!Error(diag(from_file, 0, "module '$(name)' only exists for Windows targets", "build with --target windows-x64 (or another windows-* target), or put the import in a `const if __MYOS == \"Windows\"` block")) }
+            if !os::is_file(join_file(c.std_dir, "oses/windows/win32/win32.gw")) { return !!Error(diag(from_file, 0, "the Win32 bindings are not installed, so module '$(name)' cannot be found", "run setup.ps1 (or setup.sh), which unpacks tools/win32-bindings.zip into std/oses/windows/win32, or run `python tools/gen_win32.py`")) }
+            return !!Error(diag(from_file, 0, "there is no Win32 module '$(name)'", "std/oses/windows/win32/MODULES.txt lists them all; each is a win32metadata namespace, e.g. win32::ui::windows_and_messaging"))
+        }
+        if found == 0 {
+            mut where := ""
+            for d in dirs { if d.len > 0 { where = if where.len == 0 then d else "$(where), $(d)" } }
+            path := "$(name)".replace("::", "/")
+            return !!Error(diag(from_file, 0, "cannot find module '$(name)' to import",
+                "looked for $(path).gw, a folder $(path)/, and files that say `module $(name)` in $(where) and in the standard library; add the package's folder with -I (gwpm does this for dependencies)"))
+        }
+        add_new(&got, full)                            // also the name as written
+        return got
+    }
+    // loads a file that an import found; how many files that were (0 when it is for another target)
+    func take_file(f: str, got: &Vector[Text]) -> usize, !!Diag {
+        if c.skip_for_target(f) { return 0 }
+        c.load_file(f) else { if !c.keep_going { return !!Error(err) }; c.diags.push_back(err) }
+        for m in c.modules_in(f) { add_new(got, m) }
+        return 1
+    }
+    // `import "../modules/shop"`: a path from the importing file's folder (or an absolute one). It names a file (`.gw` may be
+    // left out) or a folder (all its .gw files), with patterns per path part, and `**` for any number of folders.
+    func path_import(pattern: Text, from_dir: str, from_file: str) -> Vector[Text], !!Diag {
+        pat := to_slash("$(pattern)")
+        if pat.len == 0 { return !!Error(diag(from_file, 0, "`import \"\"`: the path is empty")) }
+        mut parts := pat.split('/')
+        mut base := if from_dir.len == 0 then "." else from_dir
+        if pat.starts_with("/") { base = "/" }
+        else if pat.len > 1 && pat.data[1] == ':' { base = "$(parts.as_slice()[0])/"; parts.as_slice()[0] = "" }
+        mut hits: Vector[str]
+        walk_pattern(base, parts.as_slice(), &hits)
+        mut files: Vector[str]
+        for h in hits { if os::is_dir(h) { for f in c.list_gw(h, false) { files.push_back(f) } } else { files.push_back(h) } }
+        mut got: Vector[Text]
+        mut seen: Vector[Text]
+        for f in files {
+            k := c.canon(f)
+            if c.skip_for_target(f) || has_text(&seen, k) { continue }
+            seen.push_back(k)
+            c.take_file(f, &got) else { return !!Error(err) }
+        }
+        if seen.len() == 0 {
+            return !!Error(diag(from_file, 0, "no file or folder matches the import \"$(pattern)\"",
+                "the path is relative to $(if from_dir.len == 0 then "." else from_dir); it can name a .gw file (the .gw may be left out) or a folder, and use * ? [..] and **"))
+        }
+        if got.len() == 0 { return !!Error(diag(from_file, 0, "the import \"$(pattern)\" matches files that declare no module", "give the files a `module name` line")) }
+        return got
+    }
+
+    // ---- the names of modules
+    // the module that a file means with `module m`. In the program, a name that only the std uses is free
+    func declared_name(m: Text, in_std: bool) -> Text {
+        if in_std { return main_name(&c.std_names, m) }
+        return if c.user_modules.contains(m) then main_name(&c.other_names, m) else m
+    }
+    // `module a, b, c`: a, b and c are the same module from now on. The files that say so may be loaded in any order, so a and
+    // b may have been two modules until now
+    func join_names(written: &Vector[Text], in_std: bool) {
+        if written.len() == 0 { return }
+        main := c.declared_name(norm_mod(written.as_slice()[0]), in_std)
+        for w in written {
+            n := norm_mod(w)
+            was := c.declared_name(n, in_std)
+            if was != main {
+                mut names: Vector[Text]
+                for x in (if in_std then c.std_names.entries() else c.other_names.entries()) { if *x.value == was && (in_std || c.user_modules.contains(*x.key)) { names.push_back(*x.key) } }
+                names.push_back(was)
+                for k in names { c.name_module(k, main, in_std) }
+                mut used := false
+                for ms in c.file_modules.values() { if has_text(ms, was) { used = true; break } }
+                if used { c.move_module(was, main, in_std) }
+            }
+            c.name_module(n, main, in_std)
+        }
+    }
+    func name_module(n: Text, main: Text, in_std: bool) {
+        if in_std {
+            if n != main { c.std_names.insert(n, main) }
+            if c.user_modules.contains(n) { return }
+        }
+        else { c.user_modules.insert(n) }
+        c.other_names.remove(n)
+        if n != main { c.other_names.insert(n, main) }
+        for_tables: [5]&DeclTable = [&c.structs, &c.enums, &c.variants, &c.aliases, &c.consts]
+        for t in for_tables { t.other_names.remove(n); if n != main { t.other_names.insert(n, main) } }
+    }
+    // everything that module `from` declared so far belongs to module `to`
+    func move_module(from: Text, to: Text, in_std: bool) {
+        for_tables: [5]&DeclTable = [&c.structs, &c.enums, &c.variants, &c.aliases, &c.consts]
+        for k, t in for_tables {
+            for i in 0..t.all.len() {
+                d := &t.all.as_slice()[i]
+                if d.module_name != from || c.is_std(d.file) != in_std { continue }
+                *mut d.module_name = to
+                *mut d.key = decl_key(d.name, to, d.file)
+                if k == 0 { x := c.ast.structs.at(d.id); *mut x.module_name = to; c.name_twice("struct", d.name, to, d.file, x.pos) }
+                if k == 1 { x := c.ast.enums.at(d.id); *mut x.module_name = to; c.name_twice("enum", d.name, to, d.file, x.pos) }
+                if k == 2 { x := c.ast.variants.at(d.id); *mut x.module_name = to; c.name_twice("variant", d.name, to, d.file, x.pos) }
+                if k == 3 { x := c.ast.aliases.at(d.id); *mut x.module_name = to; if !c.names_itself(x) { c.name_twice("type", d.name, to, d.file, x.pos) } }
+                if k == 4 { x := c.ast.consts.at(d.id); *mut x.module_name = to; c.name_twice(if x.is_var then "global" else "constant", d.name, to, d.file, x.pos) }
+            }
+        }
+        for i in 1..c.ast.funcs.len() {
+            f := c.ast.funcs.at(i)
+            if f.module_name != from || f.file.len == 0 || c.is_std(f.file) != in_std { continue }
+            *mut f.module_name = to
+            same := c.same_named(f)
+            if same { if has_index(same, i) { c.check_twice(i) } }
+        }
+        mut moved: Vector[usize]
+        for i in 1..c.ast.traits.len() { t := c.ast.traits.at(i); if t.module_name == from && t.file.len > 0 && c.is_std(t.file) == in_std { moved.push_back(i) } }
+        for i in moved {
+            t := c.ast.traits.at(i)
+            same := c.traits.get(t.name) else { continue }
+            if !has_index(same, i) { continue }                    // already part of another block of that trait
+            mut rest: Vector[usize]
+            for x in same { if x != i { rest.push_back(x) } }
+            c.traits.insert(t.name, rest)
+            *mut t.module_name = to
+            c.add_trait(i, t.file)
+        }
+        may := c.module_imports.get(from)
+        if may { all: Vector[Text] = may.clone() else { return }; for m in all { add_name(&c.module_imports, to, m) } }
+    }
+
+    // ---- declarations
+    func collect(items: &Vector[usize], file: str) -> !!Diag {
+        in_std := c.is_std(file)
+        for i in items {
+            it := c.ast.item(i)
+            match it.data {
+                ItemData::Module(_names) then { }
+                ItemData::Import(m) then { c.pending.push_back(Import { name: m.name, is_path: m.is_path }) }
+                ItemData::Func(id) then {
+                    f := c.ast.funcs.at(id)
+                    *mut f.module_name = c.declared_name(norm_mod(f.module_name), in_std)
+                    *mut f.file = file
+                    if f.is_guarded { c.any_guarded = true }
+                    c.check_twice(id)
+                    add_to(if f.has_receiver then &c.methods else &c.funcs, f.name, id)
+                }
+                ItemData::Struct(id) then {
+                    d := c.ast.structs.at(id)
+                    *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std)
+                    *mut d.file = file
+                    if d.is_guarded { c.any_guarded = true }
+                    // `str` is built into the compiler (with the same layout)
+                    if !(d.name == "str" && d.is_std_type) { c.name_twice("struct", d.name, d.module_name, file, it.pos); c.structs.add(d.name, d.module_name, file, id) }
+                }
+                ItemData::Enum(id) then { d := c.ast.enums.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice("enum", d.name, d.module_name, file, it.pos); c.enums.add(d.name, d.module_name, file, id) }
+                ItemData::Variant(id) then { d := c.ast.variants.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice("variant", d.name, d.module_name, file, it.pos); c.variants.add(d.name, d.module_name, file, id) }
+                ItemData::Alias(id) then { d := c.ast.aliases.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; if !c.names_itself(d) { c.name_twice("type", d.name, d.module_name, file, it.pos) }; c.aliases.add(d.name, d.module_name, file, id) }
+                ItemData::Const(id) then { d := c.ast.consts.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice(if d.is_var then "global" else "constant", d.name, d.module_name, file, it.pos); c.consts.add(d.name, d.module_name, file, id) }
+                ItemData::Receiver(inner) then { c.collect(&inner, file) else { return !!Error(err) } }
+                ItemData::Trait(id) then { c.add_trait(id, file) }
+                ItemData::Stop(x) then { m := c.ct_string(x, file) else { return !!Error(err) }; return !!Error(diag(file, it.pos, "$(m)")) }
+                ItemData::ConstIf(b) then {
+                    v := c.ceval(b.cond, file) else { return !!Error(err) }
+                    x := v else { return !!Error(diag(file, it.pos, "const-if condition is not a compile-time constant")) }
+                    c.collect(if truthy(x) then &b.then_items else &b.else_items, file) else { return !!Error(err) }
+                }
+            }
+        }
+    }
+    func names_itself(d: &TypeAlias) -> bool { return d.target != 0 && c.ast.ty(d.target).kind == TypeKind::named && c.ast.ty(d.target).name == d.name }          // type X = struct X { }
+    // the types of a module have different names, and so have its constants and globals
+    func name_twice(kind: Text, name: Text, module_name: Text, file: str, pos: u32) {
+        value := kind == "constant" || kind == "global"
+        key: Text = "$(if value then "v" else "t")$(module_name)|$(name)$(if name.starts_with("#") then "|$(c.canon(file))" else "")"
+        first := c.first_at.get(key)
+        if first {
+            place_ := if module_name.len == 0 then "" else " in module '$(module_name)'"
+            c.diags.push_back(diag(file, pos, "$(kind) '$(name)' is defined twice$(place_)", "the first $(*first); rename or remove one of them"))
+            return
+        }
+        c.first_at.insert(key, "$(kind) is at $(short_file(file)):$(pos_line(pos))")
+    }
+    // are two receiver patterns the same? The names of type variables do not matter: Vector[type T] is Vector[type U]
+    func same_receiver(i: usize, j: usize, vars: &Vector[Text], others: &Vector[Text]) -> bool {
+        if i == 0 || j == 0 { return i == j }
+        a := c.ast.ty(i)
+        b := c.ast.ty(j)
+        if a.kind != b.kind || a.kind == TypeKind::type_of || a.args.len() != b.args.len() { return false }
+        if a.kind == TypeKind::binder {
+            for k, v in vars { w := others.as_slice()[k]; if v == a.name || w == b.name { return v == a.name && w == b.name } }
+            vars.push_back(a.name)
+            others.push_back(b.name)
+            if a.bounds.len() != b.bounds.len() { return false }          // [type T: Display] beside [type T]
+            for x in a.bounds { mut has := false; for y in b.bounds { if c.ast.ty(x).name == c.ast.ty(y).name { has = true } }; if !has { return false } }
+            return true
+        }
+        if a.name != b.name { return false }
+        if a.kind == TypeKind::array {
+            if a.len == 0 || b.len == 0 { return false }
+            x := c.ast.ex(a.len)
+            y := c.ast.ex(b.len)
+            if x.kind != y.kind || !((x.kind == ExprKind::int && x.iv == y.iv) || (x.kind == ExprKind::ident && x.s == y.s)) { return false }
+        }
+        for k, x in a.args { if !c.same_receiver(x, b.args.as_slice()[k], vars, others) { return false } }
+        return c.same_receiver(a.inner, b.inner, vars, others)
+    }
+    // one module may define a function once: a call could only ever reach the first one. Not the same function: one of
+    // another module, of another receiver type (Vector[u8] beside Vector[type T]), a `#name` of another file, the other
+    // branch of a `const if`. Repeating an extern declaration is harmless
+    func check_twice(id: usize) {
+        f := c.ast.fun(id)
+        same := c.same_named(f) else { return }
+        for i in same {
+            if i == id { continue }
+            o := c.ast.fun(i)
+            if o.module_name != f.module_name || (f.is_extern && o.is_extern) || (f.name.starts_with("#") && o.file != f.file && c.canon(o.file) != c.canon(f.file)) { continue }
+            mut vars: Vector[Text]
+            mut others: Vector[Text]
+            if f.has_receiver && (o.recv_static != f.recv_static || !c.same_receiver(o.recv_type, f.recv_type, &vars, &others)) { continue }
+            place_ := if f.module_name.len == 0 then "" else " in module '$(f.module_name)'"
+            c.diags.push_back(diag(f.file, f.pos, "$(if f.has_receiver then "method" else "function") '$(f.name)' is defined twice$(place_)",
+                "the first one is at $(short_file(o.file)):$(pos_line(o.pos)); rename or remove one of them"))
+            return
+        }
+    }
+    func same_named(f: &FuncDecl) -> ?&Vector[usize] { return if f.has_receiver then c.methods.get(f.name) else c.funcs.get(f.name) }
+    func add_trait(id: usize, file: str) {
+        t := c.ast.traits.at(id)
+        *mut t.module_name = c.declared_name(norm_mod(t.module_name), c.is_std(file))
+        *mut t.file = file
+        same := c.traits.get(t.name)
+        if same {
+            for i in same {
+                o := c.ast.traits.at(i)
+                if o.module_name != t.module_name { continue }            // `for Default => {}` and `for static Default => {}`
+                for f in t.methods { o.methods.push_back(f) }
+                for f in t.statics { o.statics.push_back(f) }
+                return
+            }
+        }
+        add_to(&c.traits, t.name, id)
+    }
+}
+
+func first_parts(v: &Vector[str], n: usize) -> Vector[str] { mut r: Vector[str]; for i in 0..n { r.push_back(v.as_slice()[i]) }; return r }
+// the names in `a::b, c` (what stands after `module`); true when it ends with a comma
+func add_names(line: Text, out: &Vector[Text]) -> bool {
+    mut i: usize = 0
+    for true {
+        for i < line.len && (line.data[i] == ' ' || line.data[i] == '\t') { i += 1 }
+        from := i
+        for i < line.len && (is_id_char(line.data[i]) || line.data[i] == ':') { i += 1 }
+        if i == from { return true }
+        add_new(out, norm_mod(cut(line, from, i)))
+        for i < line.len && (line.data[i] == ' ' || line.data[i] == '\t') { i += 1 }
+        if i >= line.len || line.data[i] != ',' { return false }
+        i += 1
+    }
+    return false
+}
+func has_index(v: &Vector[usize], x: usize) -> bool { for y in v { if y == x { return true } }; return false }
+func name_parts(name: Text) -> Vector[Text] {
+    mut v: Vector[Text]
+    mut from: usize = 0
+    for true {
+        k := name.find_from("::", from) else { break }
+        v.push_back(cut(name, from, k))
+        from = k + 2
+    }
+    v.push_back(cut(name, from, name.len))
+    return v
+}
+func walk_gw(dir: str, deep: bool, out: &Vector[str]) {
+    entries := os::list_dir(dir) else { return }
+    for e in entries {
+        p := join_file(dir, e.name)
+        if e.is_dir { if deep { walk_gw(p, true, out) } }
+        else if e.name.ends_with(".gw") && e.name.len > 3 { out.push_back(p) }
+    }
+}
+// the folder `name` or the file `name`.gw in dir, whatever its case; "" when there is none
+func child(dir: str, name: Text, folder: bool) -> str {
+    entries := os::list_dir(dir) else { return "" }
+    want := if folder then "$(name)" else "$(name).gw"
+    for e in entries { if e.is_dir == folder && same_name(e.name, want) { return join_file(dir, e.name) } }
+    return ""
+}
+// does the file lie in the folders that a::b::c names:  .../a/b/c.gw or .../a/b/c/C.gw
+func in_folders(f: str, segs: &Vector[Text]) -> bool {
+    dirs := to_slash(dir_of(f)).split('/')
+    mut n := dirs.len()
+    last := segs.as_slice()[segs.len() - 1]
+    if n > 0 && same_name(dirs.as_slice()[n - 1], "$(last)") { n -= 1 }
+    k := segs.len() - 1
+    if k > n { return false }
+    for i in 0..k { if !same_name(dirs.as_slice()[n - k + i], "$(segs.as_slice()[i])") { return false } }
+    return true
+}
+func walk_pattern(at: str, parts: []str, hits: &Vector[str]) {
+    if parts.len == 0 { hits.push_back(at); return }
+    seg := parts[0]
+    rest := unsafe { []str { data: parts.ptr + 1, len: parts.len - 1 } }
+    last := parts.len == 1
+    if seg == "" || seg == "." { walk_pattern(at, rest, hits); return }
+    if seg == ".." { walk_pattern(join_file(at, ".."), rest, hits); return }
+    if seg == "**" {
+        walk_pattern(at, rest, hits)
+        entries := os::list_dir(at) else { return }
+        for e in entries { if e.is_dir && !e.name.starts_with(".") { walk_pattern(join_file(at, e.name), parts, hits) } }
+        return
+    }
+    entries := os::list_dir(at) else { return }
+    wild := seg.contains("*") || seg.contains("?") || seg.contains("[")
+    for e in entries {
+        is_gw := !e.is_dir && e.name.ends_with(".gw")
+        if (!last && !e.is_dir) || (last && !e.is_dir && !is_gw) || (!wild && !last && !e.is_dir) { continue }
+        if glob_match(seg, e.name) || (last && is_gw && glob_match(seg, stem_of(e.name))) { walk_pattern(join_file(at, e.name), rest, hits) }
+    }
+}

@@ -1,0 +1,301 @@
+// gwpm: the manifest gawin.pl, dependencies, and the configuration ~/.gawin/config.pl
+module gwpm
+import plconf
+import semver
+
+pub struct Dep {
+    pub:
+    name: str
+    req: str               // version requirement text ("" = any)
+    path: str
+    git: str
+    tag: str
+    branch: str
+    rev: str
+    registry: str
+    line: i32
+}
+func new_dep() -> Dep { return Dep { name: "", req: "", path: "", git: "", tag: "", branch: "", rev: "", registry: "", line: 0 } }
+
+for d: Dep => {
+    func kind() -> str { return if d.path.len > 0 then "path" else if d.git.len > 0 then "git" else "registry" }
+    func pin() -> str { return if d.rev.len > 0 then d.rev else if d.tag.len > 0 then d.tag else d.branch }
+}
+
+pub struct Manifest {
+    pub:
+    file: str
+    dir: str
+    text: str
+    var_name: str
+    root: plconf::Value
+    name: str
+    description: str
+    main: str
+    src: str
+    license: str
+    repository: str
+    homepage: str
+    gawin_req: str
+    authors: core::vector::Vector[str]
+    keywords: core::vector::Vector[str]
+    version: semver::Version
+    deps: core::vector::Vector[Dep]
+    targets: core::vector::Vector[str]
+}
+
+func deps_vec() -> core::vector::Vector[Dep] { return core::vector::Vector[Dep]::new(4) else { panic("out of memory") } }
+
+func empty_manifest() -> Manifest {
+    return Manifest { file: "", dir: "", text: "", var_name: "", root: plconf::undef(), name: "", description: "", main: "", src: "src",
+                      license: "", repository: "", homepage: "", gawin_req: "", authors: strs(), keywords: strs(),
+                      version: semver::zero(), deps: deps_vec(), targets: strs() }
+}
+
+for m: Manifest => {
+    func src_dir() -> str {
+        p := join(m.dir, m.src)
+        return if os::is_dir(p) then p else m.dir
+    }
+    pub func clone() -> Manifest {
+        mut c := empty_manifest()
+        c.file = m.file
+        c.dir = m.dir
+        c.text = m.text
+        c.var_name = m.var_name
+        c.root = m.root.clone()
+        c.name = m.name
+        c.description = m.description
+        c.main = m.main
+        c.src = m.src
+        c.license = m.license
+        c.repository = m.repository
+        c.homepage = m.homepage
+        c.gawin_req = m.gawin_req
+        for x in m.authors.as_slice() { c.authors.push_back(x) }
+        for x in m.keywords.as_slice() { c.keywords.push_back(x) }
+        c.version = m.version
+        for x in m.deps.as_slice() { c.deps.push_back(x) }
+        for x in m.targets.as_slice() { c.targets.push_back(x) }
+        return c
+    }
+}
+
+func at_line(file: str, v: &plconf::Value) -> str { return "$(file):$(v.line):$(v.col)" }
+
+func want_str(file: str, v: &plconf::Value, what: str) -> str, !!Fail {
+    if v.kind == plconf::Kind::text || v.kind == plconf::Kind::num { return v.s }
+    return !!Error(fail("$(at_line(file, v)): $(what) must be a string, found $(v.kind_name())"))
+}
+func want_str_list(file: str, v: &plconf::Value, what: str) -> core::vector::Vector[str], !!Fail {
+    mut r := strs()
+    if v.is_no() { return r }
+    if v.kind == plconf::Kind::text { r.push_back(v.s); return r }
+    if v.kind != plconf::Kind::list { return !!Error(fail("$(at_line(file, v)): $(what) must be a list of strings")) }
+    for x in v.list.as_slice() { s := want_str(file, &x, what) else { return !!Error(err) }; r.push_back(s) }
+    return r
+}
+
+func parse_dep(file: str, v: &plconf::Value) -> Dep, !!Fail {
+    mut d := new_dep()
+    d.line = v.line
+    where := at_line(file, v)
+    if v.kind == plconf::Kind::text {                      // shorthand: "name" or "name@^1.2" (from the registry)
+        at := v.s.find("@")
+        if at != none { d.name = v.s.substr(0, at as isize); d.req = v.s.substr(at + 1, -1) } else { d.name = v.s }
+    } else if v.kind == plconf::Kind::hash {
+        ks := v.keys.as_slice()
+        vs := v.vals.as_slice()
+        for i in 0..ks.len {
+            k := ks[i]
+            x := &vs[i]
+            if k == "name" { d.name = want_str(file, x, "\"name\"") else { return !!Error(err) } }
+            else if k == "version" { d.req = want_str(file, x, "\"version\"") else { return !!Error(err) } }
+            else if k == "path" { d.path = want_str(file, x, "\"path\"") else { return !!Error(err) } }
+            else if k == "git" { d.git = want_str(file, x, "\"git\"") else { return !!Error(err) } }
+            else if k == "tag" { d.tag = want_str(file, x, "\"tag\"") else { return !!Error(err) } }
+            else if k == "branch" { d.branch = want_str(file, x, "\"branch\"") else { return !!Error(err) } }
+            else if k == "rev" { d.rev = want_str(file, x, "\"rev\"") else { return !!Error(err) } }
+            else if k == "registry" { d.registry = want_str(file, x, "\"registry\"") else { return !!Error(err) } }
+            else { return !!Error(fail("$(at_line(file, x)): unknown key \"$(k)\" in a dependency", "known keys: name, version, path, git, tag, branch, rev, registry")) }
+        }
+    } else {
+        return !!Error(fail("$(where): a dependency must be a hash { \"name\" => ..., ... } or a string \"name\", found $(v.kind_name())"))
+    }
+    if d.name.len == 0 { return !!Error(fail("$(where): a dependency needs a \"name\"")) }
+    if !valid_name(d.name) { return !!Error(fail("$(where): \"$(d.name)\" is not a valid package name", "package names are lowercase Gawin module names: letters, digits and _ (e.g. json_utils)")) }
+    if d.path.len > 0 && d.git.len > 0 { return !!Error(fail("$(where): dependency \"$(d.name)\" has both \"path\" and \"git\"; pick one")) }
+    refs := (if d.tag.len > 0 then 1 else 0) + (if d.branch.len > 0 then 1 else 0) + (if d.rev.len > 0 then 1 else 0)
+    if refs > 1 { return !!Error(fail("$(where): dependency \"$(d.name)\" gives more than one of \"tag\", \"branch\" and \"rev\"")) }
+    if refs > 0 && d.git.len == 0 { return !!Error(fail("$(where): \"tag\", \"branch\" and \"rev\" only make sense with \"git\"")) }
+    if d.registry.len > 0 && (d.git.len > 0 || d.path.len > 0) { return !!Error(fail("$(where): dependency \"$(d.name)\" gives \"registry\" together with \"git\" or \"path\"")) }
+    if d.git.len > 0 { check_url(d.git, "$(where): the git URL") else { return !!Error(err) } }
+    if refs > 0 { check_ref(d.pin(), "$(where): the ref") else { return !!Error(err) } }
+    if d.req.len > 0 {
+        _r := semver::parse_req(d.req) else { return !!Error(fail("$(where): $(err)", "examples: \"1.2.3\", \"^1.2\", \"~0.4\", \">=1.0, <2.0\", \"*\"")) }
+    }
+    return d
+}
+
+// parses manifest text; `dir` is where the package lives ("" for a manifest read out of git)
+func parse_manifest(text: str, label: str, dir: str) -> Manifest, !!Fail {
+    mut m := empty_manifest()
+    m.dir = dir
+    m.file = label
+    m.text = text
+    file := label
+    sts := plconf::parse(text, file) else { return !!Error(from_pl(err)) }
+    mut found := false
+    for st in sts.as_slice() {
+        if !found && st.value.kind == plconf::Kind::hash { found = true; m.var_name = st.name; m.root = st.value.clone() }
+    }
+    if !found { return !!Error(fail("$(file): expected `my $pkg = { ... };` (a hash)")) }
+    ks := m.root.keys.as_slice()
+    vs := m.root.vals.as_slice()
+    mut has_version := false
+    for i in 0..ks.len {
+        k := ks[i]
+        v := &vs[i]
+        if k == "name" { m.name = want_str(file, v, "\"name\"") else { return !!Error(err) } }
+        else if k == "version" {
+            has_version = true
+            s := want_str(file, v, "\"version\"") else { return !!Error(err) }
+            pv := semver::parse(s) else { return !!Error(fail("$(at_line(file, v)): \"$(s)\" is not a version", "use MAJOR.MINOR.PATCH, e.g. \"0.1.0\"")) }
+            if pv.parts != 3 || s.starts_with("v") || s.starts_with("V") { return !!Error(fail("$(at_line(file, v)): \"$(s)\" is not a version", "use MAJOR.MINOR.PATCH, e.g. \"0.1.0\"")) }
+            m.version = pv.version
+        }
+        else if k == "description" { m.description = want_str(file, v, "\"description\"") else { return !!Error(err) } }
+        else if k == "main" { m.main = want_str(file, v, "\"main\"") else { return !!Error(err) } }
+        else if k == "src" { m.src = want_str(file, v, "\"src\"") else { return !!Error(err) } }
+        else if k == "license" { m.license = want_str(file, v, "\"license\"") else { return !!Error(err) } }
+        else if k == "repository" { m.repository = want_str(file, v, "\"repository\"") else { return !!Error(err) } }
+        else if k == "homepage" { m.homepage = want_str(file, v, "\"homepage\"") else { return !!Error(err) } }
+        else if k == "authors" { m.authors = want_str_list(file, v, "\"authors\"") else { return !!Error(err) } }
+        else if k == "keywords" { m.keywords = want_str_list(file, v, "\"keywords\"") else { return !!Error(err) } }
+        else if k == "gawin" {
+            m.gawin_req = want_str(file, v, "\"gawin\"") else { return !!Error(err) }
+            _g := semver::parse_req(m.gawin_req) else { return !!Error(fail("$(at_line(file, v)): $(err)", "\"gawin\" is the gawinc version the package needs, e.g. \">=0.3\"")) }
+        }
+        else if k == "dependencies" {
+            if v.is_no() { continue }
+            if v.kind != plconf::Kind::list { return !!Error(fail("$(at_line(file, v)): \"dependencies\" must be a list [ ... ] or no, found $(v.kind_name())")) }
+            for dv in v.list.as_slice() {
+                dep := parse_dep(file, &dv) else { return !!Error(err) }
+                for o in m.deps.as_slice() { if o.name == dep.name { return !!Error(fail("$(at_line(file, &dv)): dependency \"$(dep.name)\" is listed twice")) } }
+                m.deps.push_back(dep)
+            }
+        }
+        else if k == "targets" {
+            if v.is_no() { continue }
+            if v.kind != plconf::Kind::list { return !!Error(fail("$(at_line(file, v)): \"targets\" must be a list of target names")) }
+            for t in v.list.as_slice() {
+                tn := want_str(file, &t, "a target") else { return !!Error(err) }
+                if !known_target(tn) { return !!Error(fail("$(at_line(file, &t)): unknown target \"$(tn)\"", "valid targets: linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 browser-wasm32 none-x64 none-arm64")) }
+                m.targets.push_back(tn)
+            }
+        }
+        else if k == "documentation" || k == "readme" || k == "edition" || k == "metadata" { }
+        else {
+            return !!Error(fail("$(at_line(file, v)): unknown key \"$(k)\" in $(MANIFEST)",
+                "known keys: name, version, description, authors, license, main, src, dependencies, targets, gawin, homepage, repository, keywords (put anything else under \"metadata\")"))
+        }
+    }
+    if m.name.len == 0 { return !!Error(fail("$(file): the package needs a \"name\"")) }
+    if !valid_name(m.name) { return !!Error(fail("$(file): \"$(m.name)\" is not a valid package name", "package names are lowercase Gawin module names: letters, digits and _")) }
+    if !has_version { return !!Error(fail("$(file): the package needs a \"version\" (e.g. \"0.1.0\")")) }
+    return m
+}
+
+func load_manifest(dir: str) -> Manifest, !!Fail {
+    d := absolute(dir)
+    f := join(d, MANIFEST)
+    if !os::is_file(f) { return !!Error(fail("no $(MANIFEST) in $(d)", "create one with `gwpm init`")) }
+    text := read_file(f) else { return !!Error(err) }
+    mut m := parse_manifest(text, f, d) else { return !!Error(err) }
+    m.file = f
+    return m
+}
+
+// replaces (or adds) the "dependencies" entry in the manifest text, keeping everything else (comments included) as written
+func with_dependencies(m: &Manifest, deps: &plconf::Value) -> str {
+    out := m.text
+    text := if deps.list.len() == 0 then "no" else plconf::to_text(deps, 1)
+    cur := m.root.get("dependencies")
+    if cur != none { return "$(out.substr(0, cur.begin as isize))$(text)$(out.substr(cur.end, -1))" }
+    close := m.root.end - 1                                // the hash's closing `}`
+    ins := "    \"dependencies\" => $(text),\n"
+    if m.root.keys.len() > 0 {
+        last_end := m.root.vals.as_slice()[m.root.vals.len() - 1].end
+        comma_at := out.find_from(",", last_end)
+        mut comma := false
+        if comma_at != none { comma = comma_at < close && out.substr(last_end, comma_at as isize).trim().len == 0 }
+        mut line_start := close
+        nl := out.substr(0, close as isize).rfind("\n")
+        if nl != none { if nl >= last_end { line_start = nl + 1 } }
+        mut r := "$(out.substr(0, line_start as isize))$(ins)$(out.substr(line_start, -1))"
+        if !comma { r = "$(r.substr(0, last_end as isize)),$(r.substr(last_end, -1))" }
+        return r
+    }
+    return "$(out.substr(0, close as isize))\n$(ins)$(out.substr(close, -1))"
+}
+
+func dep_to_value(d: &Dep) -> plconf::Value {
+    mut h := plconf::new_hash()
+    h.set("name", plconf::text(d.name))
+    if d.req.len > 0 { h.set("version", plconf::text(d.req)) }
+    if d.path.len > 0 { h.set("path", plconf::text(d.path)) }
+    if d.git.len > 0 { h.set("git", plconf::text(d.git)) }
+    if d.tag.len > 0 { h.set("tag", plconf::text(d.tag)) }
+    if d.branch.len > 0 { h.set("branch", plconf::text(d.branch)) }
+    if d.rev.len > 0 { h.set("rev", plconf::text(d.rev)) }
+    if d.registry.len > 0 { h.set("registry", plconf::text(d.registry)) }
+    return h
+}
+
+// ================================================================ configuration: ~/.gawin/config.pl
+//     my $config = { "registry" => "<url or folder>", "registries" => { "work" => "<url>" }, "offline" => no };
+pub struct Config {
+    pub:
+    registry: str
+    registry_set: bool
+    names: core::vector::Vector[str]
+    urls: core::vector::Vector[str]
+    offline: bool
+}
+
+func load_config() -> Config, !!Fail {
+    mut c := Config { registry: "", registry_set: false, names: strs(), urls: strs(), offline: false }
+    cfg := join(gawin_home(), "config.pl")
+    if !os::is_file(cfg) { return c }
+    text := read_file(cfg) else { return !!Error(err) }
+    sts := plconf::parse(text, cfg) else { return !!Error(from_pl(err)) }
+    for st in sts.as_slice() {
+        if st.value.kind != plconf::Kind::hash { continue }
+        ks := st.value.keys.as_slice()
+        vs := st.value.vals.as_slice()
+        for i in 0..ks.len {
+            k := ks[i]
+            v := &vs[i]
+            if k == "registry" {
+                c.registry = if v.is_no() then "" else want_str(cfg, v, "\"registry\"") else { return !!Error(err) }
+                c.registry_set = true
+            } else if k == "registries" {
+                if v.kind != plconf::Kind::hash { return !!Error(fail("$(at_line(cfg, v)): \"registries\" must be a hash { \"name\" => \"url\" }")) }
+                rk := v.keys.as_slice()
+                rv := v.vals.as_slice()
+                for j in 0..rk.len { u := want_str(cfg, &rv[j], "a registry") else { return !!Error(err) }; c.names.push_back(rk[j]); c.urls.push_back(u) }
+            } else if k == "offline" { c.offline = !v.is_no() }
+            else { return !!Error(fail("$(at_line(cfg, v)): unknown key \"$(k)\" in config.pl", "known keys: registry, registries, offline")) }
+        }
+    }
+    return c
+}
+
+for cf: Config => {
+    func named(n: str) -> ?str {
+        ns := cf.names.as_slice()
+        us := cf.urls.as_slice()
+        for i in 0..ns.len { if ns[i] == n { return us[i] } }
+        return none
+    }
+}

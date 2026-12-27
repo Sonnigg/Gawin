@@ -1,0 +1,379 @@
+// Completion and signature help.
+module gawinc
+import core::vector
+
+func no_items() -> Text { return "{\"isIncomplete\":false,\"items\":[]}" }
+func item_kind(k: DefKind) -> i32 {
+    return match k {
+        .function then 3
+        .method then 2
+        .record then 22
+        .choice, .variant then 13
+        .alias then 25
+        .constant then 21
+        .global, .local, .param then 6
+        .field then 5
+        .member, .case then 20
+        .trait then 8
+    }
+}
+// before the `[` that closes at `e` (just past its `]`)
+func before_brackets(t: Text, e: usize) -> usize {
+    mut depth := 0
+    mut k := e
+    for k > 0 { k -= 1; if t.data[k] == ']' { depth += 1 } else if t.data[k] == '[' { depth -= 1; if depth == 0 { break } } }
+    return k
+}
+
+for *mut s: Server => {
+    func item(label: Text, kind: i32, detail: Text, doc: Text, sort: Text, insert: Text, snippet: bool) -> Text {
+        return obj(["label", json_str(label), "kind", num(kind), "detail", if detail.len > 0 then json_str(detail) else "", "documentation", if doc.len > 0 then s.markup(doc) else "", "sortText", json_str("$(sort)$(label)"),
+            "insertText", if insert.len > 0 then json_str(insert) else "", "insertTextFormat", if insert.len > 0 && snippet && s.snippets then "2" else ""])
+    }
+    func def_item(a: &Analysis, d: &Def, sort: Text, detail: Text) -> Text {
+        mut det := if detail.len > 0 then detail else s.render(a, d, 0)
+        mut ins: Text = ""
+        mut snip := false
+        if d.kind == DefKind::function || d.kind == DefKind::method {
+            k := det.rfind("\n")
+            if k { det = cut(det, k + 1, det.len) }
+            if !s.snippets { ins = d.name } else if a.c.ast.fun(d.decl).params.len() == 0 { ins = "$(d.name)()" } else { ins = "$(d.name)(\$1)"; snip = true }
+        }
+        if d.kind == DefKind::case && s.snippets && a.c.ast.variants.at(d.decl).cases.as_slice()[d.at].payload.len() > 0 { ins = "$(d.name)(\$1)"; snip = true }
+        return s.item(d.name, item_kind(d.kind), det, s.doc_comment(&d.loc), sort, ins, snip)
+    }
+    func may_see(d: &Def, module_name: Text, file: Text) -> bool {
+        if d.module_name == "grt" && module_name != "grt" { return !d.name.starts_with("__") && !d.name.starts_with("sys_") }
+        if d.name.starts_with("#") { return d.loc.file == file }
+        return d.is_pub || d.module_name == module_name
+    }
+
+    // the type of the names `a.b.c` that end at `end`; 0 when it is not known
+    func type_before(a: &Analysis, path: Text, line: i32, t: Text, end: usize) -> usize {
+        mut names: Stack[Span]
+        mut i := end
+        for true {
+            mut b := i
+            for b > 0 && is_word(t.data[b - 1]) { b -= 1 }
+            if b > 0 && t.data[b - 1] == '#' { b -= 1 }
+            if b == i { return 0 }
+            names.push(Span { b: b, e: i })
+            if b > 0 && t.data[b - 1] == '.' { i = b - 1; continue }
+            break
+        }
+        first := names.pop() else { return 0 }
+        name := cut(t, first.b, first.e)
+        mut ty: usize = 0
+        r := a.ref_at(path, line, first.b as i32)
+        if r { ty = r.ty }
+        ds := a.defs.as_slice()
+        if ty == 0 {                                           // the nearest variable of that name above, in the same function
+            l := s.lines(path)
+            mut top := line                                    // the line of the function, and the one of its receiver
+            for top > 0 && !l.line(top).contains("func ") { top -= 1 }
+            mut head := top
+            for head > 0 && !(l.line(head).trim().starts_with("for ") && l.line(head).contains("=>")) { head -= 1 }
+            mut best := ds.len
+            for k in a.order { d := &ds[k]; if d.name == name && (d.kind == DefKind::local || d.kind == DefKind::param) && d.loc.line <= line && (d.loc.line >= top || d.loc.line == head) && d.loc.file == path && (best == ds.len || d.loc.line > ds[best].loc.line) { best = k } }
+            if best < ds.len { ty = ds[best].ty }
+        }
+        if ty == 0 { for x in a.refs { if x.ty == 0 { continue }; d := a.def(x.key) else { continue }; if d.name == name && (d.kind == DefKind::constant || d.kind == DefKind::global) { ty = x.ty; break } } }
+        for true {
+            part := names.pop() else { break }
+            field := cut(t, part.b, part.e)
+            ty = a.behind_refs(ty)
+            mut next: usize = 0
+            if ty != 0 && a.c.k(ty) == Kind::record { a.with_fields(ty); for f in a.c.si(ty).fields { if f.name == field { next = f.ty } } }
+            ty = next
+        }
+        return ty
+    }
+    func member_items(a: &Analysis, t0: usize, module_name: Text, file: Text, out: &Vector[Text]) {
+        t := a.behind_refs(t0)
+        if t == 0 { return }
+        c := &a.c
+        k := c.k(t)
+        mut have: core::map::HashSet[Text]
+        if k == Kind::record {
+            a.with_fields(t)
+            x := c.ast.structs.at(c.si(t).decl)
+            key := rec_key("s", x.file, x.pos, x.name)
+            for f in c.si(t).fields {
+                if f.name.starts_with("__") { continue }
+                det: Text = "$(f.name): $(c.show(f.ty))"
+                d := a.def("$(key).$(f.name)")
+                if d {
+                    if (!d.is_pub && d.module_name != module_name && d.module_name != "grt") || (d.name.starts_with("#") && d.loc.file != file) { continue }
+                    out.push_back(s.def_item(a, d, "0", det))
+                } else { out.push_back(s.item(f.name, 5, det, "", "0", "", false)) }
+                have.insert(f.name)
+            }
+        }
+        bounds := c.stand_ins.get(t)                           // a type variable: what its traits give
+        if bounds { for id in bounds { for f in c.ast.traits.at(id).methods { n := c.ast.fun(f).name; if have.insert(n) { d := a.def(rec_key("f", c.ast.traits.at(id).file, c.ast.fun(f).pos, n)); if d { out.push_back(s.def_item(a, d, "0", "")) } } } } }
+        for n in sorted_keys(&c.methods) {
+            if have.contains(n) || n == "drop" || n.starts_with("__") { continue }
+            mut sub: Subst
+            id := c.find_method(t, n, false, &sub, false) else 0
+            *mut c.failed = false
+            if id == 0 { continue }
+            f := c.ast.fun(id)
+            d := a.def(rec_key("f", f.file, f.pos, f.name))
+            if d { if !s.may_see(d, module_name, file) && d.module_name != module_name { continue }; out.push_back(s.def_item(a, d, "1", "")) }
+            else { out.push_back(s.item(n, 2, function_text_of(c, id), "", "1", "", false)) }
+            have.insert(n)
+        }
+        if (k == Kind::slice || k == Kind::text || k == Kind::array) && !have.contains("len") { out.push_back(s.item("len", 2, "len() -> usize", "Number of elements.", "1", "len()", false)) }
+        if k == Kind::opt { for n in ["unwrap", "unwrap_or", "is_none", "not_none", "unpack"] { m := n.to_utf8(); if !have.contains(m) { out.push_back(s.item(m, 2, "$(m)()", "Optional helper.", "1", "$(m)()", false)) } } }
+        if k == Kind::pointer {
+            out.push_back(s.item("volatile_read", 2, "volatile_read() -> T", "Volatile access through a raw pointer (in `unsafe`).", "1", "volatile_read()", false))
+            out.push_back(s.item("volatile_write", 2, "volatile_write(value: T)", "Volatile access through a raw pointer (in `unsafe`).", "1", "volatile_write()", false))
+        }
+    }
+    func import_items(a: &Analysis, path: Text, out: &Vector[Text]) {
+        mut files: Vector[Text]
+        files_under(s.std_dir, 2000, &files)
+        mut dirs: Vector[Text]
+        dirs.push_back(folder_of(path))
+        for d in s.setup(path, false, s.target_of(path)).include_dirs { dirs.push_back(d) }
+        for d in dirs { es := os::list_dir("$(d)") else { continue }; for e in es { if !e.is_dir && e.name.ends_with(".gw") { files.push_back(file_in(d, "$(e.name)")) } } }
+        mut names: Vector[Text]
+        mut seen: core::map::HashSet[Text]
+        for f in files {
+            if a.c.skip_for_target("$(f)") || f.replace("\\", "/").to_lower().contains("/grt/") { continue }
+            n := name_only(f).to_lower()
+            if !n.contains("-") && n != name_only(path).to_lower() && seen.insert(n) { names.push_back(n) }
+        }
+        core::sort::sort(names.as_slice())
+        for n in names { out.push_back(s.item(n, 9, "module", "", "0", "", false)) }
+    }
+    // Name::...
+    func path_items(a: &Analysis, path: Text, module_name: Text, qual0: Text, out: &Vector[Text]) {
+        qual := main_name(&a.c.other_names, norm_mod(qual0))
+        last := last_name(qual)
+        ds := a.defs.as_slice()
+        for i in a.order {
+            d := &ds[i]
+            mut yes_ := (d.kind == DefKind::member || d.kind == DefKind::case) && d.container == last
+            if d.kind == DefKind::method { f := a.c.ast.fun(d.decl); if f.recv_static && f.recv_type != 0 && last_name(a.c.ast.ty(f.recv_type).name) == last && d.name != "drop" { yes_ = true } }
+            if !yes_ && d.module_name == qual && s.may_see(d, module_name, path) { yes_ = d.kind == DefKind::function || d.kind == DefKind::record || d.kind == DefKind::choice || d.kind == DefKind::variant || d.kind == DefKind::alias || d.kind == DefKind::constant || d.kind == DefKind::global }
+            if yes_ { out.push_back(s.def_item(a, d, "0", "")) }
+        }
+        for m in a.modules {
+            if !m.name.starts_with("$(qual)::") { continue }
+            rest := cut(m.name, qual.len + 2, m.name.len)
+            part := cut(rest, 0, rest.find("::") else rest.len)
+            out.push_back(s.item(part, 9, "module $(qual)::$(part)", "", "2", "", false))
+        }
+    }
+    // everything that can be named here
+    func scope_items(a: &Analysis, w: &Where, module_name: Text, word: i32, out: &Vector[Text]) {
+        ds := a.defs.as_slice()
+        t := s.text(w.path)
+        l := s.lines(w.path)
+        mut have: core::map::HashSet[Text]
+        mut fun := ds.len                                      // the function around the cursor
+        for i in a.order { d := &ds[i]; if (d.kind == DefKind::function || d.kind == DefKind::method) && d.loc.line <= w.line && d.loc.file == w.path && (fun == ds.len || d.loc.line > ds[fun].loc.line) { fun = i } }
+        if fun < ds.len {
+            e := block_end(t, &classify(t), l.offset(ds[fun].loc.line, ds[fun].loc.col)) else t.len
+            if e >= l.offset(w.line, w.col) {
+                mut names: Vector[Text]
+                mut last: core::map::HashMap[Text, usize]
+                for i in a.order {
+                    d := &ds[i]
+                    if (d.kind != DefKind::local && d.kind != DefKind::param) || d.loc.line < (if s.plain then ds[fun].loc.line else ds[fun].loc.line - 1000000) || d.loc.line > w.line || d.loc.file != w.path || (d.loc.line == w.line && d.loc.col >= word) { continue }
+                    // a receiver is written above the function
+                    if d.loc.line < ds[fun].loc.line && !(a.c.ast.fun(ds[fun].decl).has_receiver && a.c.ast.fun(ds[fun].decl).recv_name == d.name && d.loc.line == pos_line(a.c.ast.ty(a.c.ast.fun(ds[fun].decl).recv_type).pos) as i32 - 1) { continue }
+                    k := last.get(d.name)
+                    if k { if d.loc.line > ds[*k].loc.line { last.insert(d.name, i) } } else { names.push_back(d.name); last.insert(d.name, i) }
+                }
+                core::sort::sort(names.as_slice())
+                for n in names { i := last.get(n) else { continue }; out.push_back(s.def_item(a, &ds[*i], "0", "")); have.insert(n) }
+            }
+        }
+        for i in a.order {
+            d := &ds[i]
+            if d.kind == DefKind::local || d.kind == DefKind::param || d.kind == DefKind::field || d.kind == DefKind::member || d.kind == DefKind::case || d.kind == DefKind::method || have.contains(d.name) { continue }
+            same := d.module_name == module_name && (!d.is_std || module_name == "grt" || !s.plain)
+            ok := (same && !(d.name.starts_with("#") && d.loc.file != w.path)) || (d.module_name == "grt" && d.is_pub) || (d.module_name == "core::io" && d.is_pub && d.kind == DefKind::function)          // print, panic, ... need no import
+            if !ok { continue }
+            out.push_back(s.def_item(a, d, if d.is_std then "2" else "1", ""))
+            have.insert(d.name)
+        }
+        for b in LS_BUILTINS { n := b.to_utf8(); if !have.contains(n) { out.push_back(s.item(n, 3, builtin_signature(n), builtin_doc(n), "2", if s.snippets then "$(n)(\$1)" else "", true)) } }
+        for m in a.modules {
+            if m.name == module_name || m.name == "grt" { continue }
+            top := cut(m.name, 0, m.name.find("::") else m.name.len)
+            if have.insert("mod:$(top)") { out.push_back(s.item(top, 9, "module", "", "3", "", false)) }
+        }
+        for b in LS_KEYWORDS { n := b.to_utf8(); out.push_back(s.item(n, 14, "keyword", keyword_doc(n), "4", "", false)) }
+        for b in LS_PRIMS { n := b.to_utf8(); out.push_back(s.item(n, 25, "built-in type", prim_doc(n), "3", "", false)) }
+        if !s.snippets { return }
+        out.push_back(s.item("func", 15, "function", "", "5", "func \${1:name}(\${2}) {\n\t\$0\n}", true))
+        out.push_back(s.item("struct", 15, "struct", "", "5", "struct \${1:Name} {\n\tpub:\n\t\${2:field}: \${3:i32}\n}", true))
+        out.push_back(s.item("for in", 15, "loop over a range", "", "5", "for \${1:i} in \${2:0}..\${3:n} {\n\t\$0\n}", true))
+        out.push_back(s.item("match", 15, "match expression", "", "5", "match \${1:value} {\n\t\${2:pattern} then \${3:result}\n\tdefault then \${4:other}\n}", true))
+        out.push_back(s.item("else err", 15, "handle an error", "", "5", "else {\n\t\${1:return !!Error(err)}\n}", true))
+        out.push_back(s.item("receiver", 15, "methods for a type", "", "5", "for \${1:v}: \${2:Type} => {\n\tfunc \${3:name}() {\n\t\t\$0\n\t}\n}", true))
+        out.push_back(s.item("main", 15, "main function", "", "5", "func main() {\n\t\$0\n}", true))
+    }
+    func completion(w: &Where) -> Text {
+        t := s.text(w.path)
+        l := s.lines(w.path)
+        line := l.line(w.line)
+        col := if w.col as usize > line.len then line.len else w.col as usize
+        off := l.offset(w.line, col as i32)
+        cls := classify(t)
+        if !s.plain && off > 0 && cls.as_slice()[off - 1] != CODE {          // //@win64
+            head := cut(line, 0, col)
+            at := head.rfind("@") else head.len
+            slashes := head.find("//") else head.len
+            if at < head.len && slashes < at && cut(head, slashes + 2, at).trim().len == 0 {
+                mut out: Vector[Text]
+                for i, m in target_marks() {
+                    out.push_back(obj(["label", json_str("@$(m.name)"), "kind", "14", "detail", json_str("look at this file for $(m.about)"), "sortText", json_str("$(if i < 9 then "0" else "1")$(m.name)"), "filterText", json_str("@$(m.name)"),
+                        "textEdit", obj(["range", s.range(w.path, w.line, at as i32, w.line, col as i32), "newText", json_str("@$(m.name)")])]))
+                }
+                return "{\"isIncomplete\":false,\"items\":$(arr(&out))}"
+            }
+        }
+        if off > 0 && cls.as_slice()[off - 1] != CODE {        // nothing inside strings and comments, but right behind a closing quote
+            q := t.data[off - 1]
+            if !(off < t.len && cls.as_slice()[off] == CODE && (q == '"' || q == '\'')) { return no_items() }
+        }
+        mut out: Vector[Text]
+        before := cut(line, 0, col)
+        mut word := col
+        for word > 0 && is_word(before.data[word - 1]) { word -= 1 }
+        if word > 0 && before.data[word - 1] == '#' { word -= 1 }
+        head := before.trim()
+        a := s.quick(w.path)
+        module_name := a.module_named(w.path)
+        if head.starts_with("import ") || head == "import" { s.import_items(a, w.path, &out) }
+        else if word >= 2 && cut(before, word - 2, word) == "::" {
+            mut b := word - 2
+            for b > 0 && (is_word(before.data[b - 1]) || before.data[b - 1] == ':' || before.data[b - 1] == '#') { b -= 1 }
+            s.path_items(a, w.path, module_name, cut(before, b, word - 2), &out)
+        }
+        else if word >= 1 && before.data[word - 1] == '.' && !(word >= 2 && before.data[word - 2] == '.') {
+            ty := s.type_before(a, w.path, w.line, before, word - 1)
+            if ty != 0 { s.member_items(a, ty, module_name, w.path, &out) }
+            else {                                             // `x.` alone usually does not parse: look at the text without `.member`
+                mut texts: core::map::HashMap[Text, Text]
+                for e in s.overlay.entries() { texts.insert(*e.key, *e.value) }
+                texts.insert(w.path, "$(cut(t, 0, s.lines(w.path).offset(w.line, word as i32 - 1)))$(cut(t, off, t.len))")
+                program := s.root_of(w.path)
+                mut x := s.made(start_in(program), target_in(program), false, &texts, w.path)
+                ty2 := s.type_before(&x, w.path, w.line, before, word - 1)
+                if ty2 != 0 { s.member_items(&x, ty2, module_name, w.path, &out) }
+            }
+        }
+        else if !(word < col && is_digit(before.data[word])) { s.scope_items(a, w, module_name, word as i32, &out) }
+        return "{\"isIncomplete\":false,\"items\":$(arr(&out))}"
+    }
+
+    // ---- signature help
+    func one_signature(label: Text, params: &Vector[Text], doc: Text, active: i32, inner: bool) -> Text {
+        sig := obj(["label", json_str(label), "parameters", arr(params), "documentation", if doc.len > 0 then s.markup(doc) else "", "activeParameter", if inner then num(active) else ""])
+        return obj(["signatures", "[$(sig)]", "activeSignature", "0", "activeParameter", num(active)])
+    }
+    func case_signature(a: &Analysis, d: &Def, active: i32) -> Text {
+        mut label: Text = "$(d.container)::$(d.name)("
+        mut ps: Vector[Text]
+        for i, p in a.c.ast.variants.at(d.decl).cases.as_slice()[d.at].payload {
+            if i > 0 { label = "$(label), " }
+            from := label.len
+            label = "$(label)$(a.c.type_text(p))"
+            ps.push_back("{\"label\":[$(from),$(label.len)]}")
+        }
+        return s.one_signature("$(label))", &ps, "", active, false)
+    }
+    func signature_help(w: &Where) -> Text {
+        t := s.text(w.path)
+        l := s.lines(w.path)
+        off := l.offset(w.line, w.col)
+        cls := classify(t)
+        kinds := cls.as_slice()
+        mut depth := 0
+        mut active := 0
+        mut open := t.len                                      // the `(` around the cursor
+        mut i := off
+        for i > 0 && i + 4000 > off {
+            i -= 1
+            if kinds[i] != CODE { continue }
+            x := t.data[i]
+            if x == ')' || x == ']' || x == '}' { depth += 1 }
+            else if x == '(' || x == '[' || x == '{' { if depth == 0 { if x == '(' { open = i }; break }; depth -= 1 }
+            else if x == ',' && depth == 0 { active += 1 }
+            else if x == ';' && depth == 0 { break }
+        }
+        if open == t.len { return "null" }
+        mut e := open
+        for e > 0 && (t.data[e - 1] == ' ' || t.data[e - 1] == '\t') { e -= 1 }
+        if e > 0 && t.data[e - 1] == ']' { e = before_brackets(t, e) }          // f[i32](
+        mut b := e
+        for b > 0 && (is_word(t.data[b - 1]) || t.data[b - 1] == '#') { b -= 1 }
+        if b == e { return "null" }
+        name := cut(t, b, e)
+        a := s.quick(w.path)
+        at := l.spot(b)
+        mut id: usize = 0
+        r := a.ref_at(w.path, at.line, at.col)
+        if r {
+            d := a.def(r.key)
+            if d {
+                if d.kind == DefKind::function || d.kind == DefKind::method { id = d.decl }
+                else if d.kind == DefKind::case { return s.case_signature(a, d, active) }
+            }
+        }
+        if id == 0 && b > 0 && t.data[b - 1] == '.' {
+            mut ty := s.type_before(a, w.path, at.line, l.line(at.line), at.col as usize - 1)
+            for _i in 0..6 {
+                if ty == 0 || id != 0 { break }
+                mut sub: Subst
+                id = a.c.find_method(ty, name, false, &sub, false) else 0
+                *mut a.c.failed = false
+                k := a.c.k(ty)
+                ty = if k == Kind::reference || k == Kind::pointer then a.c.y(ty).elem else 0
+            }
+        } else if id == 0 {
+            mut qual: Text = ""
+            if b >= 2 && cut(t, b - 2, b) == "::" {
+                mut q := b - 2
+                if q > 0 && t.data[q - 1] == ']' { q = before_brackets(t, q) }          // Type[args]::f(
+                mut from := q
+                for from > 0 && (is_word(t.data[from - 1]) || t.data[from - 1] == ':' || t.data[from - 1] == '#') { from -= 1 }
+                qual = cut(t, from, q)
+            }
+            module_name := a.module_named(w.path)
+            ds := a.defs.as_slice()
+            for k in a.order {
+                d := &ds[k]
+                if d.name != name { continue }
+                if d.kind == DefKind::case && d.container == last_name(qual) { return s.case_signature(a, d, active) }
+                if d.kind == DefKind::function {
+                    if qual.len == 0 && (d.module_name == module_name || d.module_name == "grt") { id = d.decl; if d.module_name == module_name { break } }
+                    if qual.len > 0 && d.module_name == main_name(&a.c.other_names, norm_mod(qual)) { id = d.decl; break }
+                }
+                if d.kind == DefKind::method && qual.len > 0 { f := a.c.ast.fun(d.decl); if f.recv_static && f.recv_type != 0 && last_name(a.c.ast.ty(f.recv_type).name) == last_name(qual) { id = d.decl; break } }
+            }
+            if id == 0 && qual.len == 0 && is_listed(LS_BUILTINS, name) { return obj(["signatures", "[$(obj(["label", json_str(builtin_signature(name)), "documentation", s.markup(builtin_doc(name))]))]", "activeSignature", "0", "activeParameter", "0"]) }
+        }
+        if id == 0 { return "null" }
+        f := a.c.ast.fun(id)
+        mut label: Text = "$(f.name)("
+        mut ps: Vector[Text]
+        for k, p in f.params {
+            if k > 0 { label = "$(label), " }
+            from := client_col(label, label.len as i32)
+            label = "$(label)$(param_text(&a.c, &p))"
+            ps.push_back("{\"label\":[$(from),$(client_col(label, label.len as i32))]}")
+        }
+        label = "$(label))$(results_text(&a.c, f))"
+        d := a.def(rec_key("f", f.file, f.pos, f.name))
+        doc: Text = if d then s.doc_comment(&d.loc) else ""
+        n := f.params.len()
+        if n > 0 && f.params.as_slice()[n - 1].variadic && active >= n as i32 { active = n as i32 - 1 }
+        return s.one_signature(label, &ps, doc, active, true)
+    }
+}

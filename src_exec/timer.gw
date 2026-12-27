@@ -1,0 +1,217 @@
+// timer: starts a program again and again and shows how long it takes.
+//
+//     timer [options] <program> [arguments of the program]
+//
+//     -druns  N     how often it is measured (20)
+//     -dwarm  N     how often it runs before that, without being measured (5)
+//     -dflush       pushes other data out of the CPU cache before each measured run
+//     -dcores       lets the program use every core (otherwise it stays on one, which gives steadier times)
+//
+// The times go to benchmark.csv in the current folder as well.
+//
+// `recompile timer` builds it into bin/.
+import os
+import math
+
+const DEFAULT_RUNS   := 20
+const DEFAULT_WARMUP := 5
+const JUNK_BYTES     := 52428800          // 50 MB: more than the caches of most CPUs
+
+const if __MYOS == "Windows" {
+    extern "kernel32" stdcall func GetCurrentProcess() -> ptr[void]
+    extern "kernel32" stdcall func SetProcessAffinityMask(process: ptr[void], mask: usize) -> i32
+    extern "kernel32" stdcall func SetProcessWorkingSetSize(process: ptr[void], least: usize, most: usize) -> i32
+}
+
+const if __MYOS == "Linux" {
+    import oses::linux
+    const if __ARCH == "x86_64"  { const NR_SETAFFINITY: usize := 203 }
+    const if __ARCH == "x86"     { const NR_SETAFFINITY: usize := 241 }
+    const if __ARCH == "aarch64" { const NR_SETAFFINITY: usize := 122 }
+    const if __ARCH == "arm"     { const NR_SETAFFINITY: usize := 241 }
+}
+
+struct Options {
+    runs: i32
+    warmup: i32
+    flush: bool
+    all_cores: bool
+    program: usize             // where the program stands in the arguments
+}
+
+func usage() -> never {
+    println("Usage:")
+    println("  timer [options] <program> [args]")
+    println("\nOptions:")
+    println("  -druns   N   number of benchmark runs ($(DEFAULT_RUNS))")
+    println("  -dwarm   N   warmup runs ($(DEFAULT_WARMUP))")
+    println("  -dflush      flush the CPU cache before each run")
+    println("  -dcores      let the program use every core (default: only one)")
+    os::exit(1)
+}
+func stop(why: str) -> never {
+    eprintln("timer: ", why)
+    os::exit(1)
+}
+
+// the options end where the program begins: what follows belongs to the program
+func read_options(args: []str) -> Options {
+    mut o := Options { runs: DEFAULT_RUNS, warmup: DEFAULT_WARMUP, flush: false, all_cores: false, program: 0 }
+    mut i: usize := 1
+    for i < args.len {
+        a := args[i]
+        if !a.starts_with("-") { o.program = i; return o }
+        if a == "-dflush" { o.flush = true }
+        else if a == "-dcores" { o.all_cores = true }
+        else if a == "-druns" || a == "-dwarm" {
+            i += 1
+            if i == args.len { stop("$(a) needs a number") }
+            n := args[i].to_int() else { stop("$(a) needs a number, not '$(args[i])'") }
+            least: i64 := if a == "-druns" then 1 else 0
+            if n < least || n > 1000000 { stop("$(a) needs a number from $(least) to 1000000") }
+            if a == "-druns" { o.runs = n as i32 } else { o.warmup = n as i32 }
+        }
+        else { stop("unknown option '$(a)'") }
+        i += 1
+    }
+    usage()
+}
+
+// ---- measuring
+
+// keeps this program, and with it the ones it starts, on the first core
+func use_one_core() {
+    const if __MYOS == "Windows" { unsafe { SetProcessAffinityMask(GetCurrentProcess(), 1) } }
+    const if __MYOS == "Linux" {
+        mut mask: [1]usize := [1]
+        unsafe { oses::linux::syscall6(NR_SETAFFINITY, 0, sizeof(usize), &mask[0] as ptr[usize] as usize, 0, 0, 0) }
+    }
+}
+
+func flush_cache(mut junk: []u8) {
+    const if __MYOS == "Windows" { unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 0 -% 1, 0 -% 1) } }
+    mut i: usize := 0
+    for i < junk.len { junk[i] = junk[i] +% 1; i += 64 }
+}
+
+// one run, in microseconds
+func run_once(command: []str, mut failed: &i32) -> f64 {
+    start := os::monotonic_ns()
+    r := os::run(command, os::Output::inherit) else { stop(err) }
+    took := os::monotonic_ns() - start
+    if r.code != 0 { *mut failed += 1 }
+    return took as f64 / 1000.0
+}
+
+// ---- numbers
+
+func mean(v: []f64) -> f64 {
+    mut sum := 0.0
+    for x in v { sum += x }
+    return sum / (v.len as f64)
+}
+func deviation(v: []f64, avg: f64) -> f64 {
+    mut sum := 0.0
+    for x in v { sum += (x - avg) * (x - avg) }
+    return math::sqrt((sum / (v.len as f64)) as f128) as f64
+}
+// between two values it takes the part in between; `sorted` starts with the smallest
+func percentile(sorted: []f64, p: f64) -> f64 {
+    at := ((sorted.len - 1) as f64) * p
+    i := at as usize
+    if i + 1 == sorted.len { return sorted[i] }
+    return sorted[i] + (at - (i as f64)) * (sorted[i + 1] - sorted[i])
+}
+// microseconds as milliseconds: 1234.5 -> 1.235 ms
+func ms(us: f64) -> str {
+    n := (us + 0.5) as u64
+    rest := n % 1000
+    return "$(n / 1000).$(if rest < 100 then "0" else "")$(if rest < 10 then "0" else "")$(rest) ms"
+}
+
+// ---- pictures
+
+func bar(n: i32) { for i in 0..n { print("#") } }
+
+func chart(v: []f64, most: f64) {
+    println("\nRun chart")
+    for i, x in v {
+        print("Run ", i + 1, " ")
+        bar((50.0 * x / most) as i32)
+        println(" ", ms(x))
+    }
+}
+func distribution(v: []f64, least: f64, most: f64) {
+    println("\nFlamegraph-style distribution")
+    mut count: [30]i32
+    mut highest := 0
+    for x in v {
+        i := ((x - least) / (most - least + 0.000000001) * 29.0) as usize
+        count[i] += 1
+        if count[i] > highest { highest = count[i] }
+    }
+    for i in 0..30 {
+        print("[", ms(least + (most - least) * (i as f64) / 30.0), "] ")
+        bar(40 * count[i] / highest)
+        println()
+    }
+}
+
+func main(args: []str) {
+    o := read_options(args)
+    mut command: core::vector::Vector[str]
+    for i, a in args { if i >= o.program { command.push_back(a) } }
+
+    println("========================================")
+    println("GAWIN BENCHMARK")
+    print("Command:")
+    for part in command { print(" ", if part.contains(" ") || part.len == 0 then "\"$(part)\"" else part) }
+    println("\nRuns: ", o.runs, " Warmup: ", o.warmup)
+    println("Cache flush: ", if o.flush then "ON" else "OFF")
+    println("========================================\n")
+
+    if !o.all_cores { use_one_core() }
+    mut junk: core::vector::Vector[u8]
+    if o.flush { for i in 0..JUNK_BYTES { junk.push_back(0) } }
+
+    mut ignored := 0
+    for i in 0..o.warmup { run_once(command.as_slice(), &ignored) }
+
+    mut failed := 0
+    mut times: core::vector::Vector[f64]
+    for i in 0..o.runs {
+        if o.flush { flush_cache(junk.as_slice()) }
+        t := run_once(command.as_slice(), &failed)
+        times.push_back(t)
+        println("Run ", i + 1, ": ", ms(t))
+    }
+
+    mut sorted := times.clone() else { stop(err) }
+    order := sorted.as_slice()
+    core::sort::sort(order)
+    least := order[0]
+    most := order[order.len - 1]
+    avg := mean(times.as_slice())
+
+    println("\n========================================")
+    println("RESULTS")
+    println("----------------------------------------")
+    println("Avg: ", ms(avg))
+    println("Min: ", ms(least))
+    println("Max: ", ms(most))
+    println("StdDev: ", ms(deviation(times.as_slice(), avg)))
+    println("\nPercentiles:")
+    println("P50: ", ms(percentile(order, 0.50)))
+    println("P95: ", ms(percentile(order, 0.95)))
+    println("P99: ", ms(percentile(order, 0.99)))
+    if failed > 0 { println("\nThe program ended with an error in ", failed, " of ", o.runs, " runs.") }
+    println("========================================")
+
+    chart(times.as_slice(), most)
+    distribution(times.as_slice(), least, most)
+
+    mut csv := core::strings::String::from_str("run,time_us\n") else { stop(err) }
+    for i, t in times { csv.push_str("$(i + 1),$(t)\n".units()) }
+    os::write_text("benchmark.csv", csv.as_str()) else { stop("benchmark.csv: $(err)") }
+    println("\nSaved: benchmark.csv")
+}

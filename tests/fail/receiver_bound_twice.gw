@@ -1,0 +1,6 @@
+// error: method 'go' is defined twice
+for A => { func a() -> i32 }
+struct Box[T] { v: T }
+for b: Box[type T: A] => { func go() -> i32 { return 1 } }
+for c: Box[type U: A] => { func go() -> i32 { return 2 } }
+func main() { }

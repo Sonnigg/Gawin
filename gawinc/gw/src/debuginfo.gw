@@ -1,0 +1,204 @@
+// Debug information (-g) as LLVM metadata: DWARF on Linux and bare metal, CodeView on Windows. Every instruction gets the line of
+// the statement or call that made it; named variables are described on their stack slot, with their Gawin types.
+module gawinc
+import core::vector
+
+struct DebugState {
+    nodes: Vector[Text]                            // "!N = ..." in the order of N. Node 0 is a file, so 0 stands for "none"
+    file_ids: core::map::HashMap[Text, usize]
+    loc_ids: core::map::HashMap[Text, usize]
+    type_ids: core::map::HashMap[usize, usize]
+    unit: usize
+    producer: Text
+    optimized: bool
+}
+func quoted(s: Text) -> Text { return "\"$(escaped(s))\"" }
+func line_or_1(pos: u32) -> u32 { l := pos_line(pos); return if l > 0 then l else 1 }
+// a generic struct's name in C++ style, Vector[i32] -> Vector<i32>, so natvis can match `Vector<*>`
+func angle_name(n: Text) -> Text {
+    mut o: Buf
+    mut open: Stack[bool]
+    for i, x in n {
+        if x == '[' { g := i > 0 && (is_id_char(n.data[i - 1])); open.push(g); o.byte(if g then '<' else '[') }
+        else if x == ']' { g := open.pop() else false; o.byte(if g then '>' else ']') }
+        else { o.byte(x) }
+    }
+    return o.text()
+}
+
+for *mut c: Compiler => {
+    func dbg_new(s: Text) -> usize { c.dbg.nodes.push_back(s); return c.dbg.nodes.len() - 1 }
+    func dbg_file(path0: str) -> usize {
+        path := if path0.len == 0 then "unknown.gw" else path0
+        key := c.canon(path)
+        known := c.dbg.file_ids.get(key)
+        if known { return *known }
+        p := to_slash(path)
+        mut dir := dir_of(if p.starts_with("/") || (p.len > 1 && p.data[1] == ':') then p else "$(to_slash(c.here))/$(p)")
+        if os::os_name() == "Windows" { dir = dir.replace("/", "\\") }
+        id := c.dbg_new("!DIFile(filename: $(quoted(file_name(p).to_utf8())), directory: $(quoted(dir.to_utf8())))")
+        c.dbg.file_ids.insert(key, id)
+        return id
+    }
+    func dbg_unit(entry: str) {
+        f := c.dbg_file(entry)
+        c.dbg.unit = c.dbg_new("distinct !DICompileUnit(language: DW_LANG_C99, file: !$(f), producer: $(quoted(c.dbg.producer)), isOptimized: $(if c.dbg.optimized then "true" else "false"), runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false, nameTableKind: None)")
+    }
+    func dbg_basic(name: Text, bits: i64, encoding: Text) -> usize { return c.dbg_new("!DIBasicType(name: $(quoted(name)), size: $(bits), encoding: $(encoding))") }
+    func dbg_pointer(base: usize, name: Text) -> usize {
+        n: Text = if name.len == 0 then "" else ", name: $(quoted(name))"
+        return c.dbg_new("!DIDerivedType(tag: DW_TAG_pointer_type$(n), baseType: !$(base), size: $(c.tg.ptr_bits))")
+    }
+    func dbg_member(scope: usize, name: Text, t: usize, bits: i64, at: i64) -> usize {
+        return c.dbg_new("!DIDerivedType(tag: DW_TAG_member, name: $(quoted(name)), scope: !$(scope), baseType: !$(t), size: $(bits), offset: $(at))")
+    }
+    func dbg_struct(id: usize, name: Text, l: Layout, members: &Vector[usize], more: Text, tag: Text) {
+        mut s: Text = ""
+        for m in members { s = "$(s)$(comma(s))!$(m)" }
+        c.dbg.nodes.as_slice()[id] = "!DICompositeType(tag: $(tag), name: $(quoted(name))$(more), size: $(l.size * 8), align: $(l.align * 8), elements: !{$(s)})"
+    }
+    // the debugger's view of a Gawin type
+    func dbg_type(t0: usize) -> usize {
+        t := if t0 == 0 then c.t_void else t0
+        known := c.dbg.type_ids.get(t)
+        if known { return *known }
+        y := c.y(t)
+        p := c.tg.ptr_bits as i64
+        structure: Text := "DW_TAG_structure_type"
+        mut id: usize = 0
+        match y.kind {
+            .unit, .never, .nothing then { id = c.dbg_basic(y.shown, 8, "DW_ATE_unsigned") }
+            .boolean then { id = c.dbg_basic("bool", 8, "DW_ATE_boolean") }
+            .float then { id = c.dbg_basic(y.shown, y.bits as i64, "DW_ATE_float") }
+            .int then {
+                id = c.dbg_basic(y.shown, y.bits as i64, if t == c.t_char then "DW_ATE_UTF" else if y.bits == 8 then (if y.sign then "DW_ATE_signed_char" else "DW_ATE_unsigned_char") else if y.sign then "DW_ATE_signed" else "DW_ATE_unsigned")
+            }
+            .function then { sub := c.dbg_new("!DISubroutineType(types: !{null})"); id = c.dbg_pointer(sub, y.shown) }
+            .choice then {
+                l := c.lay(t)
+                d := c.ast.enums.at(y.decl)
+                mut s: Text = ""
+                mut next: i64 = 0
+                for m in d.members {
+                    if m.value != 0 { v := c.ce(m.value, d.file); if v { match v { Const::Int(n) then { next = n }
+                        default then { } } } }
+                    s = "$(s)$(comma(s))!$(c.dbg_new("!DIEnumerator(name: $(quoted(m.name)), value: $(next))"))"
+                    next += 1
+                }
+                base := c.dbg_basic("u$(l.size * 8)", l.size * 8, "DW_ATE_unsigned")
+                id = c.dbg_new("!DICompositeType(tag: DW_TAG_enumeration_type, name: $(quoted(y.shown)), baseType: !$(base), size: $(l.size * 8), elements: !{$(s)})")
+            }
+            default then {                                     // the id comes first: a struct may point to itself
+                id = c.dbg_new("")
+                c.dbg.type_ids.insert(t, id)
+                c.dbg_compound(id, t, p, structure)
+                return id
+            }
+        }
+        c.dbg.type_ids.insert(t, id)
+        return id
+    }
+    func dbg_compound(id: usize, t: usize, p: i64, structure: Text) {
+        y := c.y(t)
+        k := y.kind
+        if k == Kind::pointer || k == Kind::reference {
+            b := c.dbg_type(if y.elem != c.t_void then y.elem else c.t_u8)
+            tag: Text = if k == Kind::reference then "DW_TAG_reference_type" else "DW_TAG_pointer_type"
+            c.dbg.nodes.as_slice()[id] = "!DIDerivedType(tag: $(tag), baseType: !$(b), size: $(p))"
+            return
+        }
+        if k == Kind::array {
+            el := c.dbg_type(y.elem)
+            l := c.lay(t)
+            range := c.dbg_new("!DISubrange(count: $(y.n))")
+            c.dbg.nodes.as_slice()[id] = "!DICompositeType(tag: DW_TAG_array_type, baseType: !$(el), size: $(l.size * 8), elements: !{!$(range)})"
+            return
+        }
+        mut ms: Vector[usize]
+        if k == Kind::slice || k == Kind::text {
+            el := c.dbg_type(y.elem)
+            data := c.dbg_pointer(el, "")
+            len := c.dbg_type(c.t_usize)
+            ms.push_back(c.dbg_member(id, "data", data, p, 0))
+            ms.push_back(c.dbg_member(id, "len", len, p, p))
+            if k == Kind::text { o := c.dbg_pointer(c.dbg_type(c.t_u8), ""); ms.push_back(c.dbg_member(id, "__owner", o, p, 2 * p)) }
+            c.dbg_struct(id, if k == Kind::slice then y.shown else if y.elem == c.t_u16 then "str[u16]" else "str[u8]", c.lay(t), &ms, "", structure)
+            return
+        }
+        if k == Kind::dynamic {                                // the value on the heap, its vtable
+            vp := c.dbg_pointer(c.dbg_type(c.t_u8), "")
+            ms.push_back(c.dbg_member(id, "value", vp, p, 0))
+            ms.push_back(c.dbg_member(id, "vtable", vp, p, p))
+            c.dbg_struct(id, y.shown, c.lay(t), &ms, "", structure)
+            return
+        }
+        l := c.lay(t)
+        if k == Kind::record {
+            si := c.si(t)
+            d := c.ast.structs.at(si.decl)
+            mut off: i64 = 0
+            for f in si.fields {
+                fl := c.lay(f.ty)
+                a := if d.pack > 0 && fl.align > d.pack as i64 then d.pack as i64 else fl.align
+                if !si.is_union { off = round_up(off, a) }
+                ft := c.dbg_type(f.ty)
+                ms.push_back(c.dbg_member(id, f.name, ft, fl.size * 8, if si.is_union then 0 else off * 8))
+                if !si.is_union { off += fl.size }
+            }
+            file := c.dbg_file(d.file)
+            c.dbg_struct(id, angle_name(y.shown), l, &ms, ", file: !$(file), line: $(pos_line(d.pos))", if si.is_union then "DW_TAG_union_type" else structure)
+            return
+        }
+        byte := c.dbg_type(c.t_u8)                             // optionals, variants, error unions, packs: the debugger shows their bytes
+        n := larger(l.size, 1)
+        range := c.dbg_new("!DISubrange(count: $(n))")
+        bytes := c.dbg_new("!DICompositeType(tag: DW_TAG_array_type, baseType: !$(byte), size: $(n * 8), elements: !{!$(range)})")
+        ms.push_back(c.dbg_member(id, "bytes", bytes, l.size * 8, 0))
+        c.dbg_struct(id, y.shown, l, &ms, "", structure)
+    }
+    // the DISubprogram of a function being defined
+    func dbg_subprogram(display: Text, symbol: Text, file: str, pos: u32, local: bool, ret: usize, params: &Vector[usize]) -> usize {
+        f := c.dbg_file(file)
+        mut types: Text = "null"
+        if ret != c.t_void && ret != c.t_never { types = "!$(c.dbg_type(ret))" }
+        for p in params { types = "$(types), !$(c.dbg_type(p))" }
+        t := c.dbg_new("!DISubroutineType(types: !{$(types)})")
+        line := line_or_1(pos)
+        return c.dbg_new("distinct !DISubprogram(name: $(quoted(display)), linkageName: $(quoted(symbol)), scope: !$(f), file: !$(f), line: $(line), type: !$(t), scopeLine: $(line), spFlags: DISPFlagDefinition$(if local then " | DISPFlagLocalToUnit" else ""), unit: !$(c.dbg.unit), retainedNodes: !{})")
+    }
+    // ", !dbg !N" for the current function and line
+    func dbg_loc() -> Text {
+        if !c.debug || c.cur == 0 { return "" }
+        f := c.f()
+        if f.dbg_sp == 0 { return "" }
+        pos := if f.dbg_line > 0 then f.dbg_line else f.dbg_fn_line
+        key: Text = "$(f.dbg_sp):$(pos)"
+        known := c.dbg.loc_ids.get(key)
+        if known { return ", !dbg !$(*known)" }
+        id := c.dbg_new("!DILocation(line: $(line_or_1(pos)), column: $(pos_col(pos)), scope: !$(f.dbg_sp))")
+        c.dbg.loc_ids.insert(key, id)
+        return ", !dbg !$(id)"
+    }
+    // describe a named variable living at `addr` (arg > 0: it is that parameter)
+    func dbg_declare(name: Text, t: usize, addr: Text, pos: u32, arg: usize) {
+        if !c.debug || c.cur == 0 || c.failed { return }
+        f := c.f()
+        if f.dbg_sp == 0 || name.len == 0 || !addr.starts_with("%") || name.starts_with("__") { return }
+        file := c.dbg_file(c.cur_file)
+        type_ := c.dbg_type(t)
+        v := c.dbg_new("!DILocalVariable(name: $(quoted(name))$(if arg > 0 then ", arg: $(arg)" else ""), scope: !$(f.dbg_sp), file: !$(file), line: $(pos_line(if pos > 0 then pos else f.dbg_fn_line)), type: !$(type_))")
+        c.need_intrinsic("declare void @llvm.dbg.declare(metadata, metadata, metadata)")
+        old := f.dbg_line
+        if pos > 0 { *mut f.dbg_line = pos }
+        if !f.terminated { f.body.add("  call void @llvm.dbg.declare(metadata ptr $(addr), metadata !$(v), metadata !DIExpression())$(c.dbg_loc())\n") }
+        *mut f.dbg_line = old
+    }
+    // the nodes, and the flags that say which debug format the target uses
+    func dbg_module(out: &Buf) {
+        if !c.debug || c.dbg.unit == 0 { return }
+        ver := c.dbg_new("!{i32 2, !\"Debug Info Version\", i32 3}")
+        fmt := c.dbg_new(if c.tg.os == "Windows" then "!{i32 2, !\"CodeView\", i32 1}" else "!{i32 7, !\"Dwarf Version\", i32 4}")
+        out.add("\n!llvm.dbg.cu = !{!$(c.dbg.unit)}\n!llvm.module.flags = !{!$(ver), !$(fmt)}\n")
+        for i, n in c.dbg.nodes { if n.len > 0 { out.add("!$(i) = "); out.add(n); out.byte('\n') } }
+    }
+}

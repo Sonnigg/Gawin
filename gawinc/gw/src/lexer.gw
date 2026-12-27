@@ -1,0 +1,309 @@
+// The lexer. Newlines are not tokens; each token records whether a newline came before it.
+module gawinc
+import core::vector
+
+// Source positions are packed into one number ("pos"): the low 20 bits are the line, the rest the column (from 1, 0 = unknown).
+func pos_line(p: u32) -> u32 { return p & 0xFFFFF }
+func pos_col(p: u32) -> u32 { return p >> 20 }
+
+struct Diag {
+    file: str
+    pos: u32
+    msg: str
+    warning: bool
+    silent: bool                // a follow-up error that is not shown
+    hint: str                   // "help:" text shown below the snippet
+}
+
+enum Tk { ident, int, float, text, raw_text, char, op, end }
+
+struct Token {
+    kind: Tk
+    text: Text                  // the identifier or operator / the body of a string, escapes not decoded yet
+    ival: u64
+    pos: u32
+    nl: bool                    // a newline before this token
+}
+for t: Token => {
+    func op(s: Text) -> bool { return t.kind == Tk::op && t.text == s }
+    func id(s: Text) -> bool { return t.kind == Tk::ident && t.text == s }
+}
+
+struct Lexed {
+    toks: Vector[Token]
+    grt_auto: bool              // the file has a //@GRT-GW comment
+}
+
+func is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+func is_upper(c: u8) -> bool { return c >= 'A' && c <= 'Z' }
+func is_lower(c: u8) -> bool { return c >= 'a' && c <= 'z' }
+func is_id_char(c: u8) -> bool { return is_lower(c) || is_upper(c) || is_digit(c) || c == '_' }
+func is_id_start(c: u8) -> bool { return is_lower(c) || is_upper(c) || c == '_' || c == '#' }
+// the value of a hex digit, 255 for anything else
+func hex_val(c: u8) -> u8 {
+    if is_digit(c) { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    return 255
+}
+func cut(s: Text, from: usize, to: usize) -> Text { return s.substr(from, to as isize) }
+
+struct Lexer {
+    src: Text
+    file: str
+    i: usize
+    line: u32
+    line_start: usize
+    nl: bool
+    out: Vector[Token]
+}
+
+for *mut l: Lexer => {
+    // the byte `k` after the current one, 0 behind the end
+    func at(k: usize) -> u8 { return if l.i + k < l.src.len then l.src.data[l.i + k] else 0 }
+    func here() -> u32 { return l.line | (((l.i - l.line_start + 1) as u32) << 20) }
+    func fail(msg: str) -> Diag { return Diag { file: l.file, pos: l.here(), msg: msg, .. } }
+    func push(kind: Tk, text: Text, ival: u64 = 0) {
+        l.out.push_back(Token { kind: kind, text: text, ival: ival, pos: l.here(), nl: l.nl })
+        l.nl = false
+    }
+    // go on at `j`, counting the lines in between when `count` is set
+    func skip_to(j: usize) {
+        for k in l.i..j { if l.src.data[k] == '\n' { l.line_start = k + 1 } }
+        l.i = j
+    }
+
+    func number() -> !!Diag {
+        s := l.src
+        n := s.len
+        mut j := l.i
+        mut v: u64 = 0
+        if s.data[j] == '0' && (l.at(1) == 'x' || l.at(1) == 'X') {
+            j += 2
+            for j < n && (hex_val(s.data[j]) != 255 || s.data[j] == '_') {
+                if s.data[j] != '_' {
+                    if v >> 60 != 0 { return !!Error(l.fail("integer literal is too large")) }
+                    v = v * 16 + hex_val(s.data[j]) as u64
+                }
+                j += 1
+            }
+        } else if s.data[j] == '0' && (l.at(1) == 'b' || l.at(1) == 'B') {
+            j += 2
+            for j < n && (s.data[j] == '0' || s.data[j] == '1' || s.data[j] == '_') {
+                if s.data[j] != '_' {
+                    if v >> 63 != 0 { return !!Error(l.fail("integer literal is too large")) }
+                    v = v * 2 + (s.data[j] - '0') as u64
+                }
+                j += 1
+            }
+        } else {
+            for j < n && (is_digit(s.data[j]) || s.data[j] == '_') { j += 1 }
+            whole := j
+            mut is_float := false
+            if j + 1 < n && s.data[j] == '.' && is_digit(s.data[j + 1]) {
+                is_float = true
+                j += 1
+                for j < n && (is_digit(s.data[j]) || s.data[j] == '_') { j += 1 }
+            }
+            if j + 1 < n && (s.data[j] == 'e' || s.data[j] == 'E') {
+                sign := s.data[j + 1] == '+' || s.data[j + 1] == '-'
+                if is_digit(s.data[j + 1]) || (sign && j + 2 < n && is_digit(s.data[j + 2])) {
+                    is_float = true
+                    j += if sign then 2 else 1
+                    for j < n && is_digit(s.data[j]) { j += 1 }
+                }
+            }
+            if is_float {
+                l.push(Tk::float, cut(s, l.i, j))
+                l.i = j
+                return
+            }
+            for k in l.i..whole {
+                if s.data[k] == '_' { continue }
+                d := (s.data[k] - '0') as u64
+                if v > (18446744073709551615 - d) / 10 { return !!Error(l.fail("integer literal is too large (the maximum is 18446744073709551615)")) }
+                v = v * 10 + d
+            }
+        }
+        l.push(Tk::int, cut(s, l.i, j), v)
+        l.i = j
+    }
+
+    // "..." : the body stays as it is written, so that $( ... ) can be split off first
+    func text() -> !!Diag {
+        s := l.src
+        n := s.len
+        mut j := l.i + 1
+        mut depth := 0
+        mut lines: u32 = 0
+        for j < n {
+            c := s.data[j]
+            if c == '\\' && j + 1 < n { j += 2; continue }
+            if c == '$' && j + 1 < n && s.data[j + 1] == '(' { depth += 1; j += 2; continue }
+            if depth > 0 && c == '(' { depth += 1; j += 1; continue }
+            if depth > 0 && c == ')' { depth -= 1; j += 1; continue }
+            if depth == 0 && c == '"' { break }
+            if c == '\n' { lines += 1 }
+            j += 1
+        }
+        l.line += lines
+        if j >= n { return !!Error(l.fail("unterminated string literal")) }
+        l.push(Tk::text, cut(s, l.i + 1, j))
+        l.skip_to(j + 1)
+    }
+
+    func next_token() -> !!Diag {
+        s := l.src
+        n := s.len
+        c := s.data[l.i]
+        if c == 'r' && (l.at(1) == '"' || l.at(1) == '\'') {        // r"..." / r'...'
+            q := l.at(1)
+            mut j := l.i + 2
+            for j < n && s.data[j] != q { if s.data[j] == '\n' { l.line += 1 }; j += 1 }
+            if j >= n { return !!Error(l.fail("unterminated raw string")) }
+            l.push(Tk::raw_text, cut(s, l.i + 2, j))
+            l.skip_to(j + 1)
+            return
+        }
+        if is_id_start(c) {
+            mut j := l.i + 1
+            for j < n && is_id_char(s.data[j]) { j += 1 }
+            if c == '#' && j == l.i + 1 { return !!Error(l.fail("stray '#'")) }
+            l.push(Tk::ident, cut(s, l.i, j))
+            l.i = j
+            return
+        }
+        if is_digit(c) { l.number() else { return !!Error(err) }; return }
+        if c == '"' { l.text() else { return !!Error(err) }; return }
+        if c == '\'' {
+            mut j := l.i + 1
+            for j < n && s.data[j] != '\'' { j += if s.data[j] == '\\' && j + 1 < n then 2 else 1 }
+            if j >= n { return !!Error(l.fail("unterminated char literal")) }
+            l.push(Tk::char, cut(s, l.i + 1, j))
+            l.skip_to(j + 1)
+            return
+        }
+        len := if c == '$' && l.at(1) == '(' then 1 else op_len(c, l.at(1), l.at(2))          // $(x) outside of a string
+        if len == 0 { return !!Error(l.fail("unexpected character '$(cut(s, l.i, l.i + 1))'")) }
+        l.push(Tk::op, cut(s, l.i, l.i + len))
+        l.i += len
+    }
+
+    func run() -> bool, !!Diag {
+        n := l.src.len
+        mut grt_auto := false
+        for l.i < n {
+            c := l.src.data[l.i]
+            if c == '\n' { l.line += 1; l.nl = true; l.i += 1; l.line_start = l.i; continue }
+            if c == ' ' || c == '\t' || c == '\r' { l.i += 1; continue }
+            if c == '/' && l.at(1) == '/' {
+                e := l.src.find_from("\n", l.i) else n
+                if cut(l.src, l.i, e).contains("@GRT-") { grt_auto = true }
+                l.i = e
+                continue
+            }
+            if c == '/' && l.at(1) == '*' {
+                l.i += 2
+                for l.i + 1 < n && !(l.at(0) == '*' && l.at(1) == '/') {
+                    if l.at(0) == '\n' { l.line += 1; l.nl = true; l.line_start = l.i + 1 }
+                    l.i += 1
+                }
+                if l.i + 1 >= n { return !!Error(l.fail("unterminated block comment")) }
+                l.i += 2
+                continue
+            }
+            l.next_token() else { return !!Error(err) }
+        }
+        l.nl = true
+        l.push(Tk::end, "")
+        return grt_auto
+    }
+}
+
+func has_byte(set: Text, c: u8) -> bool { for x in set { if x == c { return true } }; return false }
+// the length of the operator that starts with these bytes (the longest one wins), 0 for none
+func op_len(a: u8, b: u8, c: u8) -> usize {
+    if a == '.' && b == '.' && (c == '.' || c == '=') { return 3 }
+    if (a == '<' || a == '>') && b == a && c == '=' { return 3 }
+    if (a == '+' || a == '-' || a == '*') && b == '%' { return if c == '=' then 3 else 2 }
+    if b == '=' {
+        if has_byte("=!<>:+-*/%&|^", a) { return 2 }
+    }
+    if a == b {
+        if has_byte("&|:.!<>+-", a) { return 2 }
+    }
+    if b == '>' && (a == '-' || a == '=') { return 2 }
+    if has_byte("+-*/%^=<>?!.,:;(){}[]&|~@", a) { return 1 }
+    return 0
+}
+
+func lex(src: Text, file: str) -> Lexed, !!Diag {
+    mut l := Lexer { src: src, file: file, i: 0, line: 1, .. }
+    auto := l.run() else { return !!Error(err) }
+    return Lexed { toks: take(&l.out), grt_auto: auto }
+}
+
+// ---- escape sequences
+func push_utf8(out: &String[u8], cp: u32) {
+    if cp < 0x80 { out.push(cp as u8); return }
+    if cp < 0x800 { out.push((0xC0 | (cp >> 6)) as u8) }
+    else {
+        if cp < 0x10000 { out.push((0xE0 | (cp >> 12)) as u8) }
+        else {
+            out.push((0xF0 | (cp >> 18)) as u8)
+            out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+        }
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    }
+    out.push((0x80 | (cp & 0x3F)) as u8)
+}
+func hex_escape(b: Text, at: usize, n: usize) -> u32, !!str {
+    if at + n > b.len { return !!Error("escape sequence needs $(n) hex digits") }
+    mut v: u32 = 0
+    for k in 0..n {
+        d := hex_val(b.data[at + k])
+        if d == 255 { return !!Error("invalid hex digit in escape sequence") }
+        v = (v << 4) | d as u32
+    }
+    return v
+}
+// the bytes a string or char body stands for
+func unescape(b: Text) -> Text, !!str {
+    if !b.contains("\\") { return b }
+    mut out := String[u8]::new()
+    mut i: usize = 0
+    for i < b.len {
+        if b.data[i] != '\\' { out.push(b.data[i]); i += 1; continue }
+        i += 1
+        if i >= b.len { return !!Error("dangling backslash") }
+        c := b.data[i]
+        i += 1
+        digits: usize = match c { 
+            'x' then 2
+            'u' then 4
+            'U' then 8
+            default then 0
+        }
+        if digits > 0 {
+            v := hex_escape(b, i, digits) else { return !!Error(err) }
+            if v > 0x10FFFF { return !!Error("\\U escape is not a valid Unicode code point") }
+            if c == 'x' { out.push(v as u8) } else { push_utf8(&out, v) }
+            i += digits
+            continue
+        }
+        u: u8 = match c {
+            'n' then 10
+            't' then 9
+            'r' then 13
+            '0' then 0
+            'a' then 7
+            'b' then 8
+            'f' then 12
+            'v' then 11
+            '\\', '"', '\'', '$' then c
+            default then { return !!Error("unknown escape \\$(cut(b, i - 1, i))") }
+        }
+        out.push(u)
+    }
+    return text_of(out.units())
+}

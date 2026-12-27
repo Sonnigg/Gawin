@@ -1,0 +1,9 @@
+1 take 1  s3 default bad 1 good 2 take 1  bad true
+1 take 1  take 2  1 take 1  1 
+1 take 1  1 take 1  1 
+1 2 x1 lit y2 x1
+1 take 1  s3 default bad 1 good 2 take 1  bad true
+1 take 1  take 2  1 take 1  1 
+1 take 1  1 take 1  1 
+1 2 x1 lit y2 x1
+leaked blocks: 0

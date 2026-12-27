@@ -1,0 +1,4 @@
+// error: 'dyn Default' needs a trait with methods; 'Default' has only static functions
+for static Default => { func default() -> i32 }
+func f(x: dyn Default) {}
+func main() {}

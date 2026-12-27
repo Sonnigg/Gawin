@@ -1,0 +1,134 @@
+module grt
+//@GRT-GW
+// Threads on Linux: clone and futex, without a C library. The state of a thread is at the top of its stack mapping, and the
+// CPU register that libraries use for thread-local storage points at it.
+
+const FUTEX_WAIT := 0                   // (not the private kind: the kernel's wake-up at the end of a thread is not private)
+const FUTEX_WAKE := 1
+const CLONE_THREAD_FLAGS: usize = 0x3D0F00       // VM FS FILES SIGHAND THREAD SYSVSEM SETTLS PARENT_SETTID CHILD_CLEARTID
+const THREAD_STACK: usize = 2097152
+const GUARD: usize = 65536                       // a stack that is full ends the program instead of overwriting something
+
+const if __ARCH == "x86_64" {
+    const SYS_FUTEX := 202
+    const SYS_EXIT_THREAD := 60
+    const SYS_CLONE := 56
+    const SYS_MPROTECT := 10
+    const SYS_AFFINITY := 204
+    __ABI __LLVM func __gw_clone(flags: usize, sp: usize, tid: ptr[u32], tls: usize) -> isize {
+        "LLVM" => {
+            r'call i64 asm sideeffect "syscall; testq %rax, %rax; jnz 1f; xorl %ebp, %ebp; movq (%rsp), %rdi; call __gw_thread_entry; ud2; 1:", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory}"(i64 56, i64 $0, i64 $1, ptr $2, ptr $2, i64 $3)'(flags, sp, tid, tls)
+        }
+    }
+    __ABI __LLVM func __gw_state() -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "movq %fs:0, %rax", "={rax},~{memory}"()'() } }
+    func set_state(st: ptr[ThreadState]) -> bool { return __gw_sys6(158, 0x1002, st as usize, 0, 0, 0, 0) == 0 }          // arch_prctl(ARCH_SET_FS)
+}
+const if __ARCH == "x86" {
+    const SYS_FUTEX := 240
+    const SYS_EXIT_THREAD := 1
+    const SYS_CLONE := 120
+    const SYS_MPROTECT := 125
+    const SYS_AFFINITY := 242
+    __ABI __LLVM func __gw_clone(flags: usize, sp: usize, tid: ptr[u32], tls: usize) -> isize {
+        "LLVM" => {
+            r'call i32 asm sideeffect "int $$0x80; testl %eax, %eax; jnz 1f; xorl %ebp, %ebp; call __gw_thread_entry; ud2; 1:", "={eax},{eax},{ebx},{ecx},{edx},{esi},{edi},~{memory}"(i32 120, i32 $0, i32 $1, ptr $2, i32 $3, ptr $2)'(flags, sp, tid, tls)
+        }
+    }
+    __ABI __LLVM func __gw_state() -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "movl %gs:0, %eax", "={eax},~{memory}"()'() } }
+    __ABI __LLVM func __gw_set_gs(sel: u32) { "LLVM" => { r'call void asm sideeffect "movw %ax, %gs", "{eax}"(i32 $0)'(sel) } }
+    mut segment: [4]u32                 // struct user_desc: number, base, limit, flags
+    func set_state(st: ptr[ThreadState]) -> bool {
+        segment[0] = 0xFFFFFFFF
+        segment[1] = st as u32
+        segment[2] = 0xFFFFF
+        segment[3] = 0x51               // 32 bits, limit in pages, usable
+        if __gw_sys6(243, &segment[0] as usize, 0, 0, 0, 0, 0) != 0 { return false }          // set_thread_area
+        __gw_set_gs(segment[0] * 8 + 3)
+        return true
+    }
+}
+const if __ARCH == "aarch64" {
+    const SYS_FUTEX := 98
+    const SYS_EXIT_THREAD := 93
+    const SYS_CLONE := 220
+    const SYS_MPROTECT := 226
+    const SYS_AFFINITY := 123
+    __ABI __LLVM func __gw_clone(flags: usize, sp: usize, tid: ptr[u32], tls: usize) -> isize {
+        "LLVM" => {
+            r'call i64 asm sideeffect "svc #0; cbnz x0, 1f; mov x29, xzr; ldr x0, [sp]; bl __gw_thread_entry; brk #0; 1:", "={x0},{x8},{x0},{x1},{x2},{x3},{x4},~{memory}"(i64 220, i64 $0, i64 $1, ptr $2, i64 $3, ptr $2)'(flags, sp, tid, tls)
+        }
+    }
+    __ABI __LLVM func __gw_state() -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "mrs x9, tpidr_el0", "={x9},~{memory}"()'() } }
+    __ABI __LLVM func __gw_set_tpidr(p: usize) { "LLVM" => { r'call void asm sideeffect "msr tpidr_el0, x9", "{x9}"(i64 $0)'(p) } }
+    func set_state(st: ptr[ThreadState]) -> bool { __gw_set_tpidr(st as usize); return true }
+}
+const if __ARCH == "arm" {
+    const SYS_FUTEX := 240
+    const SYS_EXIT_THREAD := 1
+    const SYS_CLONE := 120
+    const SYS_MPROTECT := 125
+    const SYS_AFFINITY := 242
+    __ABI __LLVM func __gw_clone(flags: usize, sp: usize, tid: ptr[u32], tls: usize) -> isize {
+        "LLVM" => {
+            r'call i32 asm sideeffect "svc #0; cmp r0, #0; bne 1f; ldr r0, [sp]; bl __gw_thread_entry; udf #0; 1:", "={r0},{r7},{r0},{r1},{r2},{r3},{r4},~{cc},~{memory}"(i32 120, i32 $0, i32 $1, ptr $2, i32 $3, ptr $2)'(flags, sp, tid, tls)
+        }
+    }
+    __ABI __LLVM func __gw_state() -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "mrc p15, 0, r0, c13, c0, 3", "={r0},~{memory}"()'() } }
+    func set_state(st: ptr[ThreadState]) -> bool { return __gw_sys6(0x0F0005, st as usize, 0, 0, 0, 0, 0) == 0 }          // __ARM_NR_set_tls
+}
+
+func sys_threads_begin(main: ptr[ThreadState]) -> bool { return set_state(main) }
+func sys_state() -> ptr[ThreadState] { return __gw_state() }
+
+func sys_thread(st: ptr[ThreadState]) -> bool {
+    size := GUARD + THREAD_STACK
+    stack := sys_alloc(size)
+    if is_null(stack) { return false }
+    __gw_sys6(SYS_MPROTECT as usize, stack as usize, GUARD, 0, 0, 0, 0)
+    st.stack = stack
+    st.stack_size = size
+    sp := ((stack as usize) + size - 64) / 16 * 16
+    *(sp as ptr[ptr[ThreadState]]) = st                      // what the new thread finds on its stack
+    mut tls := st as usize
+    const if __ARCH == "x86" {                               // the same segment number, with another base
+        d := (sp + 16) as ptr[u32]
+        d[0] = segment[0]
+        d[1] = st as u32
+        d[2] = 0xFFFFF
+        d[3] = 0x51
+        tls = d as usize
+    }
+    st.tid = 1                                               // (the kernel writes the number before clone returns)
+    if __gw_clone(CLONE_THREAD_FLAGS, sp, &st.tid as ptr[u32], tls) < 0 {
+        sys_free(stack, size)
+        return false
+    }
+    return true
+}
+// the first function on the new stack
+__ABI func __gw_thread_entry(st: ptr[ThreadState]) -> void {
+    thread_body(st)
+    for true { __gw_sys6(SYS_EXIT_THREAD as usize, 0, 0, 0, 0, 0, 0) }
+}
+// at the very end of the thread, when it does not use its stack any more, the kernel sets tid to 0 and wakes us
+func sys_join(st: ptr[ThreadState]) {
+    p := &st.tid as ptr[u32]
+    for true {
+        t := __gw_load32(p)
+        if t == 0 { break }
+        sys_wait(p, t)
+    }
+    sys_free(st.stack, st.stack_size)
+}
+
+func sys_wait(p: ptr[u32], v: u32) { __gw_sys6(SYS_FUTEX as usize, p as usize, FUTEX_WAIT as usize, v as usize, 0, 0, 0) }
+func sys_wake(p: ptr[u32], all: bool) { __gw_sys6(SYS_FUTEX as usize, p as usize, FUTEX_WAKE as usize, if all then 0x7FFFFFFF else 1, 0, 0, 0) }
+func sys_cores() -> usize {
+    mut bits: [128]u8
+    r := __gw_sys6(SYS_AFFINITY as usize, 0, 128, &bits[0] as usize, 0, 0, 0)
+    if r > 128 { return 1 }
+    mut n: usize = 0
+    mut i: usize = 0
+    for i < r { mut b := bits[i]; for b != 0 { n += (b & 1) as usize; b = b >> 1 }; i += 1 }
+    return if n == 0 then 1 else n
+}

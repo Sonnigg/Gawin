@@ -1,0 +1,604 @@
+// Code generation: ownership (SRC). A local that holds a value with a drop() owns it; using it by value moves it; what still
+// holds a value at the end of its scope is dropped, on every path. See docs/LANGUAGE.md, "Ownership".
+module gawinc
+import core::vector
+
+struct MoveState { id: usize  state: i32  loop_move: u32  src: usize  old: usize }
+struct ArmMoves { snap: Vector[MoveState]  acc: Vector[MoveState]  any: bool }
+
+for *mut c: Compiler => {
+    // ---- which types have a drop
+    func drop_for(t: usize) -> usize {                         // the type's own drop(), 0 for none
+        y := c.y(t)
+        if y.kind != Kind::record && y.kind != Kind::union_of { return 0 }
+        if c.is_err_union(t) { return 0 }
+        known := c.drop_cache.get(t)
+        if known { return *known }
+        mut ms := Subst { .. }
+        mut f := c.method(t, "drop", false, &ms)
+        if f != 0 && c.ast.fun(f).params.len() > 0 { f = 0 }
+        if f == 0 {
+            ms = Subst { .. }
+            f = c.method(t, "drop", true, &ms)
+            if f != 0 && c.ast.fun(f).params.len() != 1 { f = 0 }
+        }
+        if c.failed { return 0 }
+        c.drop_cache.insert(t, f)
+        if f != 0 { c.drop_subst.insert(t, ms) }
+        return f
+    }
+    // a type without its own drop() still drops the parts that have one
+    func needs_glue(t: usize) -> bool {
+        y := c.y(t)
+        if y.kind == Kind::text || y.kind == Kind::dynamic { return true }
+        if y.kind != Kind::record && y.kind != Kind::union_of && y.kind != Kind::opt && y.kind != Kind::array { return false }
+        known := c.glue_cache.get(t)
+        if known { return *known == 1 }
+        c.glue_cache.insert(t, 0)                              // (recursion guard)
+        mut r := false
+        if y.kind == Kind::record { c.ll(t); for f in c.si(t).fields { if c.has_drop(f.ty) { r = true } } }
+        else if y.kind == Kind::union_of { c.ensure_var(t); for x in c.vi(t).cases { for p in x.payload { if c.has_drop(p) { r = true } } } }
+        else { r = c.has_drop(y.elem) }
+        c.glue_cache.insert(t, if r then 1 else 0)
+        return r
+    }
+    func has_drop(t: usize) -> bool { return t != 0 && !c.failed && (c.drop_for(t) != 0 || c.needs_glue(t)) }
+    // counted values: a str, and a struct / array / optional / variant whose only parts with a drop are counted. They are not
+    // moved: a copy of a place retains it, every copy is released when its owner goes away
+    func is_counted(t: usize) -> bool {
+        k := c.k(t)
+        if k == Kind::text { return true }
+        if k == Kind::dynamic || !c.needs_glue(t) { return false }
+        known := c.counted_cache.get(t)
+        if known { return *known == 1 }
+        c.counted_cache.insert(t, 1)                           // (recursion guard)
+        mut r := c.drop_for(t) == 0                            // a type with its own drop() moves
+        if r && k == Kind::record { for f in c.si(t).fields { if c.has_drop(f.ty) && !c.is_counted(f.ty) { r = false } } }
+        else if r && k == Kind::union_of { for x in c.vi(t).cases { for p in x.payload { if c.has_drop(p) && !c.is_counted(p) { r = false } } } }
+        else if r && (k == Kind::opt || k == Kind::array) { r = c.is_counted(c.y(t).elem) }
+        c.counted_cache.insert(t, if r then 1 else 0)
+        return r
+    }
+
+    // ---- what kind of value an expression gives
+    func block_last(b: usize) -> usize {                       // a block's last expression, when it is the block's value
+        if b == 0 { return 0 }
+        ss := c.ast.bl(b).stmts.as_slice()
+        if ss.len == 0 { return 0 }
+        s := c.ast.st(ss[ss.len - 1])
+        return if s.kind == StmtKind::expr then s.e else 0
+    }
+    func block_owns_last(b: usize) -> bool {                   // `{ v := make(); ...; v }`
+        l := c.block_last(b)
+        if l == 0 || !c.is_name(l) { return false }
+        n := c.e(l).s
+        for i in c.ast.bl(b).stmts { s := c.ast.st(i); if s.kind == StmtKind::let && s.name == n { return true } }
+        return false
+    }
+    // does the expression make a new value that nobody else holds? Anything else is a copy of a place
+    func fresh(i: usize) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        return match e.kind {
+            .call, .interp, .struct_lit, .array_lit, .text, .int, .float, .char, .boolean, .nothing then true
+            .if_else, .match_on, .else_handler then true       // each branch retains what it only borrowed
+            .binary then e.s == "+"
+            .unary then e.s == "!!"                            // !!Error(x) took its own reference to x
+            .block then { l := c.block_last(e.block); l == 0 || c.block_owns_last(e.block) || c.fresh(l) }
+            default then false
+        }
+    }
+    func branch_fresh(body: usize, block: usize) -> bool {
+        if body != 0 { e := c.e(body); return if e.kind == ExprKind::block && e.block != 0 then c.branch_fresh(0, e.block) else c.fresh(body) }
+        l := c.block_last(block)
+        return l == 0 || c.block_owns_last(block) || c.fresh(l)
+    }
+
+    // ---- retain, release, drop
+    func retain_at(t: usize, addr: Text) {                     // one more reference to every counted part of the value at addr
+        if c.failed { return }
+        y := c.y(t)
+        if y.kind == Kind::text {
+            op := c.new_tmp()
+            o := c.new_tmp()
+            c.emit("$(op) = getelementptr inbounds $(c.ll(t)), ptr $(addr), i32 0, i32 2")
+            c.emit("$(o) = load ptr, ptr $(op)")
+            c.call_rt("str_retain", [val(o, c.ptr_to(c.t_void))], 0)
+            return
+        }
+        if !c.is_counted(t) { return }
+        if y.kind == Kind::record { for i, f in c.si(t).fields { if c.is_counted(f.ty) { c.retain_at(f.ty, c.field_ptr(t, addr, i)) } } }
+        else if y.kind == Kind::array { for i in 0..y.n { c.retain_at(y.elem, c.gep2(t, addr, i as usize)) } }
+        else if y.kind == Kind::opt {
+            h := c.opt_has(c.load_at(addr, t))
+            yes := c.new_lbl("ropt")
+            no := c.new_lbl("rnopt")
+            c.br_if(h, yes, no)
+            c.label(yes)
+            c.retain_at(y.elem, c.gep2(t, addr, 1))
+            c.br(no)
+            c.label(no)
+        } else if y.kind == Kind::union_of { c.each_case(t, addr, true, 0) }
+    }
+    // retain or drop the parts of the case that a variant at addr holds
+    func each_case(t: usize, addr: Text, retain: bool, pos: u32) {
+        tag := c.tag_of(c.load_at(addr, t))
+        pp := c.payload_ptr(t, addr)
+        end := c.new_lbl(if retain then "rvend" else "dvend")
+        for i, x in c.vi(t).cases {
+            mut any := false
+            for p in x.payload { if (if retain then c.is_counted(p) else c.has_drop(p)) { any = true } }
+            if !any { continue }
+            yes := c.new_lbl(if retain then "rvc" else "dvc")
+            no := c.new_lbl(if retain then "rvn" else "dvn")
+            is := c.tag_is(tag, i)
+            c.br_if(is, yes, no)
+            c.label(yes)
+            for k, p in x.payload {
+                if retain { if c.is_counted(p) { c.retain_at(p, c.payload_addr(t, i, pp, k)) } }
+                else if c.has_drop(p) { c.call_drop(p, c.payload_addr(t, i, pp, k), pos) }
+            }
+            c.br(no)
+            c.label(no)
+        }
+        c.br(end)
+        c.label(end)
+    }
+    func retain_value(v: Val) {
+        if c.failed || v.t == 0 || !c.is_counted(v.t) || c.f().terminated { return }
+        if c.k(v.t) == Kind::text { c.call_rt("str_retain", [val(c.extract(v, 2), c.ptr_to(c.t_void))], 0); return }
+        c.retain_at(v.t, c.spill(v))
+    }
+    func release_value(v: Val) {
+        if c.failed || v.t == 0 || !c.is_counted(v.t) || c.f().terminated { return }
+        if c.k(v.t) == Kind::text { c.call_rt("str_release", [val(c.extract(v, 2), c.ptr_to(c.t_void))], 0); return }
+        c.call_drop(v.t, c.spill(v), 0)
+    }
+    // a place that certainly holds a value already: a local, a field or element of one
+    func initialized_place(i: usize) -> bool {
+        if i == 0 || c.failed { return false }
+        e := c.e(i)
+        if e.kind == ExprKind::ident { return e.path.len() <= 1 && c.find_local(e.s) != 0 }
+        want := if e.kind == ExprKind::field then Kind::record else if e.kind == ExprKind::index then Kind::array else Kind::unit
+        if want == Kind::unit || e.a == 0 { return false }
+        b := c.try_place(e.a)
+        return b.ok && c.k(b.t) == want && c.initialized_place(e.a)
+    }
+    // and outside unsafe code also the elements of slices and what a reference points at
+    func live_place(i: usize) -> bool {
+        if c.initialized_place(i) { return true }
+        if i == 0 || c.unsafe_ok() { return false }
+        e := c.e(i)
+        if e.kind == ExprKind::field {
+            mut t := c.peek_type(e.a)
+            if t != 0 && c.k(t) == Kind::reference { t = c.y(t).elem }
+            return t != 0 && c.k(t) == Kind::record && (if c.ekind(e.a) == ExprKind::ident then c.find_local(c.e(e.a).s) != 0 else c.live_place(e.a))
+        }
+        if e.kind == ExprKind::index {
+            t := c.peek_type(e.a)
+            if t == 0 { return false }
+            return c.k(t) == Kind::slice || (c.k(t) == Kind::array && c.live_place(e.a))
+        }
+        if e.kind == ExprKind::deref { t := c.peek_type(e.a); return t != 0 && c.k(t) == Kind::reference }
+        return false
+    }
+    // a function that borrows its arguments: nothing is moved in (the runtime, __FORMAT functions)
+    func borrows(id: usize) -> bool { f := c.ast.fun(id); return f.is_format || f.module_name == "grt" }
+
+    func call_drop(t: usize, addr: Text, pos: u32) {
+        if c.failed { return }
+        y := c.y(t)
+        if y.kind == Kind::text {                              // release the owner
+            op := c.new_tmp()
+            o := c.new_tmp()
+            c.emit("$(op) = getelementptr inbounds $(c.ll(t)), ptr $(addr), i32 0, i32 2")
+            c.emit("$(o) = load ptr, ptr $(op)")
+            c.call_rt("str_release", [val(o, c.ptr_to(c.t_void))], pos)
+            return
+        }
+        if y.kind == Kind::dynamic { c.dyn_drop(addr, pos); return }
+        id := c.drop_for(t)
+        if id == 0 {
+            if !c.needs_glue(t) { return }
+            if y.kind == Kind::record { for i, f in c.si(t).fields { if c.has_drop(f.ty) { c.call_drop(f.ty, c.field_ptr(t, addr, i), pos) } } }
+            else if y.kind == Kind::array { for i in 0..y.n { c.call_drop(y.elem, c.gep2(t, addr, i as usize), pos) } }
+            else if y.kind == Kind::opt {
+                h := c.opt_has(c.load_at(addr, t))
+                yes := c.new_lbl("dopt")
+                no := c.new_lbl("dnopt")
+                c.br_if(h, yes, no)
+                c.label(yes)
+                c.call_drop(y.elem, c.gep2(t, addr, 1), pos)
+                c.br(no)
+                c.label(no)
+            } else { c.each_case(t, addr, false, pos) }
+            return
+        }
+        known := c.drop_subst.get(t) else { return }
+        sub_ := known.copy()                                   // (more may be added to the map below)
+        sub := &sub_
+        fs := c.f()
+        // the value that the drop being compiled takes: its drop is running already. Others of the same type are dropped (the
+        // vectors in the elements of a vector, as in `struct Node { children: Vector[Node] }`)
+        if addr == fs.own_place && fs.decl == id && same_list(&fs.subst.tys, &sub.tys) && same_texts(&fs.subst.names, &sub.names) && (fs.recv_ty == 0 || fs.recv_ty == t) { return }
+        s := c.request_instance(id, sub, t, &Consts { .. })
+        f := c.ast.fun(id)
+        cc := c.cc_name(f.cc)
+        if !f.recv_static { c.emit("call $(cc)void $(sym(s))(ptr $(addr))") }
+        else {
+            pt := c.res(f.params.as_slice()[0].ty, sub, f.module_name, f.file)
+            v := c.load_at(addr, t)
+            c.emit("call $(cc)void $(sym(s))($(c.ll(pt)) $(v.v))")
+        }
+        // then its parts. A drop() in unsafe code manages the parts itself (String's drop frees its Vector), as safe code cannot
+        if y.kind == Kind::record && !f.is_unsafe && !f.is_abi { for i, x in c.si(t).fields { if c.has_drop(x.ty) { c.call_drop(x.ty, c.field_ptr(t, addr, i), pos) } } }
+    }
+    func drop_local(id: usize) {
+        l := c.loc(id)
+        if !l.owned || c.f().terminated || l.state == 1 { return }         // (1: definitely moved)
+        yes := c.new_lbl("drop")
+        no := c.new_lbl("nodrop")
+        f := c.load_at(l.flag, c.t_bool)
+        c.br_if(f.v, yes, no)
+        c.label(yes)
+        c.call_drop(l.t, l.addr, l.pos)
+        c.store(val("false", c.t_bool), l.flag)
+        c.br(no)
+        c.label(no)
+    }
+    func drop_scope(i: usize) {
+        if i >= c.f().scopes.len() || c.f().terminated { return }
+        mut v: Vector[usize]                                   // the owners, the last one first
+        for id in c.f().scopes.as_slice()[i].ids {
+            if !c.loc(id).owned { continue }
+            mut w: Vector[usize]
+            mut done := false
+            for x in v { if !done && c.loc(x).seq < c.loc(id).seq { w.push_back(id); done = true }; w.push_back(x) }
+            if !done { w.push_back(id) }
+            v = w
+        }
+        for id in v { c.drop_local(id) }
+    }
+    func drop_scopes_from(depth: usize) { mut i := c.f().scopes.len(); for i > depth { i -= 1; c.drop_scope(i) } }
+    func new_flag(on: bool) -> Text { a := c.alloca_(c.t_bool, "own"); c.store(val(if on then "true" else "false", c.t_bool), a); return a }
+    func make_owned(id: usize) {
+        l := c.loc(id)
+        if !c.has_drop(l.t) { return }
+        *mut l.owned = true
+        *mut l.state = 0
+        *mut l.flag = c.new_flag(true)
+    }
+
+    // ---- views: a reference, a slice or a str without an owner that looks into a local must not outlive it
+    func view_of(v: Val) -> usize { r := c.views.get(v.v); if r { return *r }; return 0 }
+    func carry_view(from: Text, to: Text) { if from == to { return }; r := c.views.get(from); if r { x := *r; c.views.insert(to, x) } }
+    func place_type(i: usize) -> usize {
+        e := c.e(i)
+        if e.kind == ExprKind::ident { if e.path.len() > 1 { return 0 }; l := c.find_local(e.s); return if l != 0 then c.loc(l).t else 0 }
+        if e.kind == ExprKind::field && e.a != 0 && e.field_name == 0 { t := c.place_type(e.a); return if t != 0 then c.field_type(t, e.s) else 0 }
+        if e.kind == ExprKind::index { t := c.place_type(e.a); return if t == 0 then 0 else if c.k(t) == Kind::array then c.y(t).elem else c.own_slice(t) }
+        return 0
+    }
+    // OwnSlice[T], what to_own() of a slice gives, is used like a slice: its T, 0 for every other type
+    func own_slice(t: usize) -> usize {
+        if c.k(t) != Kind::record { return 0 }
+        d := c.ast.structs.at(c.si(t).decl)
+        return if d.name == "OwnSlice" && c.is_std(d.file) then c.si(t).subst.tys.as_slice()[0] else 0
+    }
+    // the local that the place lies in: x, x.a.b, x.arr[i], but not what a reference or slice in x points at
+    func root_local(i: usize) -> usize {
+        e := c.e(i)
+        if e.kind == ExprKind::ident { return if e.path.len() <= 1 then c.find_local(e.s) else 0 }
+        if (e.kind == ExprKind::field && e.a != 0) || e.kind == ExprKind::index { return if c.place_type(i) != 0 then c.root_local(e.a) else 0 }
+        return 0
+    }
+    func is_receiver(id: usize) -> bool { l := c.loc(id); return l.param && l.addr.starts_with("%p") }       // a struct receiver is the caller's own
+    // `str { data: ... }` without an owner is what as_str() of a String returns
+    func returns_bare_str(id: usize) -> bool {
+        known := c.bare_str_cache.get(id)
+        if known { return *known }
+        mut r := false
+        f := c.ast.fun(id)
+        if f.body != 0 {
+            for i in c.ast.bl(f.body).stmts {
+                s := c.ast.st(i)
+                if s.kind != StmtKind::give_back || s.e == 0 { continue }
+                e := c.e(s.e)
+                if e.kind == ExprKind::struct_lit && e.ty != 0 && c.ast.ty(e.ty).name == "str" { r = !has_text(&e.names, "__owner") }
+            }
+        }
+        c.bare_str_cache.insert(id, r)
+        return r
+    }
+    func is_view(t: usize) -> bool { k := c.k(t); return k == Kind::reference || k == Kind::slice || (k == Kind::opt && c.is_view(c.y(t).elem)) }
+    func note_method_view(id: usize, recv: usize, recv_t: usize, out: Val) {
+        if c.failed { return }
+        k := c.k(out.t)
+        if !c.is_view(out.t) && !(k == Kind::text && !c.is_counted(recv_t) && c.returns_bare_str(id)) { return }
+        r := c.root_local(recv)
+        if r == 0 {
+            rk := c.ekind(recv)
+            if (rk == ExprKind::call || rk == ExprKind::struct_lit) && c.has_drop(recv_t) && !c.is_counted(recv_t) { c.views.insert(out.v, c.stack_place) }
+            return
+        }
+        l := c.loc(r)
+        if l.view_of != 0 { c.views.insert(out.v, l.view_of); return }
+        lk := c.k(l.t)
+        if c.is_receiver(r) || c.is_counted(l.t) || lk == Kind::reference || lk == Kind::slice || lk == Kind::pointer || lk == Kind::dynamic { return }
+        if l.borrowed.len > 0 && l.group == 0 { return }       // an element or part of something that lives elsewhere
+        if k == Kind::text || c.has_drop(l.t) { c.views.insert(out.v, r); *mut l.viewed = true }
+    }
+    // the scope ends: what looked into its variables now looks at nothing
+    func forget_viewed() {
+        ss := c.f().scopes.as_slice()
+        for id in ss[ss.len - 1].ids {
+            if !c.loc(id).viewed { continue }
+            for e in c.views.values() { if *e == id { *mut e = c.stack_place } }
+            for s in c.f().scopes { for o in s.ids { if c.loc(o).view_of == id { *mut c.loc(o).view_of = c.stack_place } } }
+        }
+    }
+    func check_view_leaves(v: Val, pos: u32, what: str) {
+        id := c.view_of(v)
+        if id == 0 || c.marked_unsafe() { return }
+        mut name := "a value of this function"
+        for s in c.f().scopes { for i, x in s.ids { n := s.names.as_slice()[i]; if x == id && !n.starts_with("\x01") { name = "'$(n)'" } } }
+        c.fail(pos, "$(what) refers to $(name), which is gone when $(if id == c.stack_place || what == "the result" then "the function returns" else "its block ends")", "hand out the value itself or a copy: .clone(), or \"\$(x)\" for a text")
+    }
+    // `place = view`: a variable of the same or an inner block may hold it, anything that lives longer may not
+    func note_view_stored(place: usize, v: Val, pos: u32) {
+        seen := c.view_of(v)
+        l := c.root_local(place)
+        if l != 0 && c.ekind(place) == ExprKind::ident { *mut c.loc(l).view_of = seen }
+        if seen == 0 { return }
+        if l == 0 || c.is_receiver(l) || (seen != c.stack_place && c.loc(seen).scope_depth > c.loc(l).scope_depth) { c.check_view_leaves(v, pos, "the stored value") }
+    }
+
+    // ---- moves
+    // Several names for the parts of one value (`E::Pair(x, y) then ...`). Until one of them is moved, the value stays with its
+    // owner. Moving one takes the value apart: each part then belongs to its own name.
+    func bind_parts(from: usize, parts: &Vector[usize], what: str) {
+        mut g: usize = 0
+        if from != 0 && (c.loc(from).owned || c.loc(from).group != 0) { g = c.groups.push(BindGroup { from: from, parts: parts.clone() }) }
+        for id in parts {
+            l := c.loc(id)
+            if !c.has_drop(l.t) { continue }
+            *mut l.borrowed = what
+            *mut l.group = g
+            if g != 0 { *mut l.owned = true; *mut l.state = 0; *mut l.flag = c.new_flag(false) }
+        }
+    }
+    func mark_moved(id: usize, pos: u32) {
+        f := c.f()
+        l := c.loc(id)
+        top := f.scopes.len() - 1
+        mut depth := top
+        for i, s in f.scopes { for x in s.ids { if x == id && i < depth { depth = i } } }
+        if f.loops.len() > l.loop_depth && l.loop_move == 0 { *mut l.loop_move = pos }      // an error at the end of the loop body, unless the path leaves
+        *mut l.state = if top == depth then 1 else 2
+    }
+    func claim_parts(id: usize, pos: u32) {
+        g := c.loc(id).group
+        if g == 0 { return }
+        from := c.groups.at(g).from
+        c.claim_parts(from, pos)
+        had := c.load_at(c.loc(from).flag, c.t_bool)
+        for p in c.groups.at(g).parts {
+            l := c.loc(p)
+            if !l.owned { continue }
+            f := c.load_at(l.flag, c.t_bool)
+            r := c.new_tmp()
+            c.emit("$(r) = or i1 $(f.v), $(had.v)")
+            c.store(val(r, c.t_bool), l.flag)
+        }
+        c.store(val("false", c.t_bool), c.loc(from).flag)
+        c.mark_moved(from, pos)
+    }
+    // the value `v` of expression i was used by value: an owned variable moves; a counted value that is a copy of a place is
+    // retained (a fresh one is taken over as it is)
+    func consume(i: usize, v: Val) {
+        if i == 0 || c.failed { return }
+        e := c.e(i)
+        if v.t != 0 && !c.is_counted(v.t) { w := c.wrap_inner.get(v.v); if w { x := *w; c.consume(i, x); return } }
+        if e.kind == ExprKind::block {                         // `{ ...; x }`: the block's own value was handed over already
+            if e.block != 0 && !c.block_owns_last(e.block) { c.consume(c.block_last(e.block), v) }
+            return
+        }
+        if v.t != 0 && c.k(v.t) == Kind::dynamic {             // a value was put into a dyn box: the box owns a copy of it
+            s := c.dyn_sources.get(v.v)
+            if s {
+                st := *s
+                if c.is_counted(st) {
+                    if !c.fresh(i) { d := c.new_tmp(); c.emit("$(d) = extractvalue { ptr, ptr } $(v.v), 0"); c.retain_value(c.load_at(d, st)) }
+                    return
+                }
+            }
+        }
+        if v.t != 0 && c.is_counted(v.t) { if !c.fresh(i) { c.retain_value(v) }; return }
+        if !c.is_name(i) { return }
+        mut id: usize = 0
+        ss := c.f().scopes.as_slice()
+        mut k := ss.len
+        for k > 0 && id == 0 { k -= 1; id = ss[k].find(e.s) }
+        if id == 0 {
+            if v.t != 0 && c.has_drop(v.t) && v.addr.starts_with("@") && !c.unsafe_ok() { c.fail(e.pos, "cannot move the global '$(e.s)': it would be dropped twice", "use .clone() to copy it, or call its methods in place") }
+            return
+        }
+        l := c.loc(id)
+        // a counted local whose value went somewhere else (also wrapped): one more reference for the new holder
+        if c.is_counted(l.t) { c.retain_value(c.load_at(l.addr, l.t)); return }
+        if !l.owned {
+            if l.borrowed.len > 0 && c.has_drop(l.t) && !c.unsafe_ok() { c.fail(e.pos, "cannot move '$(e.s)': it is $(l.borrowed), and would be dropped twice", "use .clone() to copy it, or call its methods in place") }
+            return
+        }
+        c.claim_parts(id, e.pos)
+        c.mark_moved(id, e.pos)
+        c.note_moved(id, e.pos)
+        c.store(val("false", c.t_bool), l.flag)
+    }
+    func move_states() -> Vector[MoveState] {
+        mut r: Vector[MoveState]
+        for s in c.f().scopes { for id in s.ids { l := c.loc(id); if l.owned || l.src != 0 || c.is_view(l.t) { r.push_back(MoveState { id: id, state: l.state, loop_move: l.loop_move, src: l.src, old: l.old }) } } }
+        return r
+    }
+    func restore_moves(v: &Vector[MoveState]) { for p in v { l := c.loc(p.id); *mut l.state = p.state; *mut l.loop_move = p.loop_move; *mut l.src = p.src; *mut l.old = p.old } }
+    func restore_views(v: &Vector[MoveState]) { for p in v { l := c.loc(p.id); *mut l.src = p.src; *mut l.old = p.old } }
+    // after an if/else whose branches both continue: moved in either branch = maybe moved (unless moved in both)
+    func merge_moves(other: &Vector[MoveState]) { for p in other { l := c.loc(p.id); if l.state != p.state { *mut l.state = 2 }; if l.loop_move == 0 { *mut l.loop_move = p.loop_move } }; c.merge_views(other) }
+    // a branch that ended with break / continue: what it moved of the loop body's own variables does not matter after it (the
+    // next round has new ones); a variable from outside the loop is still moved in the next round or after the loop
+    func leave_branch(v: &Vector[MoveState]) {
+        f := c.f()
+        if !f.terminated { return }
+        n := f.loops.len()
+        c.restore_views(v)                                     // (what is old at a break or continue: note_jump)
+        for p in v { l := c.loc(p.id); if !f.jumped || (n > 0 && l.loop_depth == n) { *mut l.state = p.state; *mut l.loop_move = p.loop_move } }
+    }
+    // end of a loop body: a variable from outside the loop that is still moved would be used again by the next iteration
+    func check_loop_moves() {
+        f := c.f()
+        for s in f.scopes {
+            for i, id in s.ids {
+                l := c.loc(id)
+                if l.owned && l.loop_move != 0 && l.state != 0 && f.loops.len() > l.loop_depth {
+                    at := l.loop_move
+                    *mut l.loop_move = 0
+                    c.fail(at, "'$(s.names.as_slice()[i])' is moved inside a loop, so a later iteration would use a moved value", "move a .clone(), declare the variable inside the loop, or leave the loop (return) after moving it")
+                    return
+                }
+            }
+        }
+    }
+    // match arms are alternative paths: each starts from the moves before the match; arms that leave do not count after it
+    func arms_begin() -> ArmMoves { return ArmMoves { snap: c.move_states(), .. } }
+    func arm_start(a: &ArmMoves) { c.restore_moves(&a.snap) }
+    func arm_end(a: &ArmMoves) {
+        if c.f().terminated && !c.f().jumped { return }
+        c.leave_branch(&a.snap)
+        if !a.any {
+            for p in a.snap { l := c.loc(p.id); a.acc.push_back(MoveState { id: p.id, state: l.state, loop_move: l.loop_move, src: l.src, old: l.old }) }
+            *mut a.any = true
+            return
+        }
+        acc := a.acc.as_slice()
+        for i in 0..acc.len { l := c.loc(acc[i].id); if l.state != acc[i].state { acc[i].state = 2 }; if acc[i].loop_move == 0 { acc[i].loop_move = l.loop_move }; j := c.join_sources(l.src, acc[i].src); acc[i].src = j; if acc[i].old == 0 { acc[i].old = l.old } }
+    }
+    func arms_done(a: &ArmMoves) { c.restore_moves(if a.any then &a.acc else &a.snap) }
+    func check_not_moved(name: Text, id: usize, pos: u32) {
+        l := c.loc(id)
+        if !l.owned || l.state == 0 { return }
+        if l.state == 1 { c.fail(pos, "use of moved value '$(name)'", "the value was moved earlier (passed, assigned or returned by value); use .clone() before moving it to keep a copy") }
+        else { c.fail(pos, "'$(name)' may have been moved on some paths", "the value is moved in one branch; use .clone() there, or re-assign the variable before using it") }
+    }
+
+    // ---- temporaries with a drop (`make().len()`) are dropped at the end of the statement, those of a branch before it joins
+    func cut_temps(n: usize) -> Vector[TempDrop] {
+        mut keep: Vector[TempDrop]
+        mut rest: Vector[TempDrop]
+        for i, t in c.temp_drops { if i < n { keep.push_back(t) } else { rest.push_back(t) } }
+        c.temp_drops = keep
+        return rest
+    }
+    func flush_temps_from(n: usize) {
+        if c.temp_drops.len() <= n { return }
+        mine := c.cut_temps(n)
+        if c.f().terminated { return }
+        mut i := mine.len()
+        for i > 0 { i -= 1; t := &mine.as_slice()[i]; c.call_drop(t.t, t.addr, 0) }
+    }
+    // a return drops all of them (they stay listed for the other paths)
+    func flush_temps() {
+        mut i := c.temp_drops.len()
+        for i > 0 { i -= 1; t := c.temp_drops.as_slice()[i]; c.call_drop(t.t, t.addr, 0) }
+    }
+    // break / continue: the temporaries made inside the loop body are dropped on that path (they stay listed for the others)
+    func drop_loop_temps() {
+        ls := c.f().loops.as_slice()
+        from := if ls.len == 0 then c.temp_drops.len() else ls[ls.len - 1].temps
+        mut i := c.temp_drops.len()
+        for i > from { i -= 1; t := c.temp_drops.as_slice()[i]; c.call_drop(t.t, t.addr, 0) }
+    }
+    func push_loop(next: Text, leave: Text) { f := c.f(); f.loops.push_back(Loop { next: next, leave: leave, scopes: f.scopes.len(), temps: c.temp_drops.len() }) }
+    func cut_loops(n: usize) { mut keep: Vector[Loop]; for i, l in c.f().loops { if i < n { keep.push_back(l) } }; *mut c.f().loops = keep }
+    func pop_loop() { c.cut_loops(c.f().loops.len() - 1) }
+
+    // ---- slots: where branches leave their value. A branch that has none leaves the slot empty: it starts as zero, and
+    // slot_load() empties it again (for the next round of a loop)
+    func slot_alloca(t: usize) -> Text {
+        a := c.alloca_(t, "r")
+        if c.has_drop(t) { l := c.ll(t); if !c.failed { c.f().allocas.add("  store $(l) zeroinitializer, ptr $(a)\n") } }
+        return a
+    }
+    func slot_store(s: &Slot, v: Val, pos: u32) {
+        if c.failed || v.t == c.t_never || v.t == c.t_void { return }
+        if s.t == 0 { *mut s.t = v.t; *mut s.addr = c.slot_alloca(v.t) }
+        x := c.conv(v, s.t, pos)
+        c.store(x, s.addr)
+    }
+    func preset_slot(s: &Slot, hint: usize) {
+        if hint == 0 || hint == c.t_void || hint == c.t_never || hint == c.t_none || c.k(hint) == Kind::error { return }
+        *mut s.t = hint
+        *mut s.addr = c.slot_alloca(hint)
+    }
+    func slot_load(s: &Slot) -> Val {
+        if s.t == 0 { return val("", c.t_void) }
+        v := c.load_at(s.addr, s.t)
+        if c.has_drop(s.t) && !c.f().terminated { c.emit("store $(c.ll(s.t)) zeroinitializer, ptr $(s.addr)") }
+        if s.view != 0 { c.views.insert(v.v, s.view) }
+        return v
+    }
+    // store a branch's value into the slot as an owned value: a borrowed counted value gets one more reference (src: the
+    // branch's value expression: a variable that holds a value with a drop moves into the slot)
+    func slot_store_owned(s: &Slot, v0: Val, pos: u32, is_fresh: bool, src: usize) {
+        if c.failed { return }
+        mut v := v0
+        seen := c.view_of(v)
+        if seen != 0 { *mut s.view = seen }
+        if v.t == c.t_never || v.t == c.t_void || c.f().terminated { return }
+        if s.t == 0 && c.is_soft(v.t) { v = c.unwrap_soft(v, pos); if v.t == c.t_void { return } }       // `a then list.push_back(x)`: no value, or a panic
+        if s.t == 0 { *mut s.t = v.t; *mut s.addr = c.slot_alloca(v.t) }
+        v = c.conv(v, s.t, pos)
+        if c.failed { return }
+        if !is_fresh && c.is_counted(s.t) { c.retain_value(v) }
+        else if !is_fresh && src != 0 && c.has_drop(s.t) { c.consume(src, v) }
+        c.store(v, s.addr)
+    }
+
+    // ---- which parameters (and the receiver) a function asks the name of: `p.__name`
+    func scan_names(i: usize, out: &Vector[Text]) {
+        if i == 0 { return }
+        e := c.e(i)
+        if e.kind == ExprKind::field && e.s == "__name" && e.a != 0 && c.is_name(e.a) { add_new(out, c.e(e.a).s) }
+        c.scan_names(e.a, out)
+        c.scan_names(e.b, out)
+        c.scan_names(e.c, out)
+        c.scan_names(e.field_name, out)
+        for x in e.args { c.scan_names(x, out) }
+        c.scan_names_block(e.block, out)
+        for a in e.arms { for p in a.pats { c.scan_names(p, out) }; c.scan_names(a.guard, out); c.scan_names(a.body, out); c.scan_names_block(a.block, out) }
+        if e.ct_for != 0 { f := c.ast.ct(e.ct_for); c.scan_names(f.name_tmpl, out); c.scan_names(f.value, out); c.scan_names(f.cond, out) }
+        c.scan_names_stmt(e.loop, out)
+    }
+    func scan_names_stmt(i: usize, out: &Vector[Text]) {
+        if i == 0 { return }
+        s := c.ast.st(i)
+        c.scan_names(s.e, out)
+        c.scan_names(s.e2, out)
+        c.scan_names_block(s.body, out)
+        c.scan_names_block(s.else_body, out)
+        c.scan_names_stmt(s.init, out)
+        c.scan_names_stmt(s.step, out)
+        c.scan_names_stmt(s.else_if, out)
+        if s.ct_for != 0 { f := c.ast.ct(s.ct_for); c.scan_names(f.cond, out); c.scan_names(f.start, out) }
+    }
+    func scan_names_block(b: usize, out: &Vector[Text]) { if b != 0 { for s in c.ast.bl(b).stmts { c.scan_names_stmt(s, out) } } }
+    func uses_name(id: usize, name: Text) -> bool {
+        if !c.name_uses.contains(id) { mut v: Vector[Text]; c.scan_names_block(c.ast.fun(id).body, &v); c.name_uses.insert(id, v) }
+        r := c.name_uses.get(id) else { return false }
+        return has_text(r, name)
+    }
+}
+func same_texts(a: &Vector[Text], b: &Vector[Text]) -> bool {
+    if a.len() != b.len() { return false }
+    for i, x in a { if x != b.as_slice()[i] { return false } }
+    return true
+}

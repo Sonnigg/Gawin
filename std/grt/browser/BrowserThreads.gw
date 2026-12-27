@@ -1,0 +1,91 @@
+module grt
+//@GRT-BROWSER
+// Threads in the browser. A page has one processor for its scripts, so they take turns: a thread runs until it waits (for a
+// lock, a value, the end of another thread, some time, a line of input), then the page and the other threads go on.
+// The browser can stop WebAssembly in the middle of a function and go on later (JavaScript Promise Integration); each thread
+// only needs its own piece of memory for the stack that compiled code keeps itself.
+//
+// Where the browser cannot do that, a thread runs to its end when it is started, and sleep_ms holds up the page.
+
+extern "gawin" func gw_can_wait() -> i32
+extern "gawin" func gw_spawn(st: ptr[void]) -> void                // calls __gw_thread(st), when this one waits
+extern "gawin" func gw_wait(p: ptr[u32], v: u32) -> void           // comes back when *p is not v, or after gw_wake
+extern "gawin" func gw_wake(p: ptr[u32], all: i32) -> void
+extern "gawin" func gw_sleep(ms: f64) -> void
+extern "gawin" func gw_read(p: ptr[u8], n: usize) -> usize
+extern func __gw_get_sp() -> usize                                 // (from the compiler)
+extern func __gw_set_sp(sp: usize) -> void
+
+const THREAD_STACK: usize = 262144
+
+mut current: ptr[ThreadState]
+mut page_sp: usize                      // the stack of what called into this thread
+
+func sys_threads_begin(main: ptr[ThreadState]) -> bool { current = main; return true }
+func sys_state() -> ptr[ThreadState] { return current }
+
+func sys_thread(st: ptr[ThreadState]) -> bool {
+    st.tid = 1
+    if gw_can_wait() == 0 {                                  // now, on the stack of this one
+        mine := current
+        current = st
+        thread_body(st)
+        current = mine
+        st.tid = 0
+        return true
+    }
+    st.stack_size = THREAD_STACK
+    st.stack = sys_alloc(THREAD_STACK)
+    if is_null(st.stack) { return false }
+    gw_spawn(st as ptr[void])
+    return true
+}
+__ABI func __gw_thread(st: ptr[ThreadState]) -> void {
+    current = st
+    page_sp = __gw_get_sp()
+    __gw_set_sp((st.stack as usize) + THREAD_STACK)
+    __gw_thread_run(st)
+    __gw_set_sp(page_sp)
+    current = &main_state as ptr[ThreadState]
+    st.tid = 0
+    gw_wake(&st.tid as ptr[u32], 1)
+}
+__ABI func __gw_thread_run(st: ptr[ThreadState]) -> void { thread_body(st) }          // (a function of its own: it uses the new stack)
+func sys_join(st: ptr[ThreadState]) {
+    for st.tid != 0 { sys_wait(&st.tid as ptr[u32], 1) }
+    if st.stack_size > 0 { sys_free(st.stack, st.stack_size) }
+}
+
+// These three let others run. Whoever that is finds the stack as it was before this thread was called.
+func sys_wait(p: ptr[u32], v: u32) {
+    if gw_can_wait() == 0 { panic("nothing can end this wait: this browser cannot switch between threads", 0) }
+    flush()
+    mine := __gw_get_sp()
+    st := me()
+    main := st.id == 0
+    if !main { __gw_set_sp(page_sp); current = &main_state as ptr[ThreadState] }
+    gw_wait(p, v)
+    if !main { page_sp = __gw_get_sp(); current = st }
+    __gw_set_sp(mine)
+}
+func sys_sleep(ms: f64) {
+    mine := __gw_get_sp()
+    st := me()
+    main := st.id == 0
+    if !main { __gw_set_sp(page_sp); current = &main_state as ptr[ThreadState] }
+    gw_sleep(ms)
+    if !main { page_sp = __gw_get_sp(); current = st }
+    __gw_set_sp(mine)
+}
+func sys_read(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    mine := __gw_get_sp()
+    st := me()
+    main := st.id == 0
+    if !main { __gw_set_sp(page_sp); current = &main_state as ptr[ThreadState] }
+    got := gw_read(buf, n)
+    if !main { page_sp = __gw_get_sp(); current = st }
+    __gw_set_sp(mine)
+    return got as isize
+}
+func sys_wake(p: ptr[u32], all: bool) { gw_wake(p, if all then 1 else 0) }
+func sys_cores() -> usize { return 1 }

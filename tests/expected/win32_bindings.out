@@ -1,0 +1,16 @@
+written by WriteFile
+bytes written: 21
+frequency known: true
+RECT true POINT true GUID true
+WNDCLASSEXW true
+MSG true
+INPUT true
+STARTUPINFOW true
+WIN32_FIND_DATAW true
+BITMAPINFOHEADER true
+VARIANT true
+OVERLAPPED true
+AddRef -> 2
+QueryInterface ok: true same object: true refs: 3
+IClassFactory refused: true
+Release -> 2 1

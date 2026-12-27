@@ -1,0 +1,28 @@
+// std::os: files, time, environment (relative paths, runs in a scratch directory)
+func main() {
+    println("platform ok: $(os::os_name().len > 0 && os::arch_name().len > 0)")
+    os::write_text("gw_t4.txt", "hello from gawin\nline two\n") else { println("write failed: $(err)"); return }
+    os::append_text("gw_t4.txt", "line three\n") else { println("append failed: $(err)") }
+    text := os::read_text("gw_t4.txt") else { println("read failed: $(err)"); return }
+    print(text)
+    bytes := os::read_file("gw_t4.txt") else { println("read failed: $(err)"); return }
+    println("bytes: $(bytes.len)")
+    println("exists: $(os::file_exists("gw_t4.txt")) / $(os::file_exists("gw_t4_missing.txt"))")
+    gone := os::read_file("gw_t4_missing.txt") else {
+        println("expected error: $(err)")
+        []u8 { data: bytes.ptr, len: 0 }
+    }
+    println("fallback len: $(gone.len)")
+    t0 := os::monotonic_ns()
+    os::sleep_ms(20)
+    ms := (os::monotonic_ns() - t0) / 1000000
+    println("slept ok: $(ms >= 18 && ms < 1000)")
+    unset := os::getenv("GAWIN_SURELY_UNSET_VAR") else "(unset)"
+    println(unset)
+    dir := os::cwd() else { println("cwd failed"); return }
+    println("cwd ok: $(dir.len > 0)")
+    os::make_dir("gw_t4_dir") else { println("mkdir: $(err)") }
+    println("dir exists: $(os::file_exists("gw_t4_dir"))")
+    os::remove_file("gw_t4.txt") else { println("rm: $(err)") }
+    println("after rm: $(os::file_exists("gw_t4.txt"))")
+}

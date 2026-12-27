@@ -1,0 +1,4 @@
+// error: 'P' cannot be used as 'dyn Shape': it has no func area() -> f64
+for Shape => { func area() -> f64 }
+struct P { pub: x: i32 }
+func main() { s: dyn Shape = P { x: 1 } }

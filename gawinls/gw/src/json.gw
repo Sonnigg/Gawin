@@ -1,0 +1,219 @@
+// JSON, as much as the Language Server Protocol needs. What comes in becomes a table of nodes (node 0 is null, which is
+// also what a missing key gives); what goes out is put together as text:  obj(["line", num(3), "name", json_str(n)])
+module gawinc
+import core::vector
+
+enum JKind { nothing, boolean, number, text, list, object }
+struct JNode {
+    kind: JKind
+    b: bool
+    n: f64
+    s: Text
+    keys: Vector[Text]
+    items: Vector[usize]
+}
+struct Json { nodes: Table[JNode] }
+struct JsonParser {
+    s: Text
+    i: usize
+    bad: str                    // the first error
+    j: Json
+}
+
+func parse_json(s: Text) -> Json, !!str {
+    mut p := JsonParser { s: s, .. }
+    p.j.nodes.push(JNode { .. })
+    p.space()
+    root := p.value(0)
+    p.space()
+    if p.bad.len == 0 && p.i != s.len { p.bad = "trailing characters in JSON" }
+    if p.bad.len > 0 { return !!Error(p.bad) }
+    p.j.nodes.push(JNode { kind: JKind::list, items: one_item(root), .. })          // the last node: where the document starts
+    return take(&p.j)
+}
+func one_item(i: usize) -> Vector[usize] { mut v: Vector[usize]; v.push_back(i); return v }
+
+for *mut p: JsonParser => {
+    func fail(msg: str) -> usize { if p.bad.len == 0 { p.bad = msg }; return 0 }
+    func space() { for p.i < p.s.len && (p.s.data[p.i] == ' ' || p.s.data[p.i] == '\t' || p.s.data[p.i] == '\n' || p.s.data[p.i] == '\r') { p.i += 1 } }
+    func at(x: u8) -> bool { return p.i < p.s.len && p.s.data[p.i] == x }
+    func word(w: Text) -> bool {
+        if p.i + w.len > p.s.len || cut(p.s, p.i, p.i + w.len) != w { return false }
+        p.i += w.len
+        return true
+    }
+    func hex4() -> u32 {
+        if p.i + 4 > p.s.len { p.fail("bad \\u escape"); return 0 }
+        mut v: u32 = 0
+        for k in 0..4 {
+            h := hex_value(p.s.data[p.i + k as usize])
+            if h < 0 { p.fail("bad \\u escape"); return 0 }
+            v = v * 16 + h as u32
+        }
+        p.i += 4
+        return v
+    }
+    func string() -> Text {
+        p.i += 1                                               // the opening quote
+        from := p.i
+        for p.i < p.s.len && p.s.data[p.i] != '"' && p.s.data[p.i] != '\\' { p.i += 1 }
+        if p.at('"') { p.i += 1; return cut(p.s, from, p.i - 1) }
+        mut o: Buf
+        o.add(cut(p.s, from, p.i))
+        for true {
+            if p.i >= p.s.len { p.fail("unterminated JSON string"); return "" }
+            x := p.s.data[p.i]
+            p.i += 1
+            if x == '"' { break }
+            if x != '\\' { o.byte(x); continue }
+            if p.i >= p.s.len { p.fail("bad escape"); return "" }
+            e := p.s.data[p.i]
+            p.i += 1
+            if e == '"' || e == '\\' || e == '/' { o.byte(e) }
+            else if e == 'b' { o.byte(8) } else if e == 'f' { o.byte(12) } else if e == 'n' { o.byte(10) } else if e == 'r' { o.byte(13) } else if e == 't' { o.byte(9) }
+            else if e == 'u' {
+                mut cp := p.hex4()
+                if cp >= 0xD800 && cp <= 0xDBFF && p.i + 1 < p.s.len && p.s.data[p.i] == '\\' && p.s.data[p.i + 1] == 'u' {
+                    p.i += 2
+                    lo := p.hex4()
+                    if lo >= 0xDC00 && lo <= 0xDFFF { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00) } else { add_utf8(&o, 0xFFFD); cp = lo }
+                }
+                add_utf8(&o, cp)
+            }
+            else { p.fail("bad escape"); return "" }
+        }
+        return o.text()
+    }
+    func value(depth: i32) -> usize {
+        if p.bad.len > 0 { return 0 }
+        if depth > 512 { return p.fail("JSON nested too deeply") }
+        if p.i >= p.s.len { return p.fail("unexpected end of JSON") }
+        x := p.s.data[p.i]
+        if x == '{' || x == '[' {
+            object := x == '{'
+            end := if object then '}' as u8 else ']' as u8
+            mut keys: Vector[Text]
+            mut items: Vector[usize]
+            p.i += 1
+            p.space()
+            if p.at(end) { p.i += 1 }
+            else {
+                for true {
+                    p.space()
+                    if object {
+                        if !p.at('"') { return p.fail("expected a key") }
+                        keys.push_back(p.string())
+                        p.space()
+                        if !p.at(':') { return p.fail("expected ':'") }
+                        p.i += 1
+                        p.space()
+                    }
+                    items.push_back(p.value(depth + 1))
+                    if p.bad.len > 0 { return 0 }
+                    p.space()
+                    if p.at(',') { p.i += 1; continue }
+                    if p.at(end) { p.i += 1; break }
+                    return p.fail(if object then "expected ',' or '}'" else "expected ',' or ']'")
+                }
+            }
+            return p.j.nodes.push(JNode { kind: if object then JKind::object else JKind::list, keys: keys, items: items, .. })
+        }
+        if x == '"' { t := p.string(); return p.j.nodes.push(JNode { kind: JKind::text, s: t, .. }) }
+        if p.word("true") { return p.j.nodes.push(JNode { kind: JKind::boolean, b: true, .. }) }
+        if p.word("false") { return p.j.nodes.push(JNode { kind: JKind::boolean, .. }) }
+        if p.word("null") { return 0 }
+        from := p.i
+        if x == '-' { p.i += 1 }
+        for p.i < p.s.len && (is_digit(p.s.data[p.i]) || p.at('.') || p.at('e') || p.at('E') || p.at('+') || p.at('-')) { p.i += 1 }
+        if p.i == from || !(is_digit(x) || (x == '-' && is_digit_at(p.s, from + 1))) { return p.fail("unexpected character in JSON") }
+        digits := cut(p.s, if x == '-' then from + 1 else from, p.i)
+        n := parse_f64(digits)
+        return p.j.nodes.push(JNode { kind: JKind::number, n: if x == '-' then -n else n, .. })
+    }
+}
+
+func hex_value(x: u8) -> i32 {
+    if x >= '0' && x <= '9' { return (x - '0') as i32 }
+    if x >= 'a' && x <= 'f' { return (x - 'a') as i32 + 10 }
+    if x >= 'A' && x <= 'F' { return (x - 'A') as i32 + 10 }
+    return -1
+}
+func add_utf8(o: &Buf, cp: u32) {
+    if cp < 0x80 { o.byte(cp as u8); return }
+    if cp < 0x800 { o.byte((0xC0 | (cp >> 6)) as u8); o.byte((0x80 | (cp & 0x3F)) as u8); return }
+    if cp < 0x10000 { o.byte((0xE0 | (cp >> 12)) as u8) } else { o.byte((0xF0 | (cp >> 18)) as u8); o.byte((0x80 | ((cp >> 12) & 0x3F)) as u8) }
+    o.byte((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    o.byte((0x80 | (cp & 0x3F)) as u8)
+}
+
+// ---- reading:  j.text(n, "textDocument.uri")
+for j: Json => {
+    func node(i: usize) -> &JNode { return j.nodes.at(i) }
+    func root() -> usize { return j.node(j.nodes.len() - 1).items.as_slice()[0] }
+    func key(i: usize, name: Text) -> usize { for k, n in j.node(i).keys { if n == name { return j.node(i).items.as_slice()[k] } }; return 0 }
+    func get(from: usize, path: Text) -> usize {
+        mut i := from
+        for part in path.split('.') { i = j.key(i, part) }
+        return i
+    }
+    func has(i: usize, name: Text) -> bool { return has_text(&j.node(i).keys, name) }
+    func kind(i: usize) -> JKind { return j.node(i).kind }
+    func list(from: usize, path: Text) -> &Vector[usize] { i := j.get(from, path); return if j.kind(i) == JKind::list then &j.node(i).items else &j.node(0).items }
+    func text(from: usize, path: Text) -> Text { return j.node(j.get(from, path)).s }
+    func int(from: usize, path: Text, other: i32 = 0) -> i32 { n := j.node(j.get(from, path)); return if n.kind == JKind::number && n.n > -2.0e9 && n.n < 2.0e9 then n.n as i32 else other }
+    func flag(from: usize, path: Text, other: bool) -> bool { n := j.node(j.get(from, path)); return if n.kind == JKind::boolean then n.b else other }
+    // a node as JSON again
+    func written(i: usize) -> Text {
+        n := j.node(i)
+        match n.kind {
+            .nothing then return "null"
+            .boolean then return if n.b then "true" else "false"
+            .number then { w := n.n as i64; return if w as f64 == n.n then "$(w)" else "$(n.n)" }
+            .text then return json_str(n.s)
+            .list then { mut v: Vector[Text]; for x in n.items { v.push_back(j.written(x)) }; return arr(&v) }
+            .object then { mut v: Vector[Text]; for k, x in n.items { v.push_back(n.keys.as_slice()[k]); v.push_back(j.written(x)) }; return obj(v.as_slice()) }
+        }
+        return "null"
+    }
+}
+
+// ---- writing
+func json_str(s: Text) -> Text {
+    mut o: Buf
+    o.byte('"')
+    digits: Text := "0123456789abcdef"
+    for x in s {
+        if x == '"' || x == '\\' { o.byte('\\'); o.byte(x) }
+        else if x == 10 { o.add("\\n") } else if x == 13 { o.add("\\r") } else if x == 9 { o.add("\\t") } else if x == 8 { o.add("\\b") } else if x == 12 { o.add("\\f") }
+        else if x < 32 { o.add("\\u00"); o.byte(digits.data[(x >> 4) as usize]); o.byte(digits.data[(x & 15) as usize]) }
+        else { o.byte(x) }
+    }
+    o.byte('"')
+    return o.text()
+}
+func num(n: i32) -> Text { return "$(n)" }
+func yes(b: bool) -> Text { return if b then "true" else "false" }
+// key, value, key, value ...; a value that is "" is left out
+func obj(kv: []Text) -> Text {
+    mut o: Buf
+    o.byte('{')
+    mut i: usize = 0
+    for i + 1 < kv.len {
+        if kv[i + 1].len > 0 {
+            if o.len > 1 { o.byte(',') }
+            o.add(json_str(kv[i]))
+            o.byte(':')
+            o.add(kv[i + 1])
+        }
+        i += 2
+    }
+    o.byte('}')
+    return o.text()
+}
+func arr(v: &Vector[Text]) -> Text {
+    mut o: Buf
+    o.byte('[')
+    for i, x in v { if i > 0 { o.byte(',') }; o.add(x) }
+    o.byte(']')
+    return o.text()
+}

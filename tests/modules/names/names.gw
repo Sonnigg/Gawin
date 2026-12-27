@@ -1,0 +1,7 @@
+module acme::shop, shop,
+    store
+
+// everything that stock.gw declares is in this module, also what is not `pub`
+pub func open_boxes(s: Shelf) -> i32 { return s.boxes }
+for s: Shelf => { pub func count() -> i32 { return s.boxes + s.places } }
+pub func how_many(x: &type T: Counted) -> i32 { return x.count() }

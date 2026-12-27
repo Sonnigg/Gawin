@@ -1,0 +1,11 @@
+// pub / exposed (module) / # (file) visibility across files
+import "../modules/visshapes"
+import "../modules/vispart"
+
+func main() {
+    p := visshapes::make(3, 4)
+    println(p.x + p.y)
+    println(visshapes::value())
+    println(visshapes::ORIGIN_X)
+    println(visshapes::from_other_file())
+}

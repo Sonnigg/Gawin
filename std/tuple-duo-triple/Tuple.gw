@@ -1,18 +1,16 @@
-module std::tuple
-module tuple
+module std::tuple, tuple
 
 pub const struct Tuple[type... Types] {
 pub mut:
     const for idx := 0; type T in Types {
         T { .__name: "$(idx)", .__data: 0 as T }
-        idx++
     }
 }
 
 for static Tuple[type... Types] {
     pub func new(args: Types...) -> Tuple[Types] {
         return Tuple[Types] {
-            const for idx := 0; idx < sizeof(Types) /* sizeof(variadic) expands to the amount of variadic arguments */ {
+            const for idx := 0; type T in Types /* sizeof(variadic) expands to the amount of variadic arguments */ {
                 T { .__name: ".$(idx)", .__data: args[idx] }
             }
         }
@@ -30,8 +28,68 @@ for static Tuple[type... Types] {
 for static Tuple[default...] {
     pub func new[type... Types = default...](args: Types...) -> Tuple[Types] {
         return Tuple[Types] {
-            const for idx := 0; idx < sizeof(Types) {
+            const for idx := 0; type T in Types {
                 T { .__name: ".$(idx)", .__data: args[idx] }
+            }
+        }
+    }
+}
+
+for tup: Tuple[type... Types] => {
+    pub const func show[type CUnit: u8, u16 = __OS_DEFAULT](lin: i32 = __LINE, fil: str = __FILE) -> str {
+        mut s: String[CUnit] = String[CUnit]::new(16)
+        s.push_str("$("$(tup.__name)"):$(lin):\"$(fil)\" = (")
+        const for idx := 0; type T in Types {
+            const if __KIND(T) == "ref" {
+                s.push_str("(reference to value): ")
+            }
+            
+            const if __HAS(T, "as_str") {
+                s.push_str("$(tup.("$(idx)").as_str())")
+            } else if T: Display {
+                s.push_str("$(tup.("$(idx)").as_str())")
+            } else {
+                s.push_str("$(tup.("$(idx)"))")
+            }
+
+            const if idx != sizeof(Types)-1 {
+                s.push_str(", ")
+            }
+        }
+        s.push_str(")")
+        return "$(s)" // otherwise if we did return s.as_str(), s would be freed due to it being a local
+    }
+
+    pub func as_str[type CUnit: u8, u16 = __OS_DEFAULT]() -> str {
+        mut s: String[CUnit] = String[CUnit]::new(16)
+        s.push_str("(")
+        const for idx := 0; type T in Types {
+            const if __KIND(T) == "ref" {
+                s.push_str("(reference to value): ")
+            }
+            
+            const if __HAS(T, "as_str") {
+                s.push_str("$(tup.("$(idx)").as_str())")
+            } else if T: Display {
+                s.push_str("$(tup.("$(idx)").as_str())")
+            } else {
+                s.push_str("$(tup.("$(idx)"))")
+            }
+
+            const if idx != sizeof(Types)-1 {
+                s.push_str(", ")
+            }
+        }
+        s.push_str(")")
+        return "$(s)" // otherwise if we did return s.as_str(), s would be freed due to it being a local
+    }
+}
+
+for tup: Tuple[type... Types: Cloneable] => {
+    pub func clone() -> Tuple[Types] {
+        return Tuple[Types] {
+            const for idx := 0; type T in Types {
+                T { .__name: ".$(idx)", .__data: tup.("$(idx)").clone() }
             }
         }
     }

@@ -1,0 +1,6 @@
+// error: cannot move 's'
+import core::vector
+struct S { v: Vector[i32] }
+func take(s: S) { println(s.v.len()) }
+for s: S => { func go() { take(s) } }
+func main() { s := S { .. }; s.go() }

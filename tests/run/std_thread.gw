@@ -1,0 +1,48 @@
+// needs: threads
+// targets: linux,windows
+// std/thread: threads, results, Mutex, Channel; nothing is left over
+import thread
+import core::vector
+struct Order { name: str  parts: core::vector::Vector[i32]  tag: ?str }
+func square(n: i32) -> i64 { return n as i64 * n as i64 }
+func greet(who: str) -> str { return "hello $(who)" }
+func bill(o: Order) -> str { mut s := 0; for p in o.parts { s += p }; return "$(o.name) $(s) $(o.tag else "-")" }
+func add(m: thread::Mutex[i64]) { for i in 0..50000 { mut g := m.lock(); *mut g.value() += 1 } }
+func produce(c: thread::Channel[str]) { for i in 0..1000 { c.send("item $(i)") } }
+struct Pipe { from: thread::Channel[str]  to: thread::Channel[usize] }
+func consume(p: Pipe) { for s in p.from { p.to.send(s.len) } }
+func say(n: i32) { println("say ", n) }
+func main() {
+    before := unsafe { grt::live_allocations() }
+    run()
+    println("live ", unsafe { grt::live_allocations() } - before)
+}
+func run() {
+    t := thread::start(square, 12) else { println(err); return }
+    println(t.join())
+    g := thread::start(greet, "wor$(1)ld") else { return }
+    println(g.join())
+    mut o := Order { name: "ben $(1)", tag: "x$(2)", .. }
+    for i in 0..5 { o.parts.push_back(i) }
+    b := thread::start(bill, o) else { return }
+    println(b.join())
+    { s := thread::start(say, 7) else { return }; s.join() }
+    { _u := thread::start(greet, "nobody") else { return } }
+    total := thread::Mutex[i64]::new(0)
+    { mut ts: core::vector::Vector[thread::Thread[void]]
+      for i in 0..4 { t2 := thread::start(add, total.share()) else { return }; ts.push_back(t2) } }
+    println(total.get())
+    items := thread::Channel[str]::new(16)
+    sizes := thread::Channel[usize]::new()
+    mut n: usize = 0
+    { mut makers: core::vector::Vector[thread::Thread[void]]
+      mut eaters: core::vector::Vector[thread::Thread[void]]
+      for i in 0..3 { e := thread::start(consume, Pipe { from: items.share(), to: sizes.share() }) else { return }; eaters.push_back(e)
+                      m := thread::start(produce, items.share()) else { return }; makers.push_back(m) }
+      for m in makers { m.join() }
+      items.close()
+      for e in eaters { e.join() } }
+    sizes.close()
+    for s in sizes { n += s }
+    println(n)
+}

@@ -1,0 +1,5 @@
+// target: windows-x64
+// error: type mismatch: expected 'str', found 'str[u8]'
+// help: convert explicitly with .to_utf8() / .to_utf16()
+func show(s: str) -> usize { return s.len }
+func main() { b: str[u8] := "abc"; println(show(b)) }

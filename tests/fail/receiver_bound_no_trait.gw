@@ -1,0 +1,4 @@
+// error: 'i32' is not a trait; a type variable of a receiver can only ask for traits
+struct Box[T] { v: T }
+for b: Box[type T: i32] => { func go() -> i32 { return 1 } }
+func main() { println(Box[i32] { v: 1 }.go()) }

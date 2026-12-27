@@ -1,0 +1,713 @@
+module grt
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+
+/*
+    Gawin Runtime (GRT) - platform independent part, written in Gawin.
+
+    The platform layer (std/grt/linux/Sys.gw, std/grt/windows/Sys.gw) provides:
+        sys_write(fd, buf, n) -> isize     sys_read(fd, buf, n) -> isize
+        sys_exit(code)                     sys_alloc(n) -> ptr[u8]        sys_free(p, n)
+    and the program entry point __gw_start.
+*/
+
+// ------------------------------------------------------------------ small helpers
+
+func is_null(p: ptr[u8]) -> bool {
+    return p as usize == 0
+}
+
+func null_ptr() -> ptr[u8] {
+    return 0 as ptr[u8]
+}
+
+// ------------------------------------------------------------------ memory.* (also exported with C names, the compiler may emit calls to them)
+
+__ABI func memcpy(dst: ptr[u8], src: ptr[u8], n: usize) -> ptr[u8] {
+    mut i: usize := 0
+    for i < n {
+        dst[i] = src[i]
+        i += 1
+    }
+    return dst
+}
+
+__ABI func memmove(dst: ptr[u8], src: ptr[u8], n: usize) -> ptr[u8] {
+    if (dst as usize) < (src as usize) {
+        mut i: usize := 0
+        for i < n {
+            dst[i] = src[i]
+            i += 1
+        }
+    } else {
+        mut i: usize := n
+        for i > 0 {
+            i -= 1
+            dst[i] = src[i]
+        }
+    }
+    return dst
+}
+
+__ABI func memset(dst: ptr[u8], value: i32, n: usize) -> ptr[u8] {
+    mut i: usize := 0
+    b := value as u8
+    for i < n {
+        dst[i] = b
+        i += 1
+    }
+    return dst
+}
+
+__ABI func memcmp(a: ptr[u8], b: ptr[u8], n: usize) -> i32 {
+    mut i: usize := 0
+    for i < n {
+        if a[i] != b[i] {
+            return (a[i] as i32) - (b[i] as i32)
+        }
+        i += 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------ heap allocator
+// Size-class allocator: classes of 32 << c bytes (c = 0..7) carved from 64 KiB chunks,
+// larger blocks go straight to the OS. Every block has a 16 byte header (word 0: class or LARGE; word 1: the size of a
+// LARGE block, else BLOCK_LIVE / BLOCK_FREE, so that freeing a block twice is caught instead of corrupting the heap).
+
+const HDR: usize = 16
+const LARGE: usize = 255
+const BLOCK_LIVE: usize = 1517443907       // 0x5A71C0C3
+const BLOCK_FREE: usize = 2779096485       // 0xA5A5A5A5
+const CHUNK: usize = 65536
+
+// Every thread has its own lists and chunk (Threads.gw), so that allocating needs no lock.
+func alloc(n: usize) -> ptr[u8] {
+    st := me()
+    st.live += 1
+    total := n + HDR
+    if total > 4096 {
+        size := (total + 4095) / 4096 * 4096
+        blk := sys_alloc(size)
+        if is_null(blk) { panic("out of memory", 0) }
+        *(blk as ptr[usize]) = LARGE
+        *((blk + 8) as ptr[usize]) = size
+        return blk + HDR
+    }
+    mut c: usize := 0
+    mut sz: usize := 32
+    for sz < total {
+        sz = sz * 2
+        c += 1
+    }
+    if is_null(st.free_lists[c]) && threaded { take_batch(st, c) }
+    head := st.free_lists[c]
+    if !is_null(head) {
+        st.free_lists[c] = *(head as ptr[ptr[u8]])
+        st.free_count[c] -= 1
+        *((head - 8) as ptr[usize]) = BLOCK_LIVE
+        return head
+    }
+    if st.bump_left < sz { new_chunk(st, sz) }
+    blk := st.bump
+    st.bump = blk + sz
+    st.bump_left -= sz
+    *(blk as ptr[usize]) = c
+    *((blk + 8) as ptr[usize]) = BLOCK_LIVE
+    return blk + HDR
+}
+
+func capacity_of(p: ptr[u8]) -> usize {
+    hdr := p - HDR
+    c := *(hdr as ptr[usize])
+    if c == LARGE {
+        return *((hdr + 8) as ptr[usize]) - HDR
+    }
+    return (32 << c) - HDR
+}
+
+func free(p: ptr[u8]) {
+    if is_null(p) { return }
+    st := me()
+    st.live -= 1
+    hdr := p - HDR
+    c := *(hdr as ptr[usize])
+    if c == LARGE {
+        sys_free(hdr, *((hdr + 8) as ptr[usize]))
+        return
+    }
+    if c > 7 || *((hdr + 8) as ptr[usize]) != BLOCK_LIVE { panic("a heap block was freed twice, or was not allocated (please report this: it is a bug in gawinc or in unsafe code)", 0) }
+    *((hdr + 8) as ptr[usize]) = BLOCK_FREE
+    *(p as ptr[ptr[u8]]) = st.free_lists[c]
+    st.free_lists[c] = p
+    st.free_count[c] += 1
+    if threaded && st.free_count[c] > batch_size(c) * 2 { share_blocks(st, c) }
+}
+
+func realloc(p: ptr[u8], n: usize) -> ptr[u8] {
+    if is_null(p) { return alloc(n) }
+    cap := capacity_of(p)
+    if n <= cap { return p }
+    q := alloc(n)
+    memcpy(q, p, cap)
+    free(p)
+    return q
+}
+
+// how many blocks are allocated and not freed (to check that a program does not leak)
+// (threads that are still running are not counted)
+func live_allocations() -> isize {
+    st := me()
+    return st.live + shared_live
+}
+
+// names used by the existing std (std::core::vector) -> old C API, kept for compatibility with stdlib
+func malloc_grt(n: usize) -> ptr[void] { return alloc(n) as ptr[void] }
+func free_grt(p: ptr[void]) { free(p as ptr[u8]) }
+func realloc_grt(p: ptr[void], n: usize) -> ptr[void] { return realloc(p as ptr[u8], n) as ptr[void] }
+
+// ------------------------------------------------------------------ buffered stdout / stderr
+
+mut obuf: [4096]u8
+mut olen: usize
+
+func write_all(fd: i32, p: ptr[u8], n: usize) {
+    mut off: usize := 0
+    for off < n {
+        r := sys_write(fd, p + off, n - off)
+        if r <= 0 { return }
+        off += r as usize
+    }
+}
+
+func flush() {
+    if !threaded { flush_now(); return }
+    line_out(me())
+    lock(&out_lock as ptr[u32])
+    flush_now()
+    unlock(&out_lock as ptr[u32])
+}
+func flush_now() {
+    if olen > 0 {
+        write_all(1, &obuf[0] as ptr[u8], olen)
+        olen = 0
+    }
+}
+
+func out_bytes(p: ptr[u8], n: usize) {
+    if n > 4096 - olen { flush_now() }
+    if n >= 4096 {
+        write_all(1, p, n)
+        return
+    }
+    memcpy((&obuf[0] as ptr[u8]) + olen, p, n)
+    olen += n
+}
+
+// writes bytes to a file descriptor: standard output (1) is buffered; anything else (standard error) is written at
+// once, after the buffered standard output, so the two stay in order (used by std/core/io)
+func write_fd(fd: i32, p: ptr[u8], n: usize) {
+    if !threaded { write_now(fd, p, n); return }
+    st := me()
+    if st.line_depth > 0 { line_add(st, fd, p, n); return }
+    lock(&out_lock as ptr[u32])
+    write_now(fd, p, n)
+    unlock(&out_lock as ptr[u32])
+}
+func write_now(fd: i32, p: ptr[u8], n: usize) {
+    if fd == 1 {
+        out_bytes(p, n)
+        return
+    }
+    flush_now()
+    write_all(fd, p, n)
+}
+
+func print_str(s: str[u8]) {
+    write_fd(1, s.ptr, s.len)
+}
+
+func err_str(s: str[u8]) {
+    write_all(2, s.ptr, s.len)
+}
+
+func print_bool(b: bool) {
+    if b { print_str("true") } else { print_str("false") }
+}
+
+func print_char(c: char) {
+    mut tmp: [4]u8
+    n := encode_utf8(c as u32, &tmp[0] as ptr[u8])
+    write_fd(1, &tmp[0] as ptr[u8], n)
+}
+
+func encode_utf8(cp: u32, out: ptr[u8]) -> usize {
+    if cp < 0x80 {
+        out[0] = cp as u8
+        return 1
+    }
+    if cp < 0x800 {
+        out[0] = (0xC0 | (cp >> 6)) as u8
+        out[1] = (0x80 | (cp & 0x3F)) as u8
+        return 2
+    }
+    if cp < 0x10000 {
+        out[0] = (0xE0 | (cp >> 12)) as u8
+        out[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+        out[2] = (0x80 | (cp & 0x3F)) as u8
+        return 3
+    }
+    out[0] = (0xF0 | (cp >> 18)) as u8
+    out[1] = (0x80 | ((cp >> 12) & 0x3F)) as u8
+    out[2] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+    out[3] = (0x80 | (cp & 0x3F)) as u8
+    return 4
+}
+
+// ------------------------------------------------------------------ number formatting
+
+// writes the decimal digits of v into buf (needs 20 bytes), returns the count
+func fmt_u64(v: u64, buf: ptr[u8]) -> usize {
+    mut tmp: [24]u8
+    mut n: usize := 0
+    mut x: u64 := v
+    for {
+        tmp[n] = (48 + (x % 10)) as u8
+        n += 1
+        x = x / 10
+        if x == 0 { break }
+    }
+    mut i: usize := 0
+    for i < n {
+        buf[i] = tmp[n - 1 - i]
+        i += 1
+    }
+    return n
+}
+
+func fmt_i64(v: i64, buf: ptr[u8]) -> usize {
+    if v < 0 {
+        buf[0] = 45
+        mag := (0 - (v + 1)) as u64 + 1
+        return 1 + fmt_u64(mag, buf + 1)
+    }
+    return fmt_u64(v as u64, buf)
+}
+
+// writes f (any f64) into buf (needs 48 bytes), returns the count
+func fmt_f64(f: f64, buf: ptr[u8]) -> usize {
+    mut n: usize := 0
+    if f != f {
+        buf[0] = 110
+        buf[1] = 97
+        buf[2] = 110
+        return 3
+    }
+    mut x: f64 := f
+    if x < 0.0 {
+        buf[0] = 45
+        n = 1
+        x = 0.0 - x
+    }
+    if x > 1.0e18 {
+        buf[n] = 105
+        buf[n + 1] = 110
+        buf[n + 2] = 102
+        return n + 3
+    }
+    mut ip: u64 := x as u64
+    mut frac: f64 := x - (ip as f64)
+    // 6 decimals, rounded
+    mut scaled: u64 := (frac * 1000000.0 + 0.5) as u64
+    if scaled >= 1000000 {
+        ip += 1
+        scaled = scaled - 1000000
+    }
+    n += fmt_u64(ip, buf + n)
+    buf[n] = 46
+    n += 1
+    mut digits: [6]u8
+    mut k: usize := 6
+    mut s: u64 := scaled
+    for k > 0 {
+        k -= 1
+        digits[k] = (48 + (s % 10)) as u8
+        s = s / 10
+    }
+    mut last: usize := 6
+    for last > 1 {
+        if digits[last - 1] != 48 { break }
+        last -= 1
+    }
+    mut j: usize := 0
+    for j < last {
+        buf[n] = digits[j]
+        n += 1
+        j += 1
+    }
+    return n
+}
+
+func print_u64(v: u64) {
+    mut b: [24]u8
+    n := fmt_u64(v, &b[0] as ptr[u8])
+    write_fd(1, &b[0] as ptr[u8], n)
+}
+
+func print_i64(v: i64) {
+    mut b: [24]u8
+    n := fmt_i64(v, &b[0] as ptr[u8])
+    write_fd(1, &b[0] as ptr[u8], n)
+}
+
+func print_f64(v: f64) {
+    mut b: [64]u8
+    n := fmt_f64(v, &b[0] as ptr[u8])
+    write_fd(1, &b[0] as ptr[u8], n)
+}
+
+func print_ptr(v: usize) {
+    mut b: [24]u8
+    b[0] = 48
+    b[1] = 120
+    mut tmp: [24]u8
+    mut n: usize := 0
+    mut x: usize := v
+    for {
+        d := (x & 15) as u8
+        tmp[n] = if d < 10 then 48 + d else 87 + d
+        n += 1
+        x = x >> 4
+        if x == 0 { break }
+    }
+    mut i: usize := 0
+    for i < n {
+        b[2 + i] = tmp[n - 1 - i]
+        i += 1
+    }
+    write_fd(1, &b[0] as ptr[u8], n + 2)
+}
+
+// ------------------------------------------------------------------ strings
+// The runtime works on UTF-8 (`str[u8]`); `str[u16]` (the default `str` on Windows) is converted at the edges.
+
+// A str is { data, len, __owner }. Text the runtime builds is reference counted: its units follow a 16-byte header
+// whose first word is the count, and __owner points at the header. Literals and borrowed text have no owner.
+// The compiler retains a str when it copies it and releases it when a copy goes away (static reference counting);
+// the last release frees the memory. Views (substr, trim, ...) share the owner of the text they point into.
+
+// memory for a new counted string of `bytes` bytes (count 1); returns where the units go
+const STR_LIVE: usize = 0x5354524C   // marks a counted block that is in use ("STRL")
+func str_alloc(bytes: usize) -> ptr[u8] {
+    blk := alloc(bytes + 16)
+    *(blk as ptr[usize]) = 1
+    *((blk + 8) as ptr[usize]) = STR_LIVE
+    return blk + 16
+}
+// the str for n bytes written at p (from str_alloc); it takes over the count
+func str_owned(p: ptr[u8], n: usize) -> str[u8] {
+    return str[u8] { data: []u8 { data: p, len: n }, __owner: (p - 16) as ptr[void] }
+}
+func str_owned16(p: ptr[u16], n: usize) -> str[u16] {
+    return str[u16] { data: []u16 { data: p, len: n }, __owner: ((p as ptr[u8]) - 16) as ptr[void] }
+}
+// called by compiled code for "$(s)": a str that keeps its own text alive. One with an owner is shared (one more
+// reference); a view of memory somebody else manages (a String's, say) and a literal are copied
+func str_keep(s: str[u8]) -> str[u8] {
+    if !is_null(s.__owner as ptr[u8]) { return s }             // (returning it retains it)
+    if s.len == 0 { return s }
+    p := str_alloc(s.len)
+    memcpy(p, s.ptr, s.len)
+    return str_owned(p, s.len)
+}
+// called by compiled code for __OWN(x): the str at p (unit: bytes per code unit) that has no owner gets a copy of its text
+func str_own(p: ptr[void], unit: usize) {
+    w := p as ptr[usize]                    // data, len, owner
+    if w[2] != 0 || w[1] == 0 { return }
+    q := str_alloc(w[1] * unit)
+    memcpy(q, w[0] as ptr[u8], w[1] * unit)
+    w[0] = q as usize
+    w[2] = (q - 16) as usize
+}
+// called by compiled code: one more / one less copy of a counted str (an owner of null is not counted)
+func str_retain(owner: ptr[void]) {
+    o := owner as ptr[usize]
+    if is_null(o as ptr[u8]) { return }
+    if *((owner as ptr[u8] + 8) as ptr[usize]) != STR_LIVE { panic("a string was used after it was freed (please report this: it is a bug in gawinc)", 0) }
+    if threaded { __gw_add_word(o, 1) } else { *o = *o + 1 }
+}
+func str_release(owner: ptr[void]) {
+    o := owner as ptr[usize]
+    if is_null(o as ptr[u8]) { return }
+    live := (owner as ptr[u8] + 8) as ptr[usize]
+    if *live != STR_LIVE { panic("a string was released twice (please report this: it is a bug in gawinc)", 0) }
+    if threaded {
+        if __gw_add_word(o, 0 -% 1) > 1 { return }
+    } else if *o > 1 {
+        *o = *o - 1
+        return
+    }
+    *live = 0
+    free(o as ptr[u8])
+}
+// how many copies of a counted str exist (0 for a str without an owner); for tests
+func str_count(s: str[u8]) -> usize {
+    o := s.__owner as ptr[usize]
+    if is_null(o as ptr[u8]) { return 0 }
+    return *o
+}
+
+// a str over n bytes at p that it does not own (program arguments, environment, buffers kept elsewhere)
+func str_from(p: ptr[u8], n: usize) -> str[u8] {
+    return ([]u8 { data: p, len: n }) as str[u8]
+}
+
+func str_eq(a: str[u8], b: str[u8]) -> bool {
+    if a.len != b.len { return false }
+    return memcmp(a.ptr, b.ptr, a.len) == 0
+}
+
+// <0, 0, >0: the order of the code units (for UTF-8 also the order of the code points)
+func str_cmp(a: str[u8], b: str[u8]) -> i32 {
+    n := if a.len < b.len then a.len else b.len
+    mut i: usize := 0
+    for i < n {
+        if a.ptr[i] != b.ptr[i] { return if a.ptr[i] < b.ptr[i] then -1 else 1 }
+        i += 1
+    }
+    return if a.len < b.len then -1 else if a.len > b.len then 1 else 0
+}
+func wstr_cmp(a: str[u16], b: str[u16]) -> i32 {
+    n := if a.len < b.len then a.len else b.len
+    mut i: usize := 0
+    for i < n {
+        if a.ptr[i] != b.ptr[i] { return if a.ptr[i] < b.ptr[i] then -1 else 1 }
+        i += 1
+    }
+    return if a.len < b.len then -1 else if a.len > b.len then 1 else 0
+}
+
+func concat(a: str[u8], b: str[u8]) -> str[u8] {
+    n := a.len + b.len
+    p := str_alloc(n)
+    memcpy(p, a.ptr, a.len)
+    memcpy(p + a.len, b.ptr, b.len)
+    return str_owned(p, n)
+}
+
+func i64_to_str(v: i64) -> str[u8] {
+    p := str_alloc(24)
+    n := fmt_i64(v, p)
+    return str_owned(p, n)
+}
+
+func u64_to_str(v: u64) -> str[u8] {
+    p := str_alloc(24)
+    n := fmt_u64(v, p)
+    return str_owned(p, n)
+}
+
+func f64_to_str(v: f64) -> str[u8] {
+    p := str_alloc(64)
+    n := fmt_f64(v, p)
+    return str_owned(p, n)
+}
+
+func bool_to_str(b: bool) -> str[u8] {
+    if b { return "true" }
+    return "false"
+}
+
+func char_to_str(c: char) -> str[u8] {
+    p := str_alloc(4)
+    n := encode_utf8(c as u32, p)
+    return str_owned(p, n)
+}
+
+func ptr_to_str(v: usize) -> str[u8] {
+    p := str_alloc(24)
+    p[0] = 48
+    p[1] = 120
+    mut tmp: [24]u8
+    mut n: usize := 0
+    mut x: usize := v
+    for {
+        d := (x & 15) as u8
+        tmp[n] = if d < 10 then 48 + d else 87 + d
+        n += 1
+        x = x >> 4
+        if x == 0 { break }
+    }
+    mut i: usize := 0
+    for i < n {
+        p[2 + i] = tmp[n - 1 - i]
+        i += 1
+    }
+    return str_owned(p, n + 2)
+}
+
+func cstr_len(p: ptr[u8]) -> usize {
+    mut n: usize := 0
+    for p[n] != 0 { n += 1 }
+    return n
+}
+
+// ------------------------------------------------------------------ process control
+
+func exit(code: i32) {
+    flush()
+    sys_exit(code)
+}
+
+func panic(msg: str[u8], line: i32) {
+    flush()
+    err_str("panic: ")
+    err_str(msg)
+    err_str(" (line ")
+    ln := i64_to_str(line as i64)
+    err_str(ln)
+    err_str(")\n")
+    sys_exit(101)
+}
+
+func panic_bounds(line: i32) {
+    flush()
+    err_str("panic: index out of bounds (line ")
+    ln := i64_to_str(line as i64)
+    err_str(ln)
+    err_str(")\n")
+    sys_exit(101)
+}
+
+// ------------------------------------------------------------------ stdin
+
+mut ibuf: [4096]u8
+mut ipos: usize
+mut ilen: usize
+
+// returns -1 on end of input
+func read_byte() -> i32 {
+    if ipos >= ilen {
+        r := sys_read(0, &ibuf[0] as ptr[u8], 4096)
+        if r <= 0 { return -1 }
+        ilen = r as usize
+        ipos = 0
+    }
+    b := ibuf[ipos]
+    ipos += 1
+    return b as i32
+}
+
+func preadln(prompt: str[u8]) -> str[u8] {
+    print_str(prompt)
+    flush()
+    lock(&in_lock as ptr[u32])
+    mut cap: usize := 64
+    mut buf := str_alloc(cap)
+    mut n: usize := 0
+    for {
+        c := read_byte()
+        if c < 0 { break }
+        if c == 10 { break }
+        if c == 13 { continue }
+        if n == cap {
+            cap = cap * 2
+            buf = realloc(buf - 16, cap + 16) + 16
+        }
+        buf[n] = c as u8
+        n += 1
+    }
+    unlock(&in_lock as ptr[u32])
+    return str_owned(buf, n)
+}
+
+// ------------------------------------------------------------------ UTF-16 <-> UTF-8
+
+// decode one code point from UTF-16 units at p[i..n); writes the number of units used to *used
+func utf16_decode(p: ptr[u16], i: usize, n: usize, used: ptr[usize]) -> u32 {
+    w := p[i] as u32
+    if w >= 0xD800 && w < 0xDC00 && i + 1 < n {
+        w2 := p[i + 1] as u32
+        if w2 >= 0xDC00 && w2 < 0xE000 {
+            *used = 2
+            return 0x10000 + ((w - 0xD800) << 10) + (w2 - 0xDC00)
+        }
+    }
+    *used = 1
+    if w >= 0xD800 && w < 0xE000 { return 0xFFFD }
+    return w
+}
+
+// decode one code point from UTF-8 bytes at p[i..n); malformed input yields U+FFFD
+func utf8_decode(p: ptr[u8], i: usize, n: usize, used: ptr[usize]) -> u32 {
+    b0 := p[i] as u32
+    if b0 < 0x80 { *used = 1; return b0 }
+    mut need: usize := 0
+    mut cp: u32 := 0
+    if b0 >= 0xC2 && b0 < 0xE0 { need = 1; cp = b0 & 0x1F }
+    else if b0 >= 0xE0 && b0 < 0xF0 { need = 2; cp = b0 & 0x0F }
+    else if b0 >= 0xF0 && b0 < 0xF5 { need = 3; cp = b0 & 0x07 }
+    else { *used = 1; return 0xFFFD }
+    mut k: usize := 1
+    for k <= need {
+        if i + k >= n { *used = k; return 0xFFFD }
+        b := p[i + k] as u32
+        if (b & 0xC0) != 0x80 { *used = k; return 0xFFFD }
+        cp = (cp << 6) | (b & 0x3F)
+        k += 1
+    }
+    *used = need + 1
+    if (need == 2 && cp < 0x800) || (need == 3 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp < 0xE000) { return 0xFFFD }
+    return cp
+}
+
+func narrow(s: str[u16]) -> str[u8] {
+    out := str_alloc(s.len * 3 + 1)
+    mut o: usize := 0
+    mut i: usize := 0
+    for i < s.len {
+        mut used: usize := 1
+        cp := utf16_decode(s.ptr, i, s.len, &used as ptr[usize])
+        o += encode_utf8(cp, out + o)
+        i += used
+    }
+    return str_owned(out, o)
+}
+
+func widen(s: str[u8]) -> str[u16] {
+    out := str_alloc(s.len * 2 + 2) as ptr[u16]
+    mut o: usize := 0
+    mut i: usize := 0
+    for i < s.len {
+        mut used: usize := 1
+        cp := utf8_decode(s.ptr, i, s.len, &used as ptr[usize])
+        if cp >= 0x10000 {
+            c2 := cp - 0x10000
+            out[o] = (0xD800 + (c2 >> 10)) as u16
+            out[o + 1] = (0xDC00 + (c2 & 0x3FF)) as u16
+            o += 2
+        } else {
+            out[o] = cp as u16
+            o += 1
+        }
+        i += used
+    }
+    return str_owned16(out, o)
+}
+
+func print_wstr(s: str[u16]) {
+    print_str(narrow(s))
+}
+
+func wstr_eq(a: str[u16], b: str[u16]) -> bool {
+    if a.len != b.len { return false }
+    return memcmp(a.ptr as ptr[u8], b.ptr as ptr[u8], a.len * 2) == 0
+}
+
+func concat16(a: str[u16], b: str[u16]) -> str[u16] {
+    n := a.len + b.len
+    p := str_alloc(n * 2) as ptr[u16]
+    memcpy(p as ptr[u8], a.ptr as ptr[u8], a.len * 2)
+    memcpy((p + a.len) as ptr[u8], b.ptr as ptr[u8], b.len * 2)
+    return str_owned16(p, n)
+}

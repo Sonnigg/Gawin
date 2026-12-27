@@ -1,0 +1,20 @@
+import geom
+
+// Adds two numbers.
+func add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+
+func main() {
+    total := add(1, 2)
+    p := geom::origin()
+    println(total + p.x)
+    mut count := 0
+    count += 1
+    println(count + p.manhattan())
+    d := geom::Dir::north
+    match d {
+        .north then println("n")
+        .south then println("s")
+    }
+}

@@ -1,0 +1,30 @@
+// Generic code that nothing uses is checked as far as that is possible for every type. All of this is right for some type.
+struct Box[type T] { pub value: T }
+struct Named { pub name: str }
+for n: Named => { func shout() -> str { return n.name } }
+for HasSize => { func size() -> i32 }
+
+func calls_method[type T](x: T) -> str { return x.shout() }                     // Named has it
+func reads_field[type T](x: T) -> str { return x.name }
+func adds[type T](a: T, b: T) -> T { return a + b * a }
+func negates[type T](a: T) -> bool { return !a }
+func indexes[type T](x: T) -> i32 { return x[0] }
+func from_trait[type T: HasSize](x: T) -> i32 { return x.size() + 1 }
+func of_member[type T]() -> T { return T::Red }
+func of_static[type T]() -> T { return T::default() }
+func by_type[type T](x: T) -> i32 {                                             // no `return` for other types
+    const if sizeof(T) == 1 { return 1 }
+    else { const if sizeof(T) == 8 { return 8 } }
+}
+func stops[type T](x: T) { __COMPILE_STOP("not for $(T)") }
+func third[const n: i32](a: [n]i32) -> i32 { return a[5] }
+func converts[type T](x: T) -> i32 { return x as i32 }
+func loops[type T](x: T) -> i32 { mut n := 0; for i in x { n += i }; return n }
+func opens[type T](x: T) -> i32 { v := x else { return 0 }; return v }
+func one_of[type T: u8, u16](x: T) -> u16 { return x as u16 }
+func pair[type A, type B](a: A, b: B) -> A { return b }                         // when both are the same
+for b: Box[type T] => {
+    func text() -> str { return b.value.shout() }
+    func bigger(o: T) -> bool { return b.value > o }
+}
+func main() { println(Named { name: "fine" }.shout()) }

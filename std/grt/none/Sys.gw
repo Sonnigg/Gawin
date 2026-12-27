@@ -1,0 +1,178 @@
+module grt
+//@GRT-GW
+// Bare-metal platform layer of the Gawin runtime (targets none-x64 and none-arm64): no operating system at all.
+//
+//   output / input   the serial port: COM1 (0x3F8) on x86-64, the PL011 UART at 0x0900_0000 on arm64 (QEMU `virt`)
+//   exit             x86-64: QEMU's isa-debug-exit port 0xF4 (exit status 2*code+1), then `cli; hlt` forever
+//                    arm64:  PSCI SYSTEM_OFF, then `wfi` forever
+//   memory           a 4 MiB heap in .bss; a kernel hands the allocator its own memory with grt_set_heap(base, size)
+//   entry            _start (from the compiler) sets up a 64 KiB stack, enables the FPU / SSE and calls __gw_start
+
+// ---------------------------------------------------------------- CPU access
+const if __ARCH == "x86_64" {
+    __ABI __LLVM func __gw_outb(port: u16, v: u8) {
+        "LLVM" => { r'call void asm sideeffect "outb %al, %dx", "{dx},{al},~{memory}"(i16 $0, i8 $1)'(port, v) }
+    }
+    __ABI __LLVM func __gw_inb(port: u16) -> u8 {
+        "LLVM" => { r'call i8 asm sideeffect "inb %dx, %al", "={al},{dx},~{memory}"(i16 $0)'(port) }
+    }
+    __ABI __LLVM func __gw_halt_forever() {
+        "LLVM" => {
+            r'call void asm sideeffect "1: cli; hlt; jmp 1b", "~{memory}"()'()
+            r'unreachable'()
+        }
+    }
+}
+const if __ARCH == "aarch64" {
+    __ABI __LLVM func __gw_mmio_write32(addr: usize, v: u32) {
+        "LLVM" => {
+            r'%p = inttoptr i64 $0 to ptr'(addr)
+            r'store volatile i32 $0, ptr %p, align 4'(v)
+        }
+    }
+    __ABI __LLVM func __gw_mmio_read32(addr: usize) -> u32 {
+        "LLVM" => {
+            r'%p = inttoptr i64 $0 to ptr'(addr)
+            r'load volatile i32, ptr %p, align 4'()
+        }
+    }
+    __ABI __LLVM func __gw_psci_off() {
+        "LLVM" => { r'call void asm sideeffect "mov x0, #0x0008\0Amovk x0, #0x8400, lsl #16\0Ahvc #0", "~{x0},~{memory}"()'() }
+    }
+    __ABI __LLVM func __gw_halt_forever() {
+        "LLVM" => {
+            r'call void asm sideeffect "1: wfi\0Ab 1b", "~{memory}"()'()
+            r'unreachable'()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- serial port
+mut serial_ready: bool
+mut serial_pending: i32 = -1             // a byte that arrived before the port was set up
+
+func serial_init() {
+    const if __ARCH == "x86_64" {
+        if (__gw_inb(0x3FD) & 0x01) != 0 { serial_pending = __gw_inb(0x3F8) as i32 }   // enabling the FIFO drops it
+        __gw_outb(0x3F9, 0x00)        // no interrupts
+        __gw_outb(0x3FB, 0x80)        // DLAB on
+        __gw_outb(0x3F8, 0x01)        // divisor 1 = 115200 baud
+        __gw_outb(0x3F9, 0x00)
+        __gw_outb(0x3FB, 0x03)        // 8 bits, no parity, one stop bit
+        __gw_outb(0x3FA, 0xC5)        // FIFO on, transmit FIFO cleared (keep bytes already received)
+        __gw_outb(0x3FC, 0x0B)        // RTS/DSR set
+    }
+    serial_ready = true
+}
+
+func serial_put(c: u8) {
+    if !serial_ready { serial_init() }
+    const if __ARCH == "x86_64" {
+        for (__gw_inb(0x3FD) & 0x20) == 0 { }
+        __gw_outb(0x3F8, c)
+    }
+    const if __ARCH == "aarch64" {
+        for (__gw_mmio_read32(0x09000018) & 0x20) != 0 { }      // UARTFR.TXFF: transmit FIFO full
+        __gw_mmio_write32(0x09000000, c as u32)
+    }
+}
+
+func serial_get() -> u8 {
+    if !serial_ready { serial_init() }
+    if serial_pending >= 0 {
+        c := serial_pending as u8
+        serial_pending = -1
+        return c
+    }
+    const if __ARCH == "x86_64" {
+        for (__gw_inb(0x3FD) & 0x01) == 0 { }
+        return __gw_inb(0x3F8)
+    }
+    const if __ARCH == "aarch64" {
+        for (__gw_mmio_read32(0x09000018) & 0x10) != 0 { }      // UARTFR.RXFE: receive FIFO empty
+        return (__gw_mmio_read32(0x09000000) & 0xFF) as u8
+    }
+}
+
+// ---------------------------------------------------------------- platform interface used by Grt.gw
+
+func sys_write(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    mut i: usize := 0
+    for i < n {
+        serial_put(buf[i])
+        i += 1
+    }
+    return n as isize
+}
+
+func sys_read(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    if n == 0 { return 0 }
+    mut c := serial_get()
+    if c == 13 { c = 10 }                 // a terminal sends CR for Enter
+    buf[0] = c
+    return 1
+}
+
+func sys_exit(code: i32) {
+    const if __ARCH == "x86_64" {
+        __gw_outb(0xF4, (code & 0x7F) as u8)
+    }
+    const if __ARCH == "aarch64" {
+        __gw_psci_off()
+    }
+    __gw_halt_forever()
+}
+
+// ---------------------------------------------------------------- memory: a bump heap with reuse of freed blocks
+const GRT_STATIC_HEAP: usize = 4194304
+mut grt_static_heap: [4194304]u8
+mut heap_next: usize
+mut heap_end: usize
+mut heap_free: ptr[u8]                    // freed blocks: word 0 = next, word 1 = size
+
+// Gives the allocator the memory [base, base + size). Call it early (before the first allocation) or whenever the
+// current heap runs out; memory that was already handed out stays valid.
+pub func grt_set_heap(base: ptr[u8], size: usize) {
+    heap_next = ((base as usize) + 15) / 16 * 16
+    heap_end = (base as usize) + size
+}
+
+func sys_alloc(n: usize) -> ptr[u8] {
+    mut prev: ptr[u8] = null_ptr()
+    mut cur := heap_free
+    for !is_null(cur) {                   // first fit among freed blocks
+        size := *((cur + 8) as ptr[usize])
+        next := *(cur as ptr[ptr[u8]])
+        if size >= n {
+            if is_null(prev) { heap_free = next } else { *(prev as ptr[ptr[u8]]) = next }
+            return cur
+        }
+        prev = cur
+        cur = next
+    }
+    if heap_end == 0 { grt_set_heap(&grt_static_heap[0] as ptr[u8], GRT_STATIC_HEAP) }
+    size := (n + 4095) / 4096 * 4096
+    if heap_next + size > heap_end || heap_next + size < heap_next { return null_ptr() }
+    p := heap_next as ptr[u8]
+    heap_next = heap_next + size
+    return p
+}
+
+func sys_free(p: ptr[u8], n: usize) {
+    *(p as ptr[ptr[u8]]) = heap_free
+    *((p + 8) as ptr[usize]) = n
+    heap_free = p
+}
+
+// ---------------------------------------------------------------- entry point (called from the compiler's _start stub)
+
+extern func __gw_user_main(argc: i32, argv: ptr[void]) -> i32
+
+__ABI func __gw_start() -> void {
+    code := __gw_user_main(0, 0 as ptr[void])
+    exit(code)
+}
+
+func make_args(argc: i32, argv: ptr[ptr[u8]]) -> []str[u8] {
+    return []str[u8] { data: 0 as ptr[str[u8]], len: 0 }
+}

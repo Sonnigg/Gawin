@@ -1,0 +1,2 @@
+// error: function 'os_cstr' is private to module 'os'
+func main() { println(os::os_cstr("x") as usize) }

@@ -1,0 +1,4 @@
+// error: enum 'Kind' is defined twice
+struct Kind { n: i32 }
+enum Kind { one, two }
+func main() { }

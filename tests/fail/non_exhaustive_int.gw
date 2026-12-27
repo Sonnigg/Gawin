@@ -1,0 +1,2 @@
+// error: non-exhaustive match on 'i32': not every value is covered
+func main() { n := 3; println(match n { 1 then "one" }) }

@@ -1,0 +1,274 @@
+// gwpm - the Gawin package manager (written in Gawin; built by the C++ gwpm 0.2 or by itself)
+module gwpm
+
+func usage() {
+    eprint("gwpm $(VERSION) - the Gawin package manager\n" +
+"usage: gwpm <command> [options]\n" +
+"\n" +
+"packages\n" +
+"  new <name> [--lib]      create a package in a new folder <name>\n" +
+"  init [name] [--lib]     create a package in the current folder\n" +
+"  add <name>[@<req>]      add a dependency: from the registry, or --git <url> | --path <dir> | --registry <r>\n" +
+"                          [--version <req>] [--tag|--branch|--rev <ref>]\n" +
+"  remove <name>...        remove dependencies\n" +
+"  install                 resolve and download the dependencies, write gawin.lock\n" +
+"  update [name...]        like install, but ignore gawin.lock and take the newest matching versions\n" +
+"  outdated                list dependencies that have newer versions\n" +
+"  tree                    show the dependency tree\n" +
+"  verify                  check every downloaded package against the checksums in gawin.lock\n" +
+"\n" +
+"building\n" +
+"  build                   build the package into target/<target>/   (a library is type-checked)\n" +
+"  run [-- args]           build for this machine and run the program\n" +
+"  check                   type-check without building\n" +
+"  test                    compile and run tests/*.gw (a tests/<name>.out file is the expected output)\n" +
+"  clean                   delete target/\n" +
+"\n" +
+"registry\n" +
+"  search <words>          find packages\n" +
+"  info <name>             show a package's versions and dependencies\n" +
+"  publish                 tag the current commit, push the tag and add the version to the registry\n" +
+"                          [--dry-run] [--allow-dirty] [--no-verify] [--no-push]\n" +
+"  yank <name>@<version>   stop new projects from choosing a version   [--undo]\n" +
+"  registry init <dir>     create a new registry               [--name <title>]\n" +
+"  registry check [dir]    validate a registry (for its CI)    [--deep: verify commits and checksums]\n" +
+"  registry upgrade <dir>  convert an old single-file registry to the current format\n" +
+"\n" +
+"  cache                   show where downloads are kept      version   print the version\n" +
+"\n" +
+"options\n" +
+"  --target <t>  -O0..-O3  --release  --unchecked  --gawinc-arg <arg> (repeatable)      for build / run / check / test\n" +
+"  --registry <url|folder|name>   use this registry (search, info, add, publish, yank)\n" +
+"  --locked      fail if gawin.lock would change (for CI)\n" +
+"  --offline     never use the network (also GWPM_OFFLINE=1 or \"offline\" => yes in ~/.gawin/config.pl)\n" +
+"  --frozen      --locked and --offline\n" +
+"  -v            show every command gwpm runs           -q  quiet\n" +
+"\n" +
+"The registry is GAWIN_REGISTRY, else \"registry\" in ~/.gawin/config.pl, else $(DEFAULT_REGISTRY).\n" +
+"The manifest gawin.pl is plain data in Perl syntax:  my $pkg = { \"name\" => \"app\", \"version\" => \"0.1.0\", \"dependencies\" => no };\n")
+}
+
+func main(argv: []str) -> i32 {
+    exe := os::exe_path() else ""
+    self_dir = if exe.len > 0 then parent(exe) else ""
+    mut rest := strs()
+    mut pass := strs()
+    mut reg := ""
+    mut i: usize := 1                  // argv[0] is the program
+    for i < argv.len {
+        a := argv[i]
+        if a == "--" { for k in (i + 1)..argv.len { pass.push_back(argv[k]) }; break }
+        if a == "-v" || a == "--verbose" { verbose = true }
+        else if a == "-q" || a == "--quiet" { quiet = true }
+        else if a == "--offline" { offline = true }
+        else if a == "--locked" { locked = true }
+        else if a == "--frozen" { locked = true; offline = true }
+        else if a == "--registry" && !(rest.len() > 0 && rest.as_slice()[0] == "add") {
+            if i + 1 >= argv.len { report("missing value for --registry", ""); return 2 }
+            i += 1
+            reg = argv[i]
+        }
+        else { rest.push_back(a) }
+        i += 1
+    }
+    if rest.len() == 0 { usage(); return 2 }
+    first := rest.as_slice()[0]
+    if first == "-h" || first == "--help" || first == "help" { usage(); return 0 }
+    mut a := strs()
+    for k in 1..rest.len() { a.push_back(rest.as_slice()[k]) }
+    code := run_command(first, a.as_slice(), reg, pass.as_slice()) else {
+        report(err.msg, err.hint)
+        return 1
+    }
+    return code
+}
+
+func run_command(cmd: str, a: []str, reg: str, pass: []str) -> i32, !!Fail {
+    off := os::getenv("GWPM_OFFLINE") else ""
+    if off.len > 0 && off != "0" { offline = true }
+    mut g := new_gwpm() else { return !!Error(err) }
+    if g.config.offline { offline = true }
+    pushes := cmd == "publish" || cmd == "yank"
+    if !pushes { os::set_env("GIT_TERMINAL_PROMPT", "0") }      // a fetch never waits for a password prompt
+    if cmd == "version" || cmd == "--version" { println("gwpm ", VERSION); return 0 }
+    if cmd == "new" || cmd == "init" {
+        mut lib := false
+        mut name := ""
+        for x in a {
+            if x == "--lib" { lib = true }
+            else if x.starts_with("-") { return !!Error(fail("unknown option $(x)")) }
+            else if name.len == 0 { name = x }
+            else { return !!Error(fail("too many arguments")) }
+        }
+        if cmd == "new" {
+            if name.len == 0 { return !!Error(fail("usage: gwpm new <name> [--lib]")) }
+            if exists(name) { return !!Error(fail("the folder $(name) already exists")) }
+            cmd_init(name, name, lib) else { return !!Error(err) }
+        } else {
+            here := os::cwd() else { return !!Error(fail(err)) }
+            cmd_init(here, name, lib) else { return !!Error(err) }
+        }
+        return 0
+    }
+    if cmd == "add" { g.cmd_add(a) else { return !!Error(err) }; return 0 }
+    if cmd == "remove" || cmd == "rm" { g.cmd_remove(a) else { return !!Error(err) }; return 0 }
+    if cmd == "cache" { println(join(gawin_home(), "git")); return 0 }
+    if cmd == "search" {
+        if a.len == 0 { return !!Error(fail("usage: gwpm search <words>")) }
+        loc := if reg.len == 0 then g.default_registry() else g.registry_location(reg) else { return !!Error(err) }
+        g.cmd_search(loc, a) else { return !!Error(err) }
+        return 0
+    }
+    if cmd == "info" {
+        if a.len != 1 { return !!Error(fail("usage: gwpm info <name>")) }
+        loc := if reg.len == 0 then g.default_registry() else g.registry_location(reg) else { return !!Error(err) }
+        g.cmd_info(loc, a[0]) else { return !!Error(err) }
+        return 0
+    }
+    if cmd == "publish" {
+        mut o := PublishOpts { registry: reg, dry_run: false, allow_dirty: false, no_verify: false, no_push: false }
+        for x in a {
+            if x == "--dry-run" || x == "-n" { o.dry_run = true } else if x == "--allow-dirty" { o.allow_dirty = true }
+            else if x == "--no-verify" { o.no_verify = true } else if x == "--no-push" { o.no_push = true }
+            else { return !!Error(fail("unknown option $(x) for `gwpm publish`", "options: --dry-run --allow-dirty --no-verify --no-push --registry <r>")) }
+        }
+        g.cmd_publish(&o) else { return !!Error(err) }
+        return 0
+    }
+    if cmd == "yank" {
+        mut undo := false
+        mut spec := ""
+        for x in a {
+            if x == "--undo" { undo = true }
+            else if x.starts_with("-") { return !!Error(fail("unknown option $(x)")) }
+            else if spec.len == 0 { spec = x }
+            else { return !!Error(fail("`gwpm yank` takes one <name>@<version>")) }
+        }
+        g.cmd_yank(reg, spec, undo) else { return !!Error(err) }
+        return 0
+    }
+    if cmd == "registry" {
+        if a.len == 0 { return !!Error(fail("usage: gwpm registry init <dir> | check [dir] [--deep] | upgrade <dir>")) }
+        sub := a[0]
+        mut deep := false
+        mut dir := ""
+        mut title := "gawin"
+        mut i: usize := 1
+        for i < a.len {
+            x := a[i]
+            if x == "--deep" { deep = true }
+            else if x == "--name" { if i + 1 >= a.len { return !!Error(fail("missing value for --name")) }; i += 1; title = a[i] }
+            else if x.starts_with("-") { return !!Error(fail("unknown option $(x)")) }
+            else if dir.len == 0 { dir = x }
+            else { return !!Error(fail("too many arguments")) }
+            i += 1
+        }
+        if sub == "init" {
+            if dir.len == 0 { return !!Error(fail("usage: gwpm registry init <dir> [--name <title>]")) }
+            cmd_registry_init(dir, title) else { return !!Error(err) }
+            return 0
+        }
+        if sub == "check" {
+            here := os::cwd() else "."
+            return g.cmd_registry_check(if dir.len == 0 then here else dir, deep) else { return !!Error(err) }
+        }
+        if sub == "upgrade" {
+            if dir.len == 0 { return !!Error(fail("usage: gwpm registry upgrade <dir>")) }
+            g.cmd_registry_upgrade(dir) else { return !!Error(err) }
+            return 0
+        }
+        return !!Error(fail("unknown registry command `$(sub)`", "use init, check or upgrade"))
+    }
+
+    mut o := build_opts()
+    mut names := strs()
+    mut i: usize := 0
+    for i < a.len {
+        x := a[i]
+        if x == "--target" || x == "--gawinc-arg" {
+            if i + 1 >= a.len { return !!Error(fail("missing value for $(x)")) }
+            i += 1
+            if x == "--target" {
+                o.target = a[i]
+                if !known_target(o.target) { return !!Error(fail("unknown target \"$(o.target)\"")) }
+            } else { o.extra.push_back(a[i]) }
+        }
+        else if x == "-O0" || x == "-O1" || x == "-O2" || x == "-O3" || x == "-Os" || x == "-Oz" { o.opt = x }
+        else if x == "--release" { o.opt = "-O3" }
+        else if x == "--unchecked" { o.unchecked = true }
+        else if x.starts_with("-") { return !!Error(fail("unknown option $(x) for `gwpm $(cmd)`", "see `gwpm help`")) }
+        else { names.push_back(x) }
+        i += 1
+    }
+    known := ["clean", "install", "fetch", "update", "tree", "build", "check", "run", "test", "outdated", "verify"]
+    mut is_known := false
+    for k in known { if k == cmd { is_known = true } }
+    if !is_known { return !!Error(fail("unknown command `$(cmd)`", "see `gwpm help`")) }
+    if names.len() > 0 && cmd != "update" { return !!Error(fail("`gwpm $(cmd)` takes no arguments (program arguments go after `--`)")) }
+
+    pdir := find_project_dir() else { return !!Error(err) }
+    m := load_manifest(pdir) else { return !!Error(err) }
+    if cmd == "clean" {
+        t := join(m.dir, "target")
+        if exists(t) { remove_all(t); status("Removed", t) } else { note("nothing to clean") }
+        return 0
+    }
+    if cmd == "install" || cmd == "fetch" {
+        g.resolve_project(&m, &resolve_opts()) else { return !!Error(err) }
+        ready(g.res.chosen.len())
+        return 0
+    }
+    if cmd == "update" {
+        lk := read_lock(m.dir) else { return !!Error(err) }
+        for n in names.as_slice() {
+            mut f := find_lock(&lk, n) != none
+            for d in m.deps.as_slice() { if d.name == n { f = true } }
+            if !f { return !!Error(fail("$(m.name) does not depend on \"$(n)\"")) }
+        }
+        mut ro := resolve_opts()
+        ro.refresh = names.len() == 0
+        for n in names.as_slice() { ro.only.push_back(n) }
+        ro.show_changes = true
+        g.resolve_project(&m, &ro) else { return !!Error(err) }
+        ready(g.res.chosen.len())
+        return 0
+    }
+    if cmd == "outdated" { g.cmd_outdated(&m) else { return !!Error(err) }; return 0 }
+    if cmd == "verify" { return g.cmd_verify(&m) else { return !!Error(err) } }
+    if cmd == "tree" { g.resolve_project(&m, &resolve_opts()) else { return !!Error(err) }; g.print_tree(); return 0 }
+    if cmd == "build" {
+        g.resolve_project(&m, &resolve_opts()) else { return !!Error(err) }
+        g.build_project(&o, false) else { return !!Error(err) }
+        return 0
+    }
+    if cmd == "check" {
+        g.resolve_project(&m, &resolve_opts()) else { return !!Error(err) }
+        g.check_gawin_version() else { return !!Error(err) }
+        mut f := main_file(&m) else { return !!Error(err) }
+        if f.len == 0 { f = lib_file(&m) }
+        if f.len == 0 { return !!Error(fail("nothing to check: no src/main.gw, no \"main\" and no src/$(m.name).gw")) }
+        code := g.check_file(&o, f, if o.target.len == 0 then host_target() else o.target) else { return !!Error(err) }
+        return if code == 0 then 0 else 1
+    }
+    if cmd == "run" {
+        if o.target.len > 0 && o.target != host_target() {
+            return !!Error(fail("`gwpm run` runs on this machine ($(host_target())); use `gwpm build --target $(o.target)` instead"))
+        }
+        g.resolve_project(&m, &resolve_opts()) else { return !!Error(err) }
+        exe := g.build_project(&o, true) else { return !!Error(err) }
+        status("Running", if pass.len == 0 then file_name(exe) else "$(file_name(exe)) $(display(pass))")
+        mut cmdv := strs()
+        cmdv.push_back(exe)
+        for x in pass { cmdv.push_back(x) }
+        res := exec(cmdv.as_slice(), os::Output::inherit)
+        if !res.started { return !!Error(fail("could not start $(exe)")) }
+        return res.code
+    }
+    if cmd == "test" {
+        g.resolve_project(&m, &resolve_opts()) else { return !!Error(err) }
+        return g.cmd_test(&o) else { return !!Error(err) }
+    }
+    return !!Error(fail("unknown command `$(cmd)`", "see `gwpm help`"))
+}
+
+func ready(n: usize) { status("Ready", "$(n) dependenc$(if n == 1 then "y" else "ies")") }

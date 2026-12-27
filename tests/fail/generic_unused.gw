@@ -1,0 +1,26 @@
+// error: no type here has a method 'shuot'
+// help: did you mean 'shout'?
+// error: cannot find 'nonsense' in this scope
+// error: type mismatch: expected 'i32', found 'str'
+// error: struct 'Box2[T]' has no field 'valeu'
+// error: type 'Box2[T]' has no method 'put'
+// error: too many arguments in call to 'one' (it takes 1)
+// error: function 'forgets' does not return a value on every code path
+// error: unknown type 'Missing'
+// error: cannot find 'also_nonsense' in this scope
+struct Named { pub name: str }
+for n: Named => {
+    func shout() -> str { return n.name }
+    func unused() -> i32 { return also_nonsense }
+}
+struct Box[type T] { pub value: T, pub other: Missing }
+struct Box2[type T] { pub value: T }
+func one(a: i32) -> i32 { return a }
+func a[type T](x: T) { y := x.shuot(); println(y) }
+func b[type T](x: T) -> T { return nonsense }
+func c[type T](x: T) -> i32 { y: i32 := "a"; return y }
+func d[type T](x: Box2[T]) -> T { return x.valeu }
+func e[type T](x: Box2[T]) { x.put(1) }
+func forgets[type T](x: T) -> i32 { }
+func f[type T](x: T) -> i32 { return one(1, 2) }
+func main() { println(Named { name: "a" }.shout()) }

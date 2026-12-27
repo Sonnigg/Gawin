@@ -1,0 +1,2 @@
+// warning: unused variable 'unused'
+func main() { unused := 5; _fine := 1 }

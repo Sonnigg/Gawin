@@ -2,7 +2,7 @@
 
 variant Result [type T, type E] {
     Success (T)
-    !!Error  (E)
+    !!Error (E)
 }
 
 // for readability
@@ -11,8 +11,8 @@ type MaybeFallible [type T] = ?!!T // either none, !!Error or T
 for input: MaybeFallible[type T] => {
     func result_something () -> Result[T, str] {
         return match input {
-            !!err  then !!Result::Error("An error occured!")
-            none  then !!Result::Error("None was used!")
+            !!err  then Result::!!Error("An error occured!")
+            none  then Result::!!Error("None was used!")
             val   then Result::Success(val)
             default {}
         }
@@ -26,4 +26,3 @@ for input: MaybeFallible[type T] => {
      *      MaybeFallible[T].result_something()
      */
 }
-

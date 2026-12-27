@@ -1,0 +1,3 @@
+// error: cannot find module 'geo::shapes::triangle' to import
+import geo::shapes::triangle
+func main() {}

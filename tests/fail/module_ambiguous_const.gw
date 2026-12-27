@@ -1,0 +1,5 @@
+// error: 'LIMIT' is ambiguous: several modules declare it
+import "../modules/samename_a"
+import "../modules/samename_b"
+
+func main() { println(LIMIT) }

@@ -1,0 +1,13 @@
+entry a dir=true
+entry one.txt dir=false
+size 1 file true mtime>0 true
+renamed true
+code 0 out [hello from echo]
+code 3 out [out
+err]
+cwd ends with gwos: true
+env [xyz] getenv xyz
+quoting [a b|q"uote|back\slash||]
+expected: cannot find the program 'definitely-not-a-program-xyz' (not in PATH)
+exe true
+gone true

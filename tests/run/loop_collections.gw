@@ -1,0 +1,21 @@
+// `for x in v`: a Vector, a temporary one (split), one behind a reference, with an index; nothing leaks
+import core::vector
+func total(v: &Vector[i32]) -> i32 { mut t := 0; for x in v { t += x }; return t }
+func round() {
+    mut v: Vector[i32]
+    for i in 1..5 { v.push_back(i) }
+    for x in v { print(x, " ") }
+    for i, x in v { print(i, "=", x, " ") }
+    println(total(&v))
+    line := "a$(1),b$(2),,c"
+    for p in line.split(',') { if p == "" { continue }; print("<$(p)>") }
+    parts := line.split(',')
+    println(" ", parts.len(), " ", parts.as_slice()[1])
+    for p in "x y z".split(' ') { if p == "y" { break }; println(p) }
+}
+func main() {
+    round()
+    before := grt::live_allocations()
+    round()
+    println("leaked blocks: ", grt::live_allocations() - before)
+}

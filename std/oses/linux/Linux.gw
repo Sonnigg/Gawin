@@ -1,0 +1,87 @@
+module oses::linux
+
+pub unsafe[unsafe /* this is the context, meaning in what block you can use everything in here */] {
+    // Raw Linux system calls (no libc). Failures are reported as `!!i32`: the errno value (e.g. 2 = ENOENT).
+    // Syscall numbers differ per architecture; std::os uses the same table.
+
+    pub type fd_t = i32
+
+    pub const O_RDONLY: i32 = 0
+    pub const O_WRONLY: i32 = 1
+    pub const O_RDWR: i32 = 2
+    pub const O_CREAT: i32 = 64
+    pub const O_TRUNC: i32 = 512
+    pub const O_APPEND: i32 = 1024
+    pub const STDIN: i32 = 0
+    pub const STDOUT: i32 = 1
+    pub const STDERR: i32 = 2
+
+    const if __ARCH == "x86_64" {
+        const NR_OPENAT := 257
+        const NR_CLOSE := 3
+        const NR_GETPID := 39
+    }
+    const if __ARCH == "x86" {
+        const NR_OPENAT := 295
+        const NR_CLOSE := 6
+        const NR_GETPID := 20
+    }
+    const if __ARCH == "aarch64" {
+        const NR_OPENAT := 56
+        const NR_CLOSE := 57
+        const NR_GETPID := 172
+    }
+    const if __ARCH == "arm" {
+        const NR_OPENAT := 322
+        const NR_CLOSE := 6
+        const NR_GETPID := 20
+    }
+
+    // generic system call with up to six arguments; returns the raw kernel result (negative errno on failure)
+    pub func syscall6(nr: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> isize {
+        return __gw_sys6(nr, a, b, c, d, e, f) as isize
+    }
+
+    func check(r: isize) -> usize, !!i32 {
+        if r < 0 && r > -4096 { return !!Error((0 - r) as i32) }
+        return r as usize
+    }
+
+    pub func write(fd: fd_t, buf: ptr[u8], n: usize) -> usize, !!i32 {
+        flush()                                     // keep the order with println output
+        return check(sys_write(fd, buf, n)) else { return !!Error(err) }
+    }
+
+    pub func read(fd: fd_t, buf: ptr[u8], n: usize) -> usize, !!i32 {
+        return check(sys_read(fd, buf, n)) else { return !!Error(err) }
+    }
+
+    // path is a NUL-terminated byte string
+    pub func open(path: ptr[u8], flags: i32, mode: u32) -> fd_t, !!i32 {
+        r := check(syscall6(NR_OPENAT as usize, (-100 as isize) as usize, path as usize, flags as usize, mode as usize, 0, 0)) else { return !!Error(err) }
+        return r as fd_t
+    }
+
+    pub func close(fd: fd_t) -> !!i32 {
+        _closed := check(syscall6(NR_CLOSE as usize, fd as usize, 0, 0, 0, 0, 0)) else { return !!Error(err) }
+    }
+
+    pub func getpid() -> i32 {
+        return syscall6(NR_GETPID as usize, 0, 0, 0, 0, 0, 0) as i32
+    }
+
+    pub func mmap_anon(n: usize) -> ptr[u8], !!i32 {
+        p := sys_alloc(n)
+        if p as usize == 0 { return !!Error(12) }      // ENOMEM
+        return p
+    }
+
+    pub func munmap(p: ptr[u8], n: usize) {
+        sys_free(p, n)
+    }
+
+    pub func exit(code: i32) -> void {
+        flush()
+        sys_exit(code)
+    }
+}

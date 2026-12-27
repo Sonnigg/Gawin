@@ -1,0 +1,3 @@
+// error: field 'stock' of 'Item' is private to module 'shop'
+import "../modules/shop"
+func main() { a := shop::Item { name: "a", price: 1, stock: 2 } }

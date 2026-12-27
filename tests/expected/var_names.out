@@ -1,0 +1,6 @@
+tuple = 3
+other = 9
+count=42 ()
+|count|
+count tuple.v
+compile-time ok

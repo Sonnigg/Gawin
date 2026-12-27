@@ -1,0 +1,17 @@
+// `module acme::shop, shop, store`: one module with three names. Its files may use any of them
+import "../modules/names/stock"
+import "../modules/names/vector"
+
+func twice(x: &type T: shop::Counted) -> i32 { return x.count() * 2 }
+
+func main() {
+    a: store::Shelf = shop::fill(5)
+    b: acme::shop::Shelf = a
+    println(b.free_places(), " ", store::open_boxes(b), " ", acme::shop::pay(a))
+    println(shop::ROOMS, " ", store::total, " ", acme::shop::ROOMS)
+    println(store::room_name(shop::Room::dry), " ", store::Room::cold == acme::shop::Room::cold)
+    println(twice(&a), " ", store::how_many(&b))
+    mut list: core::vector::Vector[i32]        // a `vector` of the program beside the one of the std
+    list.push_back(4)
+    println(vector::len2(vector::Vec2 { x: 3, y: 4 }), " ", http::ok(), " ", list.len())
+}

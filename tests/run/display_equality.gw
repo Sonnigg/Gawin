@@ -1,0 +1,21 @@
+struct Point { x: i32, y: i32 }
+variant Shape { Circle (i32)  Square (i32)  Dot }
+enum Level { low, high }
+
+func main() {
+    p := Point { x: 1, y: 2 }
+    q := Point { x: 1, y: 2 }
+    println(p)
+    println("eq: $(p == q) ne: $(p != Point { x: 0, y: 2 })")
+    println("$(Shape::Circle(3)) $(Shape::Dot) $(Level::high)")
+    println("$(Shape::Circle(3) == Shape::Circle(3)) $(Shape::Circle(3) == Shape::Square(3)) $(Shape::Dot == Shape::Dot)")
+    o: ?i32 = 4
+    n: ?i32 = none
+    println("$(o) $(n) $(o == n) $(o == 4)")
+    println([1, 2, 3])
+    println(["a", "b"])
+    z := 0 as Point
+    println(z)
+    e := Point {}
+    println(e == z)
+}

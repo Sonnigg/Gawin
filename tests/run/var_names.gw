@@ -1,0 +1,17 @@
+struct Box { pub: v: i32 }
+for b: Box => {
+    func show() -> str { return "$(b.__name) = $(b.v)" }
+}
+func describe(x: i32, label: str) -> str { return "$(x.__name)=$(x) ($(label.__name))" }
+func plain(y: i32) -> str { return y.__name }
+func main() {
+    tuple := Box { v: 3 }
+    other := Box { v: 9 }
+    println(tuple.show())
+    println(other.show())
+    count := 42
+    println(describe(count, "lit"))
+    println(plain(5), "|", plain(count), "|")
+    println(count.__name, " ", tuple.v.__name)
+    const if tuple.__name == "tuple" { println("compile-time ok") }
+}

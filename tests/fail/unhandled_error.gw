@@ -1,0 +1,4 @@
+// error: this call can fail ('i32, !!str') and the error is not handled
+// error: the error of this call ('i32, !!str') is ignored
+func half(n: i32) -> i32, !!str { if n % 2 != 0 { return !!Error("odd") }; return n / 2 }
+func main() { x: i32 := half(4); println(x); half(3) }

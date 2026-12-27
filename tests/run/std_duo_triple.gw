@@ -1,0 +1,22 @@
+import duo
+import triple
+func main() {
+    mut d := duo::Duo[i32, str]::new(1, "one")
+    println(d.to_str())
+    *mut d.first() = 5
+    *mut d.second() = "five"
+    println(d.to_str())
+    r := d.reverse()
+    println(r.to_str())
+    e := duo::Duo::new(2.5, true)
+    println(e.to_str())
+    z := duo::Duo[i64, str]::default()
+    println(z.to_str())
+    mut t := triple::Triple::new(1, 'x', "three")
+    println(t.to_str())
+    *mut t.third() = "drei"
+    println(t.reverse().to_str())
+    mut q := 7
+    rq := &q
+    println(rq.value())
+}

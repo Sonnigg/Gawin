@@ -1,0 +1,4 @@
+// error: constant 'LIMIT' is defined twice
+const LIMIT: i32 = 1
+const LIMIT: i32 = 2
+func main() { println(LIMIT) }

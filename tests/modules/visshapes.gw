@@ -1,0 +1,19 @@
+// helper module for the visibility tests (tests/run/visibility.gw, tests/fail/visibility_*.gw)
+module visshapes
+
+pub struct Point {
+    pub:
+    x: i32
+    y: i32
+}
+struct Hidden { v: i32 }
+struct #Secret { v: i32 }
+
+pub const ORIGIN_X := 0
+const LIMIT := 10
+const #SALT := 3
+
+pub func make(x: i32, y: i32) -> Point { return Point { x: x, y: y } }
+func helper() -> i32 { return #twice(LIMIT) + #SALT }
+func #twice(a: i32) -> i32 { return a * 2 }
+pub func value() -> i32 { s := #Secret { v: helper() }; h := Hidden { v: s.v }; return h.v }

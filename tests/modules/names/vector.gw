@@ -1,0 +1,5 @@
+module geometry, vector, net::http
+
+pub struct Vec2 { pub x: i32  pub y: i32 }
+pub func len2(v: Vec2) -> i32 { return v.x * v.x + v.y * v.y }
+pub func ok() -> i32 { return 200 }        // http::ok(): the end of a name is enough, like for every module path

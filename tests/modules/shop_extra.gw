@@ -1,0 +1,32 @@
+// second file of module shop: everything `exposed` in shop.gw is usable here, `#` names are not
+module shop
+
+func #note() -> i64 { return 100 }  // a different #note than shop.gw's
+
+pub func with_tax(m: Money) -> Money {
+    c := Cart { total: m }
+    return c.total + c.total * TAX / 100
+}
+
+for it: Item => { func cost() -> i64 { return it.price * 2 } }   // Item gets the private trait Priced
+func cost_of[type T: Priced](v: T) -> i64 { return v.cost() }
+
+// uses every kind of exposed declaration of the other file
+pub func uses_all() -> i64 {
+    it := Item::secret_new()                   // exposed static function
+    t := Tier::gold                            // exposed enum
+    c := Coupon::Off(3)                        // exposed variant
+    sold += 1                                  // exposed global
+    n := match c { Off(v) then v  Free then 0 }
+    tv: i64 := if t == Tier::gold then 1 else 0
+    return it.restock() + it.stock + n + tv + double(sold) + cost_of(it) + #note()
+}
+
+pub func sell(it: Item) -> Item {
+    mut x := it
+    x.stock -= 1                               // exposed field, written from another file of the module
+    sold += 1
+    return x
+}
+pub func stock_of(it: Item) -> i64 { return it.stock }
+pub func sold_count() -> i64 { return sold }

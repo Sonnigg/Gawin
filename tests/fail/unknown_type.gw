@@ -1,0 +1,2 @@
+// error: unknown type 'Strng'
+func main() { s: Strng = "x"; println(s) }

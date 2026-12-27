@@ -1,0 +1,217 @@
+// References. A &T never changes what it looks at by accident: every write through one is marked, `*mut p.x = 1`, a method that
+// writes through one says so where it is declared, `for *mut v: T`, and what is not `mut` cannot be changed through a
+// reference either. There is no &mut T: `fixed_refs` remembers which reference values look at a variable without `mut`, and
+// writes_through() finds out whether a function changes what its parameter looks at.
+module gawinc
+import core::vector
+
+for *mut c: Compiler => {
+    func fixed_of(v: Val) -> Text { r := c.fixed_refs.get(v.v); if r { return *r }; return "" }
+    // the place that a reference or raw pointer stored in `b` looks at
+    func behind(b: Place) -> Place {
+        r := c.new_tmp()
+        c.emit("$(r) = load ptr, ptr $(b.addr)")
+        y := c.y(b.t)
+        by_ref := y.kind == Kind::reference                    // what a reference points at always holds a value
+        return Place { addr: r, t: y.elem, is_mut: !by_ref, ok: true, live: by_ref, by_ref: by_ref, fixed: if by_ref then b.fixed else "", .. }
+    }
+    // l is a field or element of b
+    func part_of(l0: Place, b: Place) -> Place {
+        mut l := l0
+        l.live = b.live
+        l.by_ref = b.by_ref
+        if !l.is_mut && c.k(l.t) != Kind::reference { l.fixed = b.fixed }          // (a reference in a fixed struct may look at anything)
+        return l
+    }
+    func place_text(i: usize) -> str {
+        e := c.e(i)
+        if e.kind == ExprKind::ident { return "$(e.s)" }
+        if e.kind == ExprKind::field && e.a != 0 { return "$(c.place_text(e.a)).$(e.s)" }
+        if e.kind == ExprKind::index { return "$(c.place_text(e.a))[...]" }
+        if e.kind == ExprKind::call { return "$(c.place_text(e.a))$(if e.args.len() == 0 then "()" else "(...)")" }
+        if e.kind == ExprKind::addr_of { return "&$(c.place_text(e.a))" }
+        if e.kind == ExprKind::else_handler || e.kind == ExprKind::cast { return c.place_text(e.a) }
+        return "..."
+    }
+    func is_own_receiver(n: Text) -> bool { if c.cur == 0 || c.f().decl == 0 { return false }; f := c.ast.fun(c.f().decl); return f.has_receiver && !f.recv_static && f.recv_name == n }
+    func fixed_why(n: Text) -> str { return if n.starts_with("\x01") then "this value is not `mut`" else "'$(n)' is not `mut`" }
+    func fixed_hint(n: Text) -> str {
+        if n.starts_with("\x01") { return "store it in a `mut` variable first" }
+        return if c.is_own_receiver(n) then "declare the method in a `for mut $(n): ...` block" else "declare it with `mut`"
+    }
+    func check_fixed(n: Text, pos: u32) { if n.len > 0 { c.fail(pos, "this changes a value through a reference, but $(c.fixed_why(n))", c.fixed_hint(n)) } }
+    func fixed_arg(n: Text, name: Text, pos: u32) { c.fail(pos, "$(if name.contains(" ") then "$(name) may change" else "'$(name)' changes") what this reference looks at, but $(c.fixed_why(n))", c.fixed_hint(n)) }
+    // a method that changes its receiver, called on a value that is not `mut` or on what a reference looks at
+    func check_mut_call(id: usize, l: &Place, pos: u32) {
+        f := c.ast.fun(id)
+        if !l.by_ref { c.fail(pos, "cannot call mutating method '$(f.name)' on an immutable value", if l.fixed.len == 0 then "declare the variable with 'mut'" else c.fixed_hint(l.fixed)) }
+        else if !f.recv_ref { c.fail(pos, "'$(f.name)' changes its value, which it may not do through a reference", "declare the method in a `for *mut $(f.recv_name): ...` block") }
+        else if l.fixed.len > 0 { c.fixed_arg(l.fixed, f.name, pos) }
+    }
+    // the methods of a name, of every type (and the free functions)
+    func functions_named(name: Text, free_too: bool) -> Vector[usize] {
+        mut r: Vector[usize]
+        ms := c.methods.get(name)
+        if ms { for i in ms { r.push_back(i) } }
+        if free_too { fs := c.funcs.get(name); if fs { for i in fs { r.push_back(i) } } }
+        return r
+    }
+    // d.method() on a dyn: any type's method of this name may run
+    func check_dyn_receiver(name: Text, args: usize, l: &Place, pos: u32) {
+        for i in c.functions_named(name, false) { f := c.ast.fun(i); if f.recv_mut && f.params.len() == args && c.mutates_receiver(i) { c.check_mut_call(i, l, pos) } }
+    }
+
+    // ---- does a method change its receiver?
+    func root_of(i: usize) -> usize { mut r := i; for r != 0 && (c.ekind(r) == ExprKind::field || c.ekind(r) == ExprKind::index) && c.e(r).a != 0 { r = c.e(r).a }; return r }
+    func is_root(i: usize, r: Text) -> bool { b := c.root_of(i); return b != 0 && c.ekind(b) == ExprKind::ident && c.e(b).s == r }
+    func name_mutates(n: Text) -> bool {
+        ms := c.methods.get(n) else { return false }
+        for i in ms { if c.ast.fun(i).recv_mut && c.mutates_receiver(i) { return true } }
+        return false
+    }
+    func expr_mutates(i: usize, r: Text) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        if e.kind == ExprKind::addr_of && c.is_root(e.a, r) { return true }
+        if e.kind == ExprKind::call && e.a != 0 && c.ekind(e.a) == ExprKind::field && c.e(e.a).a != 0 && c.is_root(c.e(e.a).a, r) && c.name_mutates(c.e(e.a).s) { return true }
+        if c.expr_mutates(e.a, r) || c.expr_mutates(e.b, r) || c.expr_mutates(e.c, r) { return true }
+        for a in e.args { if c.expr_mutates(a, r) { return true } }
+        if c.block_mutates(e.block, r) { return true }
+        for a in e.arms { if c.expr_mutates(a.body, r) || c.block_mutates(a.block, r) { return true } }
+        return false
+    }
+    func stmt_mutates(i: usize, r: Text) -> bool {
+        if i == 0 { return false }
+        s := c.ast.st(i)
+        if s.kind == StmtKind::assign && (c.is_root(s.e, r) || c.ekind(s.e) == ExprKind::deref) { return true }
+        return c.expr_mutates(s.e, r) || c.expr_mutates(s.e2, r) || c.block_mutates(s.body, r) || c.block_mutates(s.else_body, r) || c.stmt_mutates(s.else_if, r) || c.stmt_mutates(s.init, r) || c.stmt_mutates(s.step, r)
+    }
+    func block_mutates(b: usize, r: Text) -> bool {
+        if b != 0 { for s in c.ast.bl(b).stmts { if c.stmt_mutates(s, r) { return true } } }
+        return false
+    }
+    func mutates_receiver(id: usize) -> bool {
+        known := c.mut_cache.get(id)
+        if known { return *known }
+        c.mut_cache.insert(id, false)                          // (recursion guard)
+        f := c.ast.fun(id)
+        r := f.body == 0 || c.block_mutates(f.body, f.recv_name)
+        c.mut_cache.insert(id, r)
+        return r
+    }
+
+    // ---- does a function change what its parameter `p: &T` looks at? `names`: p, and the variables that got a reference from it
+    func writes_through(id: usize, p: Text) -> bool {
+        key: Text = "$(id):$(p)"
+        known := c.write_cache.get(key)
+        if known { return *known }
+        c.write_cache.insert(key, false)                       // (recursion guard)
+        f := c.ast.fun(id)
+        mut names: Vector[Text]
+        names.push_back(p)
+        old_name := c.write_name
+        old_type := c.write_type
+        c.write_name = p
+        c.write_type = ""
+        for x in f.params { if x.name == p { c.write_type = c.record_name(x.ty) } }
+        if f.has_receiver && f.recv_name == p { c.write_type = c.record_name(f.recv_type) }
+        r := f.is_extern || f.raw_lang.len > 0 || c.block_writes(f.body, &names)
+        c.write_name = old_name
+        c.write_type = old_type
+        c.write_cache.insert(key, r)
+        return r
+    }
+    // `p.items()` with p: &Json only calls a method of Json: the struct that p looks at, "" when it is not a struct
+    func record_name(i0: usize) -> Text {
+        mut i := i0
+        for i != 0 && (c.ast.ty(i).kind == TypeKind::reference || c.ast.ty(i).kind == TypeKind::pointer) { i = c.ast.ty(i).inner }
+        if i == 0 || c.ast.ty(i).kind != TypeKind::named { return "" }
+        n := last_name(c.ast.ty(i).name)
+        return if c.structs.has(n, c.cur_module, c.cur_file) && !c.aliases.has(n, c.cur_module, c.cur_file) then n else ""
+    }
+    func other_type(f: &FuncDecl, recv: usize) -> bool {
+        if c.ekind(recv) != ExprKind::ident || c.e(recv).s != c.write_name || c.write_type.len == 0 { return false }
+        n := c.record_name(f.recv_type)
+        return n.len > 0 && n != c.write_type
+    }
+    // is it reached from one of the names: p, &p.x, p.items.at(0), *p
+    func from_names(i0: usize, names: &Vector[Text]) -> bool {
+        mut i := i0
+        for i != 0 {
+            e := c.e(i)
+            match e.kind {
+                .ident then return has_text(names, e.s)
+                .call then { if e.a == 0 || c.ekind(e.a) != ExprKind::field { return false }; i = c.e(e.a).a }
+                .field, .index, .deref, .addr_of, .else_handler, .cast then { i = e.a }
+                default then return false
+            }
+        }
+        return false
+    }
+    func gives_ref(i: usize, names: &Vector[Text]) -> bool {   // may its value be a reference to what the names look at?
+        if i == 0 { return false }
+        e := c.e(i)
+        if e.kind == ExprKind::if_else { return c.gives_ref(e.b, names) || c.gives_ref(e.c, names) }
+        if e.kind == ExprKind::else_handler { return c.gives_ref(e.a, names) }
+        if !c.from_names(i, names) { return false }
+        if e.kind != ExprKind::call { return e.kind == ExprKind::ident || e.kind == ExprKind::addr_of }
+        for id in c.functions_named(c.e(e.a).s, false) {       // p.items.at(0): when a method of this name returns a reference
+            mut t := c.ast.fun(id).ret
+            for t != 0 { k := c.ast.ty(t).kind; if k == TypeKind::reference { return true }; if k != TypeKind::opt { break }; t = c.ast.ty(t).inner }
+        }
+        return false
+    }
+    // may one of these functions change what argument i looks at?
+    func arg_writes(fns: &Vector[usize], i: usize, name: Text) -> bool {
+        for id in fns {
+            ps := &c.ast.fun(id).params
+            mut k := i
+            if name.len > 0 { k = 0; for k < ps.len() && ps.as_slice()[k].name != name { k += 1 } }
+            if k < ps.len() && !ps.as_slice()[k].variadic && c.writes_through(id, ps.as_slice()[k].name) { return true }
+        }
+        return false
+    }
+    func expr_writes(i: usize, names: &Vector[Text]) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        if e.kind == ExprKind::call && e.a != 0 {
+            x := c.e(e.a)
+            method := x.kind == ExprKind::field && x.a != 0
+            n: Text = if method then x.s else if x.kind != ExprKind::ident then "" else if x.path.len() == 0 then x.s else x.path.as_slice()[x.path.len() - 1]
+            fns := c.functions_named(n, !method)
+            if method && c.from_names(x.a, names) {
+                for id in fns {
+                    f := c.ast.fun(id)
+                    if c.other_type(f, x.a) { continue }
+                    if f.recv_ref && c.mutates_receiver(id) { return true }
+                    if f.recv_type != 0 && !f.recv_static && c.ast.ty(f.recv_type).kind == TypeKind::reference && c.writes_through(id, f.recv_name) { return true }
+                }
+            }
+            for k, a in e.args {
+                if !c.gives_ref(a, names) { continue }
+                if c.arg_writes(&fns, k, if k < e.names.len() then e.names.as_slice()[k] else "") { return true }
+                // a function pointer: nobody knows what it does
+                if fns.len() == 0 && !method && c.ekind(a) != ExprKind::call && x.kind == ExprKind::ident && x.path.len() <= 1 && !is_prim(x.s) && !x.s.starts_with("_") && !is_upper(x.s.data[0]) { return true }
+            }
+        }
+        if c.expr_writes(e.a, names) || c.expr_writes(e.b, names) || c.expr_writes(e.c, names) { return true }
+        for a in e.args { if c.expr_writes(a, names) { return true } }
+        if c.block_writes(e.block, names) { return true }
+        for a in e.arms { if c.expr_writes(a.body, names) || c.block_writes(a.block, names) { return true } }
+        return false
+    }
+    func stmt_writes(i: usize, names: &Vector[Text]) -> bool {
+        if i == 0 { return false }
+        s := c.ast.st(i)
+        if s.kind == StmtKind::let && c.gives_ref(s.e, names) { names.push_back(s.name) }
+        if s.kind == StmtKind::assign {
+            mut p := s.e
+            for p != 0 { x := c.e(p); if x.kind == ExprKind::deref && x.is_mut && c.from_names(x.a, names) { return true }; p = if x.kind == ExprKind::call then 0 else x.a }
+        }
+        return c.expr_writes(s.e, names) || c.expr_writes(s.e2, names) || c.stmt_writes(s.init, names) || c.stmt_writes(s.step, names) || c.block_writes(s.body, names) || c.block_writes(s.else_body, names) || c.stmt_writes(s.else_if, names)
+    }
+    func block_writes(b: usize, names: &Vector[Text]) -> bool {
+        if b != 0 { for s in c.ast.bl(b).stmts { if c.stmt_writes(s, names) { return true } } }
+        return false
+    }
+}

@@ -1,0 +1,40 @@
+// traits on the type variables of a receiver: the methods exist for types whose parts have the traits
+import core::vector
+for Cloneable => { func clone() -> Self }
+for Named => { func name() -> str }
+for Sized => { func size() -> i32 }
+
+struct Pair[A, B] { a: A  b: B }
+for p: Pair[type A, type B] => {
+    func kind() -> str { return "any" }
+    func show() -> str { return "?" }
+}
+for p: Pair[type A: Cloneable, type B: Cloneable] => {
+    func reverse() -> Pair[B, A] { return Pair[B, A] { a: p.b.clone(), b: p.a.clone() } }
+}
+for p: Pair[type A: Named, type B] => { func kind() -> str { return "named: $(p.a.name())" } }          // more specific than the plain one
+for p: Pair[type A: Named + Sized, type B] => { func kind() -> str { return "sized: $(p.a.name()) $(p.a.size())" } }
+for p: Pair[i32, i32] => { func kind() -> str { return "two numbers" } }                              // a concrete type wins over all of them
+for x: type T: Named => { func hello() -> str { return "hello $(x.name())" } }                        // every type with the trait
+for static Pair[type A: Sized, type B] => { func about() -> str { return "sized pair" } }
+
+struct Dog { n: str }
+struct Box { n: str }
+for d: Dog => { func name() -> str { return d.n } }
+for b: Box => { func name() -> str { return b.n }  func size() -> i32 { return 3 } }
+struct Res { v: core::vector::Vector[i32] }                                                           // no clone(): it only has kind()
+
+func swap(p: Pair[type A: Cloneable, type B: Cloneable]) -> Pair[B, A] { return p.reverse() }
+
+func main() {
+    println(Pair[i32, str] { a: 1, b: "x" }.reverse())
+    println(swap(Pair[str, f64] { a: "y", b: 2.5 }))
+    mut v: core::vector::Vector[i32]
+    v.push_back(4)
+    r := Pair[core::vector::Vector[i32], i32] { a: v, b: 5 }.reverse()                                // Vector.clone() -> Vector[T], ?void(!!str) counts
+    println(r.a, " ", r.b.len())
+    println(Pair[str, i32] { a: "s", b: 1 }.kind(), ", ", Pair[Dog, i32] { a: Dog { n: "Rex" }, b: 1 }.kind(), ", ", Pair[Box, i32] { a: Box { n: "box" }, b: 1 }.kind(), ", ", Pair[i32, i32] { a: 1, b: 2 }.kind())
+    println(Dog { n: "Rex" }.hello(), ", ", Pair[Box, i32]::about())
+    q := Pair[Res, i32] { a: Res { v: r.b.clone() }, b: 1 }
+    println(q.kind(), q.show())
+}

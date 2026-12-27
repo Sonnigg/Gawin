@@ -1,0 +1,6 @@
+// error: a 'Q' cannot be copied by to_own(): give it a clone()
+import core::vector
+import core::map
+struct Q { v: Vector[i32] }
+func main() { mut q: Vector[Q]
+    println(q.as_slice().to_own().len) }

@@ -1,0 +1,8 @@
+for Shape => {
+    func area() -> f64
+}
+struct Line { len: f64 }
+func total[type T: Shape](s: T) -> f64 { return s.area() }
+func main() {
+    println(total(Line { len: 1.0 }))     // error: 'Line' does not have the trait 'Shape' that 'total' needs for 'T': it has no func area() -> f64
+}

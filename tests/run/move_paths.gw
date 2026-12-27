@@ -1,0 +1,58 @@
+func mk() -> core::vector::Vector[str] { return core::vector::Vector[str]::new(2) else { panic("oom") } }
+func take(v: core::vector::Vector[str]) -> i32 { return v.len() as i32 }
+func a(c: bool) -> i32 {
+    v := mk()
+    if c { return take(v) }
+    return v.len() as i32
+}
+func b(k: i32) -> i32 {
+    v := mk()
+    match k {
+        0 then { return take(v) }
+        default then { }
+    }
+    return v.len() as i32
+}
+func c(k: i32) -> i32 {
+    v := mk()
+    for i in 0..k { if i == 3 { return take(v) } }
+    return v.len() as i32
+}
+func d(c: bool) -> i32 {
+    v := mk()
+    if c { x := take(v); return x }
+    return v.len() as i32
+}
+func e(k: i32) -> i32 {
+    v := mk()
+    if k == 0 { return take(v) } else if k == 1 { return take(v) }
+    return v.len() as i32
+}
+func f(k: i32) -> i32 {
+    v := mk()
+    for j in 0..k { if j == 2 { return take(v) }; break }
+    return v.len() as i32
+}
+func g(k: i32) -> i32 {
+    v := mk()
+    if k == 0 { take(v); return 0 }
+    { if k == 1 { return take(v) } }
+    return v.len() as i32
+}
+func h(k: i32) -> i32 {
+    v := mk()
+    r := match k { 0 then take(v) default then { return v.len() as i32 } }
+    return r
+}
+func i2(k: i32) -> i32 {
+    v := mk()
+    if k == 0 { panic("x") }
+    if k == 1 { take(v); panic("no") }
+    return v.len() as i32
+}
+func main() { leaks(); println(a(true), b(1), c(1), d(false), e(2), f(1), g(3), h(1), i2(2)) }
+func leaks() {
+    b0 := grt::live_allocations()
+    for k in 0..3 { _x := a(k == 0); _y := b(k); _z := h(k); _w := e(k) }
+    println("leaked ", grt::live_allocations() - b0)
+}

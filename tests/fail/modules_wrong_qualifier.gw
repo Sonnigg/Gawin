@@ -1,0 +1,4 @@
+// error: unknown type 'kit::Item'
+import "../modules/shop"
+import "../modules/kit"
+func main() { a: kit::Item = shop::Item::new("a", 1) }

@@ -1,0 +1,1553 @@
+// The recursive-descent parser.
+//
+// Errors: the first one of an item is kept in `bad`; from then on the parser only sees the end of the file, so every
+// function finishes on its own. parse_unit() then continues at the next declaration.
+module gawinc
+import core::vector
+
+func has_lower(s: Text) -> bool { for c in s { if is_lower(c) { return true } }; return false }
+func has_upper(s: Text) -> bool { for c in s { if is_upper(c) { return true } }; return false }
+func is_all_caps(s: Text) -> bool { return has_upper(s) && !has_lower(s) }
+func is_pascal(s: Text) -> bool {
+    i: usize = if s.len > 0 && s.data[0] == '#' then 1 else 0
+    return i < s.len && is_upper(s.data[i]) && !is_all_caps(s)
+}
+func is_one_of(s: Text, words: []Text) -> bool { for w in words { if w == s { return true } }; return false }
+func is_prim(s: Text) -> bool {
+    return is_one_of(s, ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "usize", "isize", "size", "str", "bool32", "char"])
+}
+func is_call_conv(s: Text) -> bool { return is_one_of(s, ["stdcall", "cdecl", "fastcall", "aapcs", "comcall"]) }
+func join_path(v: &Vector[Text]) -> Text {
+    if v.len() == 1 { return v.as_slice()[0] }
+    mut s: Text = ""
+    for i, x in v.as_slice() { s = if i == 0 then x else "$(s)::$(x)" }
+    return s
+}
+func one_name(s: Text) -> Vector[Text] { mut v: Vector[Text]; v.push_back(s); return v }
+
+struct Mods {
+    is_pub: bool
+    is_unsafe: bool
+    is_guarded: bool            // __UNSAFE
+    is_abi: bool
+    is_llvm: bool
+    is_std_type: bool
+    is_const: bool
+    is_format: bool
+    is_extern: bool
+    is_mut: bool
+    is_atomic: bool
+    cc: Text
+    lib: Text
+    pack: u32
+}
+// the `for x: T` block a function is in
+struct Receiver {
+    active: bool
+    is_static: bool
+    is_mut: bool
+    by_ref: bool
+    name: Text
+    ty: usize
+}
+
+struct Parser {
+    toks: Vector[Token]
+    at: usize
+    file: str
+    module_name: Text
+    ast: Ast
+    no_struct: bool             // `{` starts a block, not a struct literal (conditions)
+    no_dot_nl: bool             // a `.` on a new line starts the next match arm
+    no_else: bool               // inside `if c then <here> else ...`
+    recv: Receiver
+    unsafe_depth: u32
+    depth: u32
+    failed: bool
+    bad: Diag
+    end_tok: Token
+    errors: Vector[Diag]
+    extra: Vector[usize]        // declarations found while parsing types (inline structs, C unions)
+}
+func new_parser(lx: Lexed, file: str, ast: Ast) -> Parser {
+    return Parser { toks: take(&lx.toks), file: file, ast: ast, end_tok: Token { kind: Tk::end, .. }, .. }
+}
+
+for *mut p: Parser => {
+    // ---------- tokens
+    func peek(k: usize) -> &Token {
+        if p.failed { return &p.end_tok }
+        i := p.at + k
+        n := p.toks.len()
+        return &p.toks.as_slice()[if i < n then i else n - 1]          // the last token is always `end`
+    }
+    func cur() -> &Token { return p.peek(0) }
+    func fail_at(pos: u32, msg: str, hint: str) {
+        if p.failed { return }
+        p.bad = Diag { file: p.file, pos: pos, msg: msg, hint: hint, .. }
+        p.failed = true
+    }
+    func fail(msg: str) {
+        t := p.cur()
+        p.fail_at(t.pos, msg, if t.kind == Tk::end then "reached the end of the file" else "found '$(t.text)'")
+    }
+    func op(s: Text) -> bool { return p.cur().op(s) }
+    func id(s: Text) -> bool { return p.cur().id(s) }
+    func at_ident() -> bool { return p.cur().kind == Tk::ident }
+    func at_end() -> bool { return p.cur().kind == Tk::end }
+    func step(n: usize = 1) { if !p.failed { p.at += n } }
+    func eat(s: Text) -> bool { if p.op(s) { p.at += 1; return true }; return false }
+    func eat_id(s: Text) -> bool { if p.id(s) { p.at += 1; return true }; return false }
+    func need(s: Text) { if !p.eat(s) { p.fail("expected '$(s)'") } }
+    func need_id(s: Text) { if !p.eat_id(s) { p.fail("expected '$(s)'") } }
+    func ident() -> Text {
+        if !p.at_ident() { p.fail("expected identifier"); return "" }
+        p.at += 1
+        return p.toks.as_slice()[p.at - 1].text
+    }
+    func skip_semis() { for p.op(";") { p.at += 1 } }
+    // is there more before the closing bracket?
+    func until(close: Text) -> bool { return !p.failed && !p.op(close) }
+    func separator() { if !p.eat(",") { p.skip_semis() } }
+    func decode(t: Text, pos: u32) -> Text {
+        return unescape(t) else { p.fail_at(pos, err, ""); "" }
+    }
+    // a::b::c
+    func path_name() -> Text {
+        mut n := p.ident()
+        for p.op("::") && p.peek(1).kind == Tk::ident { p.step(); n = "$(n)::$(p.ident())" }
+        return n
+    }
+
+    // ---------- nodes
+    func new_type(k: TypeKind) -> TypeExpr { return TypeExpr { kind: k, pos: p.cur().pos, .. } }
+    func new_expr(k: ExprKind) -> Expr { return Expr { kind: k, pos: p.cur().pos, .. } }
+    func new_stmt(k: StmtKind) -> Stmt { return Stmt { kind: k, pos: p.cur().pos, .. } }
+    func block_expr() -> usize {
+        mut e := p.new_expr(ExprKind::block)
+        e.block = p.parse_block()
+        return p.ast.add_expr(e)
+    }
+    func ident_expr(name: Text) -> usize {
+        mut e := p.new_expr(ExprKind::ident)
+        e.s = name
+        e.path = one_name(name)
+        return p.ast.add_expr(e)
+    }
+    func enter() -> bool {
+        p.depth += 1
+        if p.depth > 400 { p.fail("code is nested too deeply (more than 400 levels)") }
+        return true
+    }
+
+    // ---------- types
+    func type_args() -> Vector[usize] {                       // after '['
+        mut v: Vector[usize]
+        if !p.op("]") {
+            for !p.failed {
+                x := p.parse_type()
+                if p.eat("...") { *mut p.ast.types.at(x).pack_expand = true }
+                v.push_back(x)
+                if !p.eat(",") { break }
+            }
+        }
+        p.need("]")
+        return v
+    }
+    func generic_params() -> Vector[GenericParam] {           // [type T, type E = default] / [T, E] / [const n: i32 = 2]
+        mut v: Vector[GenericParam]
+        p.need("[")
+        for p.until("]") {
+            mut g: GenericParam
+            if p.eat_id("const") {
+                g.is_const = true
+                g.name = p.ident()
+                p.need(":")
+                g.const_type = p.parse_type()
+                if p.eat("=") { g.const_default = p.parse_expr() }
+            } else {
+                p.eat("!!")
+                p.eat_id("type")
+                p.eat("!!")
+                if p.eat("...") { g.variadic = true }          // [type... Types]
+                else if p.op("..") && p.peek(1).op(".") { p.step(2); g.variadic = true }
+                g.name = p.ident()
+                if p.eat(":") {                                // [type T: u8, u16] (one of these) / [type T: Display + Hash] (traits)
+                    g.allowed.push_back(p.parse_type())
+                    for p.eat("+") { g.allowed.push_back(p.parse_type()) }
+                    for p.op(",") && p.peek(1).kind == Tk::ident && is_prim(p.peek(1).text) { p.step(); g.allowed.push_back(p.parse_type()) }
+                }
+                if p.eat("=") { g.default_type = p.parse_type(); if p.eat("...") { g.default_variadic = true } }
+            }
+            v.push_back(g)
+            if !p.eat(",") { break }
+        }
+        p.need("]")
+        return v
+    }
+    func wrap_type(k: TypeKind) -> usize {
+        mut x := p.new_type(k)
+        x.inner = p.parse_type()
+        return p.ast.add_type(x)
+    }
+    func parse_type() -> usize {
+        if p.failed { return 0 }
+        if p.eat("?") { return p.wrap_type(TypeKind::opt) }
+        if p.eat("!!") { return p.wrap_type(TypeKind::error) }
+        if p.eat("&") { return p.wrap_type(TypeKind::reference) }
+        if p.eat("[") {
+            if p.eat("]") { return p.wrap_type(TypeKind::slice) }
+            mut x := p.new_type(TypeKind::array)
+            x.len = p.parse_expr()
+            p.need("]")
+            x.inner = p.parse_type()
+            return p.ast.add_type(x)
+        }
+        if p.eat_id("const") { return p.wrap_type(TypeKind::constant) }
+        if p.eat_id("mut") { return p.parse_type() }
+        if p.id("dyn") && p.peek(1).kind == Tk::ident {       // dyn Trait
+            p.step()
+            mut x := p.new_type(TypeKind::dynamic)
+            x.name = p.path_name()
+            return p.ast.add_type(x)
+        }
+        if p.eat_id("type") {
+            mut x := p.new_type(TypeKind::binder)
+            if p.eat("...") { x.pack_expand = true }
+            x.name = p.ident()
+            if p.eat(":") { for !p.failed { x.bounds.push_back(p.parse_type()); if !p.eat("+") { break } } }
+            return p.ast.add_type(x)
+        }
+        if p.id("typeof") && p.peek(1).op("(") {
+            mut x := p.new_type(TypeKind::type_of)
+            p.step(2)
+            s := p.no_struct
+            p.no_struct = true
+            x.len = p.parse_expr()
+            p.no_struct = s
+            p.need(")")
+            return p.ast.add_type(x)
+        }
+        if (p.id("struct") || p.id("union")) && (p.peek(1).op("[") || p.peek(1).kind == Tk::ident) {     // struct["C"] NAME { ... } in place
+            pos := p.cur().pos
+            d := p.struct_decl(&Mods { .. }, pos)
+            mut x := p.new_type(TypeKind::named)
+            x.name = d.name
+            p.add_extra(d, pos)
+            return p.ast.add_type(x)
+        }
+        if p.id("ptr") && p.peek(1).op("[") {
+            p.step(2)
+            x := p.wrap_type(TypeKind::pointer)
+            p.need("]")
+            return x
+        }
+        // func(T, U) -> R   /   stdcall func(hwnd: HWND, msg: u32) -> LRESULT
+        if (p.id("func") && p.peek(1).op("(")) || (is_call_conv(p.cur().text) && p.peek(1).id("func")) {
+            mut x := p.new_type(TypeKind::function)
+            if !p.id("func") { x.name = if p.id("cdecl") then "" else p.cur().text; p.step() }
+            p.step()
+            p.need("(")
+            for !p.op(")") && !p.at_end() {
+                if p.at_ident() && p.peek(1).op(":") { p.step(2) }                 // an optional parameter name
+                x.args.push_back(p.parse_type())
+                if !p.eat(",") { break }
+            }
+            p.need(")")
+            if p.eat("->") {
+                r := p.parse_type()
+                t := p.ast.ty(r)
+                if !(t.kind == TypeKind::named && t.name == "void" && t.args.len() == 0) { x.inner = r }
+            }
+            return p.ast.add_type(x)
+        }
+        if !p.at_ident() { p.fail("expected type"); return 0 }
+        mut x := p.new_type(TypeKind::named)
+        x.name = p.path_name()
+        if p.op("[") && !p.cur().nl { p.step(); x.args = p.type_args() }
+        return p.ast.add_type(x)
+    }
+
+    // ---------- expressions
+    func parse_expr() -> usize {
+        p.enter()
+        l := p.range_expr()
+        p.depth -= 1
+        if !p.id("else") || p.no_else || p.cur().nl { return l }
+        mut h := p.new_expr(ExprKind::else_handler)            // `fallible else { handler }`   /   `optional else fallback`
+        p.step()
+        h.a = l
+        h.s = "err"
+        if p.at_ident() && p.peek(1).op("{") && !p.cur().nl { h.s = p.ident() }     // `else e { ... }` names the error
+        h.b = if p.op("{") then p.block_expr() else p.parse_expr()
+        return p.ast.add_expr(h)
+    }
+    func range_expr() -> usize {
+        l := p.binary_expr(0)
+        if (p.op("..") || p.op("..=")) && !p.cur().nl {         // a `..` starting a line is not a range (struct literal `..`)
+            mut e := p.new_expr(ExprKind::range)
+            e.s = p.cur().text
+            p.step()
+            e.a = l
+            if !p.cur().nl && !p.op(")") && !p.op("]") && !p.op("{") && !p.op(",") && !p.op(";") { e.b = p.binary_expr(0) }
+            return p.ast.add_expr(e)
+        }
+        return l
+    }
+    // binary operators from level `min` up (precedence climbing), left-associative
+    func binary_expr(min: i32) -> usize {
+        mut l := p.cast_expr()
+        for true {
+            t := p.cur()
+            if t.kind != Tk::op { break }
+            o := t.text
+            level := binary_level(o)
+            if level < min || (t.nl && o != "&&" && o != "||") { break }
+            pos := t.pos
+            p.step()
+            r := p.binary_expr(level + 1)
+            l = p.ast.add_expr(Expr { kind: ExprKind::binary, pos: pos, s: o, a: l, b: r, .. })
+        }
+        return l
+    }
+    func cast_expr() -> usize {
+        mut l := p.unary_expr()
+        for p.id("as") && !p.cur().nl {
+            mut e := p.new_expr(ExprKind::cast)
+            p.step()
+            e.a = l
+            e.ty = p.parse_type()
+            l = p.ast.add_expr(e)
+        }
+        return l
+    }
+    func unary_expr() -> usize {
+        if p.failed { return 0 }
+        p.enter()
+        r := p.unary_inner()
+        p.depth -= 1
+        return r
+    }
+    func unary_inner() -> usize {
+        if p.op("--") {
+            mut e := p.new_expr(ExprKind::unary)
+            e.s = "-"
+            p.step()
+            mut inner := p.new_expr(ExprKind::unary)
+            inner.s = "-"
+            inner.a = p.unary_expr()
+            e.a = p.ast.add_expr(inner)
+            return p.ast.add_expr(e)
+        }
+        if p.op("-") || p.op("!") || p.op("~") || p.op("!!") {
+            mut e := p.new_expr(ExprKind::unary)
+            e.s = p.cur().text
+            p.step()
+            e.a = p.unary_expr()
+            return p.ast.add_expr(e)
+        }
+        if p.op("&") || p.op("*") {
+            mut e := p.new_expr(if p.op("&") then ExprKind::addr_of else ExprKind::deref)
+            p.step()
+            if p.eat_id("mut") { e.is_mut = true }
+            e.a = p.unary_expr()
+            return p.ast.add_expr(e)
+        }
+        return p.postfix(p.primary())
+    }
+    // the arguments after '('; their names go to `names`
+    func call_args(names: &Vector[Text]) -> Vector[usize] {
+        mut v: Vector[usize]
+        s := p.no_struct
+        d := p.no_dot_nl
+        p.no_struct = false
+        p.no_dot_nl = false
+        el := p.no_else
+        p.no_else = false
+        for p.until(")") {
+            mut name: Text = ""
+            if p.at_ident() && p.peek(1).op("=") && !p.peek(2).op("=") { name = p.ident(); p.step() }
+            names.push_back(name)
+            v.push_back(p.parse_expr())
+            if !p.eat(",") { break }
+        }
+        p.need(")")
+        p.no_struct = s
+        p.no_dot_nl = d
+        p.no_else = el
+        return v
+    }
+    func postfix(start: usize) -> usize {
+        mut e := start
+        for !p.failed {
+            nl := p.cur().nl
+            if p.op("(") && !nl {
+                mut c := p.new_expr(ExprKind::call)
+                p.step()
+                c.a = e
+                mut names: Vector[Text]
+                c.args = p.call_args(&names)
+                c.names = names
+                e = p.ast.add_expr(c)
+            } else if p.op("[") && !nl {
+                mut x := p.new_expr(ExprKind::index)
+                p.step()
+                x.a = e
+                s := p.no_struct
+                p.no_struct = false
+                x.b = p.parse_expr()
+                for p.eat(",") { x.args.push_back(p.parse_expr()) }                // f[A, B](...): several type arguments
+                p.no_struct = s
+                p.need("]")
+                e = p.ast.add_expr(x)
+            } else if p.op(".") && (!nl || !p.no_dot_nl) && p.peek(1).kind == Tk::ident {
+                mut f := p.new_expr(ExprKind::field)
+                p.step()
+                f.a = e
+                f.s = p.ident()
+                e = p.ast.add_expr(f)
+            } else if p.op(".") && !nl && p.peek(1).kind == Tk::int {
+                mut f := p.new_expr(ExprKind::field)
+                f.a = e
+                f.s = "$(p.peek(1).ival)"
+                p.step(2)
+                e = p.ast.add_expr(f)
+            } else if p.op(".") && !nl && p.peek(1).op("(") {                      // x.( compile-time name )
+                mut f := p.new_expr(ExprKind::field)
+                p.step(2)
+                f.a = e
+                s := p.no_struct
+                p.no_struct = false
+                if p.at_ident() && p.peek(1).op("{") && p.peek(2).op(".") && p.peek(3).text == "__name" {
+                    p.step(4)
+                    p.need(":")
+                    f.field_name = p.parse_expr()
+                    p.need("}")                                                    // T { .__name: "$(idx)" }
+                } else { f.field_name = p.parse_expr() }
+                p.no_struct = s
+                p.need(")")
+                e = p.ast.add_expr(f)
+            } else { break }
+        }
+        return e
+    }
+
+    // a string, split into its parts when it has $( ... )
+    func string_expr(b: Text, pos: u32) -> usize {
+        if !b.contains("\$(") {
+            return p.ast.add_expr(Expr { kind: ExprKind::text, pos: pos, s: p.decode(b, pos), .. })
+        }
+        mut e := Expr { kind: ExprKind::interp, pos: pos, .. }
+        mut from: usize = 0
+        mut i: usize = 0
+        for i < b.len && !p.failed {
+            if b.data[i] == '\\' && i + 1 < b.len { i += 2; continue }
+            if !(b.data[i] == '$' && i + 1 < b.len && b.data[i + 1] == '(') { i += 1; continue }
+            if i > from { e.args.push_back(p.ast.add_expr(Expr { kind: ExprKind::text, pos: pos, s: p.decode(cut(b, from, i), pos), .. })) }
+            i += 2
+            begin := i
+            mut d := 1
+            for i < b.len && d > 0 {
+                if b.data[i] == '(' { d += 1 } else if b.data[i] == ')' { d -= 1 }
+                if d > 0 { i += 1 }
+            }
+            e.args.push_back(p.inner_expr(cut(b, begin, i), pos))
+            i += 1
+            from = i
+        }
+        if from < b.len && !p.failed { e.args.push_back(p.ast.add_expr(Expr { kind: ExprKind::text, pos: pos, s: p.decode(cut(b, from, b.len), pos), .. })) }
+        if e.args.len() == 1 && p.ast.ex(e.args.as_slice()[0]).kind == ExprKind::text { return e.args.as_slice()[0] }     // "\$(": no part to insert
+        return p.ast.add_expr(e)
+    }
+    // what stands in $( ... ): an expression, or a type whose name is wanted. What could be both (`Point`, `Vector[i32]`) is
+    // parsed as an expression; the compiler finds out
+    func part() -> usize {
+        if !(p.op("?") || p.id("typeof") || p.id("dyn") || (p.id("func") && p.peek(1).op("(")) || p.slice_type_ahead()) { return p.parse_expr() }
+        mut e := p.new_expr(ExprKind::type_value)
+        e.ty = p.parse_type()
+        return p.ast.add_expr(e)
+    }
+    func slice_type_ahead() -> bool {                          // []T, [4]T and not [1, 2]
+        if !p.op("[") { return false }
+        mut n: usize = 1
+        mut d := 1
+        for d > 0 {
+            t := p.peek(n)
+            if t.kind == Tk::end { return false }
+            if t.op("[") { d += 1 } else if t.op("]") { d -= 1 }
+            n += 1
+        }
+        t := p.peek(n)
+        return t.kind == Tk::ident || t.op("[") || t.op("?") || t.op("&")
+    }
+    // the expression inside $( ... ): parsed by the same parser, over its own tokens
+    func inner_expr(src: Text, pos: u32) -> usize {
+        mut lx := lex(src, p.file) else { p.fail_at(err.pos, err.msg, err.hint); return 0 }
+        for i in 0..lx.toks.len() { lx.toks.as_slice()[i].pos = pos }
+        toks := take(&p.toks)
+        at := p.at
+        s := p.no_struct
+        d := p.no_dot_nl
+        el := p.no_else
+        depth := p.depth
+        p.toks = take(&lx.toks)
+        p.at = 0
+        p.no_struct = false
+        p.no_dot_nl = false
+        p.no_else = false
+        p.depth = 0
+        r := p.part()
+        if !p.at_end() { p.fail_at(pos, "unexpected '$(p.cur().text)' inside \"\$( ... )\"", "only one expression fits between \$( and )") }
+        p.toks = toks
+        p.at = at
+        p.no_struct = s
+        p.no_dot_nl = d
+        p.no_else = el
+        p.depth = depth
+        return r
+    }
+
+    func primary() -> usize {
+        t := p.cur()
+        pos := t.pos
+        text := t.text
+        match t.kind {
+            .int then {
+                e := Expr { kind: ExprKind::int, pos: pos, iv: t.ival, s: text, .. }
+                p.step()
+                return p.ast.add_expr(e)
+            }
+            .float then { p.step(); return p.ast.add_expr(Expr { kind: ExprKind::float, pos: pos, s: text, .. }) }
+            .text then { p.step(); return p.string_expr(text, pos) }
+            .raw_text then { p.step(); return p.ast.add_expr(Expr { kind: ExprKind::text, pos: pos, s: text, .. }) }
+            .char then {
+                s := p.decode(text, pos)
+                p.step()
+                return p.ast.add_expr(Expr { kind: ExprKind::char, pos: pos, iv: first_char(s) as u64, .. })
+            }
+            .end then { p.fail("unexpected end of file"); return 0 }
+            .op then { return p.primary_op() }
+            .ident then { return p.primary_word(text) }
+        }
+        return 0
+    }
+    func primary_op() -> usize {
+        if p.op("$") {                                         // $(x) is "$(x)"
+            mut e := p.new_expr(ExprKind::interp)
+            p.step(2)
+            s := p.no_struct
+            p.no_struct = false
+            e.args.push_back(p.part())
+            p.no_struct = s
+            p.need(")")
+            return p.ast.add_expr(e)
+        }
+        if p.op("(") {
+            p.step()
+            s := p.no_struct
+            d := p.no_dot_nl
+            p.no_struct = false
+            p.no_dot_nl = false
+            el := p.no_else
+            p.no_else = false
+            e := p.parse_expr()
+            p.need(")")
+            p.no_struct = s
+            p.no_dot_nl = d
+            p.no_else = el
+            return e
+        }
+        if p.op("{") { return p.block_expr() }
+        if p.op("[") && p.peek(1).op("]") {                    // []T { data: p, len: n }
+            ty := p.parse_type()
+            e := p.new_expr(ExprKind::struct_lit)
+            if !p.op("{") { p.fail("expected '{' after slice type") }
+            return p.struct_lit(e, ty)
+        }
+        if p.op("[") {
+            mut e := p.new_expr(ExprKind::array_lit)
+            p.step()
+            s := p.no_struct
+            p.no_struct = false
+            for p.until("]") { e.args.push_back(p.parse_expr()); if !p.eat(",") { break } }
+            p.no_struct = s
+            p.need("]")
+            return p.ast.add_expr(e)
+        }
+        if p.op(".") && p.peek(1).kind == Tk::ident {          // enum shorthand `.name`
+            mut e := p.new_expr(ExprKind::field)
+            p.step()
+            e.s = p.ident()
+            return p.ast.add_expr(e)
+        }
+        p.fail("unexpected token in expression")
+        return 0
+    }
+    // Display + Hash
+    func trait_names() -> Vector[Text] {
+        mut v: Vector[Text]
+        for !p.failed {
+            tr := p.ast.ty(p.parse_type())
+            if tr.kind != TypeKind::named { p.fail("expected a trait name") }
+            v.push_back(tr.name)
+            if !p.eat("+") { break }
+        }
+        return v
+    }
+    func primary_word(w: Text) -> usize {
+        if w == "true" || w == "false" {
+            mut e := p.new_expr(ExprKind::boolean)
+            e.bv = w == "true"
+            p.step()
+            return p.ast.add_expr(e)
+        }
+        if w == "none" { e := p.new_expr(ExprKind::nothing); p.step(); return p.ast.add_expr(e) }
+        if w == "if" { return p.if_expr(false) }
+        if w == "match" { return p.match_expr(false) }
+        if w == "return" {
+            mut e := p.new_expr(ExprKind::return_value)
+            p.step()
+            if !p.cur().nl && !p.op("}") && !p.op(";") && !p.op(",") && !p.op(")") { e.a = p.parse_expr() }
+            return p.ast.add_expr(e)
+        }
+        if w == "const" && p.peek(1).id("match") { p.step(); return p.match_expr(true) }
+        if w == "const" && p.peek(1).id("if") { p.step(); return p.if_expr(true) }
+        if w == "for" {
+            mut e := p.new_expr(ExprKind::for_loop)
+            e.loop = p.parse_for()
+            return p.ast.add_expr(e)
+        }
+        if w == "unsafe" && p.peek(1).op("{") {
+            p.step()
+            mut e := p.new_expr(ExprKind::block)
+            e.is_unsafe = true
+            e.block = p.parse_block()
+            return p.ast.add_expr(e)
+        }
+        // compile-time questions about a type; __IMPLEMENTS(T, Display + Hash), __HAS(T, "method")
+        if w == "sizeof" || (p.peek(1).op("(") && is_one_of(w, ["__KIND", "__SIGNED", "__BITS", "__HAS_DROP", "__SENDABLE", "__COPYABLE", "__IMPLEMENTS", "__HAS"])) {
+            mut e := p.new_expr(ExprKind::size_of)
+            if w != "sizeof" { e.s = w }
+            p.step()
+            p.need("(")
+            e.ty = p.parse_type()
+            if w == "__IMPLEMENTS" { p.need(","); e.path = p.trait_names() }
+            if w == "__HAS" {
+                p.need(",")
+                if p.cur().kind != Tk::text { p.fail("expected the method name as a string, e.g. __HAS(T, \"as_str\")") }
+                e.path = one_name(p.decode(p.cur().text, p.cur().pos))
+                p.step()
+            }
+            p.need(")")
+            return p.ast.add_expr(e)
+        }
+        if w == "__COMPILE_STOP" && p.peek(1).op("(") {
+            mut e := p.new_expr(ExprKind::stop)
+            p.step(2)
+            e.a = p.parse_expr()
+            p.need(")")
+            return p.ast.add_expr(e)
+        }
+        if w == "typeof" {
+            mut e := p.new_expr(ExprKind::type_of)
+            p.step()
+            p.need("(")
+            e.a = p.parse_expr()
+            p.need(")")
+            return p.ast.add_expr(e)
+        }
+        if w == "default" && !p.peek(1).op("(") { e := p.ident_expr("default"); p.step(); return e }
+        return p.path_expr()
+    }
+    // a name or path, possibly with type arguments: a::b, Vector[i32]::new, Point { x: 1 }
+    func path_expr() -> usize {
+        mut e := p.new_expr(ExprKind::ident)
+        mut path := one_name(p.ident())
+        mut last := path.as_slice()[0]
+        for !p.failed {
+            if p.op("[") && !p.cur().nl && p.takes_type_args(last) && !(path.len() == 1 && last != "str" && is_prim(last)) {
+                p.step()
+                mut ty := p.new_type(TypeKind::named)
+                ty.name = join_path(&path)
+                ty.args = p.type_args()
+                if last == "ptr" { ty.kind = TypeKind::pointer; if ty.args.len() > 0 { ty.inner = ty.args.as_slice()[0] } }
+                t := p.ast.add_type(ty)
+                e.ty = t
+                if p.op("::") && p.peek(1).kind == Tk::ident { p.step(); last = p.ident(); path.push_back(last); continue }
+                if p.op("{") && !p.no_struct { return p.struct_lit(e, t) }
+                e.kind = ExprKind::type_value
+                return p.ast.add_expr(e)
+            }
+            if p.op("::") && p.peek(1).kind == Tk::ident { p.step(); last = p.ident(); path.push_back(last); continue }
+            if p.op("::") && p.peek(1).op("!!") && p.peek(2).kind == Tk::ident {       // core::errors::!!Error(...)
+                p.step(2)
+                mut u := p.new_expr(ExprKind::unary)
+                u.s = "!!"
+                mut inner := p.new_expr(ExprKind::ident)
+                inner.s = p.ident()
+                inner.path = one_name(inner.s)
+                u.a = p.postfix(p.ast.add_expr(inner))
+                return p.ast.add_expr(u)
+            }
+            break
+        }
+        e.s = join_path(&path)
+        e.path = path
+        // `Name { field: value }`; ALL-CAPS C names (RECT, WNDCLASSEXW) only with at least one `field:`
+        if p.op("{") && !p.no_struct && !p.cur().nl && p.looks_like_struct_lit() {
+            caps := last.len > 0 && is_upper(last.data[0])
+            if is_pascal(last) || (last.len <= 2 && caps) || (caps && !p.peek(1).op("}")) {
+                mut t := e.ty
+                if t == 0 { mut n := p.new_type(TypeKind::named); n.name = e.s; t = p.ast.add_type(n) }
+                return p.struct_lit(e, t)
+            }
+        }
+        return p.ast.add_expr(e)
+    }
+    func takes_type_args(last: Text) -> bool {
+        return is_pascal(last) || last == "ptr" || last.starts_with("__") ||
+            (last == "str" && p.peek(1).kind == Tk::ident && (p.peek(2).op("]") || p.peek(2).op("::")))
+    }
+    func looks_like_struct_lit() -> bool {                     // `{` followed by `}` or [`.`] ident (':'|'=')
+        if p.peek(1).op("}") || p.peek(1).op("..") { return true }
+        q: usize = if p.peek(1).op(".") then 2 else 1
+        return p.peek(q).kind == Tk::ident && (p.peek(q + 1).op(":") || p.peek(q + 1).op("="))
+    }
+    func struct_lit(start: Expr, ty: usize) -> usize {
+        mut e := start
+        e.kind = ExprKind::struct_lit
+        e.ty = ty
+        p.need("{")
+        s := p.no_struct
+        d := p.no_dot_nl
+        p.no_struct = false
+        p.no_dot_nl = false
+        el := p.no_else
+        p.no_else = false
+        for p.until("}") {
+            if p.id("const") && p.peek(1).id("for") { e.ct_for = p.field_generator(); p.skip_semis(); p.eat(","); continue }
+            if p.eat("..") {
+                e.rest_zero = true
+                p.skip_semis(); p.eat(","); p.skip_semis()
+                if !p.op("}") { p.fail("`..` must be the last thing in a struct literal (it zeroes the fields not given)") }
+                continue
+            }
+            p.eat(".")
+            e.name_pos.push_back(p.cur().pos)
+            e.names.push_back(p.ident())
+            if !p.eat(":") && !p.eat("=") { p.fail("expected ':' in struct literal") }
+            e.args.push_back(p.parse_expr())
+            p.separator()
+        }
+        p.need("}")
+        p.no_struct = s
+        p.no_dot_nl = d
+        p.no_else = el
+        return p.ast.add_expr(e)
+    }
+
+    func if_expr(is_const: bool) -> usize {
+        mut e := p.new_expr(ExprKind::if_else)
+        p.need_id("if")
+        e.is_const = p.eat_id("const") || is_const
+        s := p.no_struct
+        p.no_struct = true
+        e.a = p.condition()
+        p.no_struct = s
+        if p.eat_id("then") {
+            d := p.no_dot_nl
+            el := p.no_else
+            p.no_else = true
+            e.b = p.parse_expr()
+            p.no_dot_nl = d
+            p.no_else = el
+            p.need_id("else")
+            e.c = p.parse_expr()
+        } else {
+            e.b = p.block_expr()
+            if p.eat_id("else") { e.c = if p.id("if") then p.if_expr(false) else p.block_expr() }
+        }
+        return p.ast.add_expr(e)
+    }
+    func match_expr(is_const: bool) -> usize {
+        mut e := p.new_expr(ExprKind::match_on)
+        e.is_const = is_const
+        p.need_id("match")
+        s := p.no_struct
+        p.no_struct = true
+        e.a = p.parse_expr()
+        p.no_struct = s
+        p.need("{")
+        for p.until("}") {
+            mut arm := Arm { pos: p.cur().pos, .. }
+            p.no_struct = true
+            if p.eat_id("default") { arm.is_default = true }
+            else {
+                for !p.failed { arm.pats.push_back(p.pattern()); if !p.eat(",") { break } }
+                if p.eat_id("if") { arm.guard = p.parse_expr() }
+            }
+            p.no_struct = s
+            if p.eat_id("then") {
+                d := p.no_dot_nl
+                p.no_dot_nl = true
+                arm.body = p.parse_expr()
+                p.no_dot_nl = d
+            } else if p.op("{") { arm.block = p.parse_block() }
+            else { p.fail("expected 'then' or '{' in match arm") }
+            e.arms.push_back(arm)
+            p.skip_semis()
+            p.eat(",")
+        }
+        p.need("}")
+        return p.ast.add_expr(e)
+    }
+    func pattern() -> usize {
+        d := p.no_dot_nl
+        p.no_dot_nl = true
+        r := p.pattern_inner()
+        p.no_dot_nl = d
+        return r
+    }
+    func pattern_inner() -> usize {
+        if p.op("!!") && p.peek(1).kind == Tk::ident && !p.peek(2).op("::") && !p.peek(2).op("(") {      // `!!err then ...`
+            mut u := p.new_expr(ExprKind::unary)
+            u.s = "!!"
+            p.step()
+            u.a = p.ident_expr(p.cur().text)
+            p.step()
+            return p.ast.add_expr(u)
+        }
+        l := p.binary_expr(ADD_LEVEL)
+        if p.op("..") || p.op("..=") {                          // 1..5
+            mut r := p.new_expr(ExprKind::range)
+            r.s = p.cur().text
+            p.step()
+            r.a = l
+            r.b = p.binary_expr(ADD_LEVEL)
+            return p.ast.add_expr(r)
+        }
+        return l
+    }
+
+    // ---------- statements
+    func parse_block() -> usize {
+        p.enter()
+        mut b := Block { pos: p.cur().pos, .. }
+        p.need("{")
+        s := p.no_struct
+        d := p.no_dot_nl
+        p.no_struct = false
+        p.no_dot_nl = false
+        el := p.no_else
+        p.no_else = false
+        p.skip_semis()
+        for p.until("}") {
+            if p.at_end() { p.fail("unterminated block"); break }
+            b.stmts.push_back(p.parse_stmt())
+            p.skip_semis()
+        }
+        p.need("}")
+        p.no_struct = s
+        p.no_dot_nl = d
+        p.no_else = el
+        p.depth -= 1
+        return p.ast.add_block(b)
+    }
+    func at_let() -> bool {
+        q: usize = if p.id("mut") then 1 else 0
+        return p.peek(q).kind == Tk::ident && (p.peek(q + 1).op(":=") || p.peek(q + 1).op(":"))
+    }
+    func parse_let() -> usize {
+        mut s := p.new_stmt(StmtKind::let)
+        if p.eat_id("mut") { s.is_mut = true }
+        s.name = p.ident()
+        if p.eat(":") {
+            s.ty = p.parse_type()
+            if !p.eat(":=") && !p.eat("=") { return p.ast.add_stmt(s) }          // `x: T` = zero-initialised
+        } else { p.need(":=") }
+        s.e = p.parse_expr()
+        return p.ast.add_stmt(s)
+    }
+    // let / assignment / expression
+    func simple_stmt() -> usize {
+        if p.at_let() { return p.parse_let() }
+        pos := p.cur().pos
+        e := p.parse_expr()
+        if (p.op("++") || p.op("--")) && !p.cur().nl {
+            mut s := Stmt { kind: StmtKind::assign, pos: pos, op: if p.op("++") then "+=" else "-=", e: e, .. }
+            p.step()
+            s.e2 = p.ast.add_expr(Expr { kind: ExprKind::int, pos: p.cur().pos, iv: 1, s: "1", .. })
+            return p.ast.add_stmt(s)
+        }
+        t := p.cur()
+        if t.kind == Tk::op && !t.nl && is_one_of(t.text, ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "+%=", "-%=", "*%="]) {
+            mut s := Stmt { kind: StmtKind::assign, pos: pos, op: t.text, e: e, .. }
+            p.step()
+            s.e2 = p.parse_expr()
+            return p.ast.add_stmt(s)
+        }
+        return p.ast.add_stmt(Stmt { kind: StmtKind::expr, pos: pos, e: e, .. })
+    }
+    func parse_stmt() -> usize {
+        if p.op("{") {
+            mut s := p.new_stmt(StmtKind::block)
+            s.body = p.parse_block()
+            return p.ast.add_stmt(s)
+        }
+        if !p.at_ident() { return p.simple_stmt() }
+        w := p.cur().text
+        if w == "atomic" && p.peek(1).kind == Tk::ident { p.fail("a local variable belongs to one thread: 'atomic' is for global variables and the fields of structs"); return 0 }
+        if w == "return" { return p.return_stmt() }
+        if w == "break" { s := p.new_stmt(StmtKind::leave); p.step(); return p.ast.add_stmt(s) }
+        if w == "continue" { s := p.new_stmt(StmtKind::next); p.step(); return p.ast.add_stmt(s) }
+        if w == "if" { return p.if_stmt(StmtKind::if_else) }
+        if w == "for" { return p.parse_for() }
+        if w == "unsafe" && p.peek(1).op("{") {
+            p.step()
+            mut s := p.new_stmt(StmtKind::block)
+            s.is_unsafe = true
+            s.body = p.parse_block()
+            return p.ast.add_stmt(s)
+        }
+        if w != "const" || p.peek(1).id("match") { return p.simple_stmt() }
+        if p.peek(1).id("if") { p.step(); return p.if_stmt(StmtKind::const_if) }
+        if p.peek(1).id("for") {                                // const for i := 0; i < N { ... }   /   const for i := 0; type T in Ts { ... }
+            mut s := p.new_stmt(StmtKind::const_for)
+            mut c := CtFor { pos: p.cur().pos, .. }
+            p.step(2)
+            p.ct_header(&c)
+            s.ct_for = p.ast.add_ct_for(c)
+            s.body = p.parse_block()
+            return p.ast.add_stmt(s)
+        }
+        p.step()                                                // a local const: an immutable variable
+        mut s := p.new_stmt(StmtKind::let)
+        s.name = p.ident()
+        if p.eat(":") { s.ty = p.parse_type(); if !p.eat(":=") && !p.eat("=") { p.fail("expected ':=' or '='") } }
+        else { p.need(":=") }
+        s.e = p.parse_expr()
+        return p.ast.add_stmt(s)
+    }
+    func return_stmt() -> usize {
+        mut s := p.new_stmt(StmtKind::give_back)
+        p.step()
+        if p.cur().nl || p.op("}") || p.op(";") { return p.ast.add_stmt(s) }
+        if !p.at_let() { s.e = p.parse_expr(); return p.ast.add_stmt(s) }
+        l := p.parse_let()                                      // return name: T := value   (declares and returns)
+        mut outer := p.new_stmt(StmtKind::block)
+        s.e = p.ident_expr(p.ast.st(l).name)
+        mut b: Block
+        b.stmts.push_back(l)
+        b.stmts.push_back(p.ast.add_stmt(s))
+        outer.body = p.ast.add_block(b)
+        return p.ast.add_stmt(outer)
+    }
+    // `T: Display + Hash` (a trait test) or an expression
+    func condition() -> usize {
+        mut k: usize = 0                                        // also m::Type: m::Trait
+        for k < 32 && p.peek(k).kind == Tk::ident && p.peek(k + 1).op("::") { k += 2 }
+        if p.peek(k).kind == Tk::ident && p.peek(k + 1).op(":") && p.peek(k + 2).kind == Tk::ident {
+            mut e := p.new_expr(ExprKind::size_of)
+            e.s = "__IMPLEMENTS"
+            e.ty = p.parse_type()
+            p.need(":")
+            e.path = p.trait_names()
+            return p.ast.add_expr(e)
+        }
+        return p.parse_expr()
+    }
+    func one_expr_block() -> usize {
+        mut es := p.new_stmt(StmtKind::expr)
+        es.e = p.parse_expr()
+        mut b: Block
+        b.stmts.push_back(p.ast.add_stmt(es))
+        return p.ast.add_block(b)
+    }
+    func if_stmt(kind: StmtKind) -> usize {
+        mut s := p.new_stmt(kind)
+        p.need_id("if")
+        old := p.no_struct
+        p.no_struct = true
+        s.e = p.condition()
+        p.no_struct = old
+        if p.eat_id("then") {
+            s.body = p.one_expr_block()
+            if p.eat_id("else") { s.else_body = p.one_expr_block() }
+            return p.ast.add_stmt(s)
+        }
+        s.body = p.parse_block()
+        if p.eat_id("else") {
+            if p.id("if") { s.else_if = p.if_stmt(kind) }
+            else if p.id("const") && p.peek(1).id("if") { p.step(); s.else_if = p.if_stmt(kind) }
+            else { s.else_body = p.parse_block() }
+        }
+        return p.ast.add_stmt(s)
+    }
+    func parse_for() -> usize {
+        pos := p.cur().pos
+        p.need_id("for")
+        old := p.no_struct
+        p.no_struct = true
+        mut s := Stmt { kind: StmtKind::while_loop, pos: pos, .. }
+        if p.op("{") { }
+        else if p.at_let() {                                    // for init; cond; step { }
+            s.kind = StmtKind::for_c
+            s.init = p.parse_let()
+            *mut p.ast.stmts.at(s.init).is_mut = true
+            if !p.eat(",") { p.need(";") }
+            if !p.op(";") && !p.op(",") { s.e = p.parse_expr() }
+            if !p.eat(",") { p.need(";") }
+            if !p.op("{") { s.step = p.simple_stmt() }
+        } else if p.at_ident() && (p.peek(1).id("in") || (p.peek(1).op(",") && p.peek(2).kind == Tk::ident && p.peek(3).id("in"))) {
+            s.kind = StmtKind::for_in
+            s.name = p.ident()
+            if p.eat(",") { s.name2 = p.ident() }
+            p.need_id("in")
+            s.e = p.parse_expr()
+        } else { s.e = p.parse_expr() }
+        p.no_struct = old
+        s.body = p.parse_block()
+        return p.ast.add_stmt(s)
+    }
+
+    // ---------- declarations
+    func parse_func(m: &Mods) -> usize {
+        mut f := FuncDecl { pos: p.cur().pos, module_name: p.module_name, .. }
+        p.need_id("func")
+        f.name = if p.at_ident() then p.ident() else "__call"      // `func () -> T`: the call operator of the receiver
+        if p.op("[") { f.generics = p.generic_params() }
+        p.need("(")
+        for p.until(")") {
+            if p.at_ident() && p.peek(1).op(",") && !p.peek(2).op(")") {           // `l, r: f128, f128`
+                save := p.at
+                mut names: Vector[Text]
+                for p.at_ident() && p.peek(1).op(",") { names.push_back(p.ident()); p.step(); p.eat_id("mut") }
+                if p.at_ident() && p.peek(1).op(":") {
+                    names.push_back(p.ident())
+                    p.step()
+                    for i, n in names.as_slice() {
+                        f.params.push_back(Param { name: n, ty: p.parse_type(), .. })
+                        if i + 1 < names.len() { p.need(",") }
+                    }
+                    if !p.eat(",") { break }
+                    continue
+                }
+                p.at = save
+            }
+            mut q: Param
+            q.is_mut = p.eat_id("mut")
+            q.name = p.ident()
+            p.need(":")
+            q.ty = p.parse_type()
+            q.variadic = p.eat("...")
+            if p.eat("=") { q.default_value = p.parse_expr() }
+            f.params.push_back(q)
+            if !p.eat(",") { break }
+        }
+        p.need(")")
+        if p.eat("->") {
+            f.ret = p.parse_type()
+            if p.id("as") && p.peek(1).id("exposed") { p.step(2) }                 // `-> #Internal as exposed`
+            for p.eat(",") { f.ret_more.push_back(p.more_result()) }
+        }
+        f.is_pub = m.is_pub
+        f.is_unsafe = m.is_unsafe || m.is_guarded || p.unsafe_depth > 0
+        f.is_guarded = m.is_guarded
+        if m.is_guarded && p.recv.active && f.name == "drop" { p.fail("drop() cannot be __UNSAFE: it runs by itself, also in safe code") }
+        f.is_abi = m.is_abi
+        f.is_llvm_abi = m.is_llvm
+        f.is_const = m.is_const
+        f.is_format = m.is_format
+        f.is_extern = m.is_extern
+        f.cc = m.cc
+        f.import_lib = m.lib
+        if p.recv.active {
+            f.has_receiver = true
+            f.recv_static = p.recv.is_static
+            f.recv_mut = p.recv.is_mut
+            f.recv_ref = p.recv.by_ref
+            f.recv_name = p.recv.name
+            f.recv_type = p.recv.ty
+        }
+        if p.op("{") {
+            if p.peek(1).kind == Tk::text && p.peek(2).op("=>") {                  // { "LLVM" => { ... } }: raw IR
+                p.step()
+                f.raw_lang = p.decode(p.cur().text, p.cur().pos)
+                p.step()
+                p.need("=>"); p.need("{")
+                f.raw_items = p.parse_raw_items()
+                p.need("}"); p.need("}")
+            } else { f.body = p.parse_block() }
+        } else if p.cur().nl || p.at_end() || p.op("}") { f.is_extern = true }     // a prototype only
+        else { p.fail("expected function body") }
+        return p.ast.add_func(f)
+    }
+    // the types after the first `,` of a result: !!E, ?void(!!E)
+    func more_result() -> usize {
+        if p.op("?") && p.peek(1).id("void") && p.peek(2).op("(") {               // an error the caller does not have to handle
+            p.step(3)
+            x := p.parse_type()
+            p.need(")")
+            if p.ast.ty(x).kind != TypeKind::error { p.fail("'?void(...)' must contain an error type such as !!str") }
+            *mut p.ast.types.at(x).soft = true
+            return x
+        }
+        if p.eat("?") { return p.wrap_type(TypeKind::opt) }
+        return p.parse_type()
+    }
+    func parse_raw_items() -> Vector[usize] {
+        mut v: Vector[usize]
+        for p.until("}") {
+            mut it: RawItem
+            if p.id("const") && p.peek(1).id("if") {
+                p.step(2)
+                it.is_if = true
+                s := p.no_struct
+                p.no_struct = true
+                it.cond = p.parse_expr()
+                p.no_struct = s
+                p.need("{"); it.then_items = p.parse_raw_items(); p.need("}")
+                if p.id("const") && p.peek(1).id("else") { p.step(2); p.need("{"); it.else_items = p.parse_raw_items(); p.need("}") }
+            } else if p.cur().kind == Tk::raw_text || p.cur().kind == Tk::text {
+                t := p.cur()
+                it.text = if t.kind == Tk::text then p.decode(t.text, t.pos) else t.text
+                p.step()
+                if p.op("(") && !p.cur().nl { p.step(); mut names: Vector[Text]; it.args = p.call_args(&names) }
+            } else { p.fail("expected raw IR string") }
+            v.push_back(p.ast.add_raw(it))
+        }
+        return v
+    }
+    func parse_items(out: &Vector[usize]) {                    // up to '}'
+        for p.until("}") {
+            if p.at_end() { p.fail("unterminated block"); return }
+            p.parse_item(out)
+            p.skip_semis()
+        }
+    }
+    func skip_brackets() { if p.op("[") { for !p.op("]") && !p.at_end() { p.step() }; p.need("]") } }
+
+    func parse_item(out: &Vector[usize]) {
+        mut m: Mods
+        pos := p.cur().pos
+        for !p.failed {
+            if p.eat_id("pub") || p.eat_id("public") { m.is_pub = true; continue }
+            if p.eat_id("exposed") { m.is_pub = false; continue }
+            if p.eat_id("__ABI") { m.is_abi = true; p.skip_brackets(); continue }
+            if p.eat_id("__LLVM") { m.is_llvm = true; continue }
+            if p.eat_id("__UNSAFE") { m.is_guarded = true; continue }
+            if p.eat_id("__FORMAT") { m.is_format = true; continue }
+            if p.eat_id("__STD_TYPE") { m.is_std_type = true; continue }
+            if p.eat_id("__PACK") {                             // __PACK[n] struct ...: C `#pragma pack(n)`
+                p.need("[")
+                if p.cur().kind != Tk::int { p.fail("expected the packing in bytes, e.g. __PACK[1]") }
+                n := p.cur().ival
+                p.step()
+                p.need("]")
+                if n != 1 && n != 2 && n != 4 && n != 8 && n != 16 { p.fail("__PACK takes 1, 2, 4, 8 or 16") }
+                m.pack = n as u32
+                continue
+            }
+            if p.id("atomic") && p.peek(1).kind == Tk::ident { p.step(); m.is_atomic = true; continue }
+            if p.eat_id("static") { continue }
+            if p.at_ident() && is_call_conv(p.cur().text) && !m.is_extern { m.cc = p.cur().text; p.step(); continue }
+            if p.eat_id("extern") {
+                m.is_extern = true
+                if p.cur().kind == Tk::text { m.lib = p.decode(p.cur().text, p.cur().pos); p.step() }
+                if p.at_ident() && is_call_conv(p.cur().text) { m.cc = p.cur().text; p.step() }
+                continue
+            }
+            if p.id("mut") && !p.peek(1).op(":") && !p.peek(1).op(":=") { m.is_mut = true; p.step(); continue }
+            if p.id("unsafe") {
+                p.step()
+                if p.op("{") || p.op("[") {
+                    p.skip_brackets()
+                    p.need("{")
+                    p.unsafe_depth += 1
+                    p.parse_items(out)
+                    p.unsafe_depth -= 1
+                    p.need("}")
+                    return
+                }
+                m.is_unsafe = true
+                continue
+            }
+            break
+        }
+        if !p.at_ident() { p.fail("expected declaration"); return }
+        w := p.cur().text
+        if m.is_guarded && w != "func" && w != "struct" && w != "union" && !(w == "const" && (p.peek(1).id("func") || p.peek(1).id("struct"))) { p.fail("__UNSAFE is for functions and structs"); return }
+        if w == "for" { p.step(); p.receiver_block(&m, out); return }
+        data := p.item_data(w, &m, pos)
+        if !p.failed { out.push_back(p.ast.add_item(Item { data: data, pos: pos })) }
+    }
+    func item_data(w: Text, m: &Mods, pos: u32) -> ItemData {
+        if m.is_atomic && !(p.peek(1).op(":") || p.peek(1).op(":=")) { p.fail("'atomic' is for global variables and the fields of structs"); return ItemData::Module(Vector[Text] { .. }) }
+        if m.is_atomic && !m.is_mut { p.fail("an atomic variable that never changes needs no 'atomic': write `atomic mut`"); return ItemData::Module(Vector[Text] { .. }) }
+        if w == "module" {
+            mut names: Vector[Text]
+            for true {                                          // module core::vector, vector
+                p.step()
+                at := p.cur().pos
+                next_item := p.id("func") || p.id("pub") || p.id("import") || p.id("module") || p.id("struct") || p.id("for") || p.id("const") || p.id("enum") || p.id("variant") || p.id("type")
+                if names.len() > 0 && (next_item || !p.at_ident()) { p.fail("expected another name of the module after ','"); break }
+                mut n := p.ident()
+                for p.eat("::") { n = "$(n)::$(p.ident())" }
+                if p.failed { break }
+                if has_text(&names, n) { p.fail_at(at, "the module already has the name '$(n)'", "remove one of them"); break }
+                names.push_back(n)
+                if !p.cur().op(",") { break }
+            }
+            if !p.failed { p.module_name = names.as_slice()[0] }
+            return ItemData::Module(names)
+        }
+        if w == "import" {
+            p.step()
+            if p.cur().kind == Tk::text {                       // a path (pattern)
+                n := p.decode(p.cur().text, p.cur().pos)
+                p.step()
+                return ItemData::Import(Import { name: n, is_path: true })
+            }
+            mut n := p.ident()
+            for p.eat("::") || p.eat(".") { n = "$(n)::$(p.ident())" }
+            return ItemData::Import(Import { name: n, is_path: false })
+        }
+        if w == "func" { return ItemData::Func(p.parse_func(m)) }
+        if w == "struct" && p.peek(1).id("func") { p.step(); return ItemData::Func(p.parse_func(m)) }
+        if w == "struct" && p.peek(1).op("!!") && p.peek(2).id("func") {          // struct !!func Error[...]  (the error constructor)
+            p.step(2)
+            f := p.parse_func(m)
+            *mut p.ast.funcs.at(f).is_err_ctor = true
+            return ItemData::Func(f)
+        }
+        if w == "struct" || w == "union" { return ItemData::Struct(p.ast.structs.push(p.struct_decl(m, pos))) }
+        if w == "const" { return p.const_item(m, pos) }
+        if w == "enum" {
+            p.step()
+            mut e := EnumDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, name: p.ident(), .. }
+            p.need("{")
+            p.skip_semis()
+            for p.until("}") {
+                mut v := EnumMember { pos: p.cur().pos, name: p.ident(), .. }
+                if p.eat("=") { v.value = p.parse_expr() }
+                e.members.push_back(v)
+                p.separator()
+            }
+            p.need("}")
+            return ItemData::Enum(p.ast.enums.push(e))
+        }
+        if w == "variant" {
+            p.step()
+            p.skip_layout()
+            mut v := VariantDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, name: p.ident(), .. }
+            if p.op("[") { v.generics = p.generic_params() }
+            p.need("{")
+            p.skip_semis()
+            for p.until("}") {
+                mut c: VariantCase
+                c.is_error = p.eat("!!")
+                c.pos = p.cur().pos
+                c.name = p.ident()
+                if p.eat("(") {
+                    for p.until(")") { c.payload.push_back(p.parse_type()); if !p.eat(",") { break } }
+                    p.need(")")
+                }
+                v.cases.push_back(c)
+                p.separator()
+            }
+            p.need("}")
+            return ItemData::Variant(p.ast.variants.push(v))
+        }
+        if w == "type" {
+            p.step()
+            mut a := TypeAlias { pos: pos, module_name: p.module_name, is_pub: m.is_pub, name: p.ident(), .. }
+            if p.op("[") { a.generics = p.generic_params() }
+            p.need("=")
+            a.target = p.parse_type()
+            for p.eat(",") { a.more.push_back(p.more_result()) }                   // type Result[T, !!E] = T, !!E
+            return ItemData::Alias(p.ast.aliases.push(a))
+        }
+        if w == "__COMPILE_STOP" && p.peek(1).op("(") {
+            p.step(2)
+            msg := p.parse_expr()
+            p.need(")")
+            return ItemData::Stop(msg)
+        }
+        if p.peek(1).op(":") || p.peek(1).op(":=") {             // a global variable:  name: Type := value
+            mut c := ConstDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, is_var: true, is_mut: m.is_mut, is_atomic: m.is_atomic, name: p.ident(), .. }
+            if p.eat(":") { c.ty = p.parse_type() }
+            if p.eat(":=") || p.eat("=") { c.value = p.parse_expr() }
+            else if c.ty == 0 { p.fail("expected ':='") }
+            return ItemData::Const(p.ast.consts.push(c))
+        }
+        p.fail("expected a declaration (func, struct, enum, variant, type, const, for, import, module) at top level")
+        nothing: Vector[Text]
+        return ItemData::Module(nothing)
+    }
+    func const_item(m: &Mods, pos: u32) -> ItemData {
+        p.step()
+        mut cm := *m
+        if p.id("func") { cm.is_const = true; return ItemData::Func(p.parse_func(&cm)) }
+        if p.eat_id("if") {
+            mut b: Branches
+            s := p.no_struct
+            p.no_struct = true
+            b.cond = p.condition()
+            p.no_struct = s
+            p.need("{"); p.parse_items(&b.then_items); p.need("}")
+            if p.id("const") && p.peek(1).id("else") { p.step(2); p.need("{"); p.parse_items(&b.else_items); p.need("}") }
+            return ItemData::ConstIf(b)
+        }
+        if p.id("struct") {
+            cm.is_const = true
+            if p.peek(1).id("func") { p.step(); return ItemData::Func(p.parse_func(&cm)) }
+            return ItemData::Struct(p.ast.structs.push(p.struct_decl(&cm, pos)))
+        }
+        mut c := ConstDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, name: p.ident(), .. }
+        if p.eat(":") { c.ty = p.parse_type() }
+        if !p.eat(":=") && !p.eat("=") { p.fail("expected ':=' in const") }
+        c.value = p.parse_expr()
+        return ItemData::Const(p.ast.consts.push(c))
+    }
+    func skip_layout() { if p.op("[") && p.peek(1).kind == Tk::text { p.step(3) } }          // ["C"]
+
+    func struct_decl(m: &Mods, pos: u32) -> StructDecl {
+        mut s := StructDecl { pos: pos, module_name: p.module_name, is_union: p.id("union"), is_abi: m.is_abi, is_std_type: m.is_std_type, is_guarded: m.is_guarded, is_pub: m.is_pub, pack: m.pack, .. }
+        p.step()
+        p.skip_layout()
+        s.name = p.ident()
+        if p.op("[") { s.generics = p.generic_params() }
+        p.need("{")
+        p.skip_semis()
+        mut all_mut := false
+        mut all_pub := false
+        for p.until("}") {
+            // labels for the fields that follow:  pub:  exposed mut:  mut:
+            save := p.at
+            mut lm := false
+            mut lp := true
+            for p.id("pub") || p.id("public") || p.id("exposed") || p.id("mut") {
+                if p.id("mut") { lm = true } else { lp = !p.id("exposed") }
+                p.step()
+            }
+            if p.op(":") && p.at > save { p.step(); all_mut = lm; all_pub = lp; p.skip_semis(); continue }
+            p.at = save
+            if p.id("const") && p.peek(1).id("for") { s.ct_fors.push_back(p.field_generator()); p.skip_semis(); continue }
+            if p.at_nested(true) { s.fields.push_back(p.nested_union(s.name, s.pack, all_mut, all_pub)); p.separator(); continue }
+            mut f := FieldDecl { is_mut: all_mut, is_pub: all_pub, .. }
+            for p.id("pub") || p.id("public") || p.id("exposed") || p.id("mut") || (p.id("atomic") && p.peek(1).kind == Tk::ident) {
+                if p.id("mut") { f.is_mut = true } else if p.id("atomic") { f.is_atomic = true } else { f.is_pub = !p.id("exposed") }
+                p.step()
+            }
+            f.pos = p.cur().pos
+            f.name = p.ident()
+            p.need(":")
+            f.ty = p.parse_type()
+            if p.eat("=") { f.default_value = p.parse_expr() }
+            s.fields.push_back(f)
+            p.separator()
+        }
+        p.need("}")
+        return s
+    }
+    func add_extra(d: StructDecl, pos: u32) { if !p.failed { p.extra.push_back(p.ast.add_item(Item { data: ItemData::Struct(p.ast.structs.push(d)), pos: pos })) } }
+    func at_nested(outer: bool) -> bool {
+        return (p.id("variant") || p.id("union") || p.id("struct")) && (p.peek(1).op("[") || (p.peek(1).kind == Tk::ident && (!outer || p.peek(2).op("{"))))
+    }
+    // a nested C union / struct member:  variant["C"] NAME { struct["C"] INNER { ... }, pointer: PVOID }
+    func nested_union(owner: Text, pack: u32, is_mut: bool, is_pub: bool) -> FieldDecl {
+        is_union := !p.id("struct")
+        p.step()
+        p.skip_layout()
+        mut s := StructDecl { pos: p.cur().pos, module_name: p.module_name, is_union: is_union, pack: pack, .. }
+        name := p.ident()
+        s.name = "$(owner).$(name)"
+        p.need("{")
+        p.skip_semis()
+        for p.until("}") {
+            if p.at_nested(false) { s.fields.push_back(p.nested_union(s.name, pack, true, true)) }
+            else {
+                mut f := FieldDecl { is_mut: true, is_pub: true, name: p.ident(), .. }
+                p.need(":")
+                f.ty = p.parse_type()
+                s.fields.push_back(f)
+            }
+            p.separator()
+        }
+        p.need("}")
+        ty := p.ast.add_type(TypeExpr { kind: TypeKind::named, name: s.name, .. })
+        p.add_extra(s, 0)
+        return FieldDecl { is_mut: is_mut, is_pub: is_pub, name: name, ty: ty, .. }
+    }
+
+    // <idx> := <start>; (type <T> in <Pack> | <cond>)
+    func ct_header(c: &CtFor) {
+        *mut c.idx = p.ident()
+        p.need(":=")
+        *mut c.start = p.parse_expr()
+        p.need(";")
+        s := p.no_struct
+        p.no_struct = true
+        if p.eat_id("type") { *mut c.ty_var = p.ident(); p.need_id("in"); *mut c.pack = p.ident() }
+        else { *mut c.cond = p.parse_expr() }
+        p.no_struct = s
+    }
+    // const for ... { <T> { .__name: <str>, .__data: <expr> } [idx++] }
+    func field_generator() -> usize {
+        mut c := CtFor { pos: p.cur().pos, .. }
+        p.step(2)
+        p.ct_header(&c)
+        p.need("{")
+        p.skip_semis()
+        c.field_type = p.parse_type()
+        p.need("{")
+        p.skip_semis()
+        for p.until("}") {
+            p.eat(".")
+            k := p.ident()
+            p.need(":")
+            s := p.no_struct
+            p.no_struct = false
+            v := p.parse_expr()
+            p.no_struct = s
+            if k == "__name" { c.name_tmpl = v } else if k == "__data" { c.value = v }
+            else { p.fail("expected '.__name' or '.__data' in a const-for field generator") }
+            p.separator()
+        }
+        p.need("}")
+        p.skip_semis()
+        if p.id(c.idx) && (p.peek(1).op("++") || p.peek(1).op("+=")) {
+            p.step()
+            if p.eat("+=") { p.parse_expr() } else { p.step() }
+            p.skip_semis()
+        }
+        p.need("}")
+        if c.name_tmpl == 0 { p.fail("const-for field generator needs a '.__name'") }
+        return p.ast.add_ct_for(c)
+    }
+
+    // `for Name => {` / `for static Name => {` whose functions all lack a body
+    func at_trait(is_static: bool) -> bool {
+        if !p.at_ident() || !(p.peek(1).op("=>") || p.peek(1).op("{")) { return false }
+        if !is_static { return true }                           // `for Name => {`: always a trait (impls bind `x: T`)
+        mut q: usize = if p.peek(1).op("=>") then 3 else 2      // past `{`
+        mut funcs := 0
+        for p.at + q < p.toks.len() {
+            t := p.peek(q)
+            if t.op("{") { return false }                       // a function body: an impl block
+            if t.op("}") { break }
+            if t.id("func") { funcs += 1 }
+            if t.id("extern") || t.id("__ABI") { return false }
+            q += 1
+        }
+        return funcs > 0
+    }
+    func trait_block(m: &Mods, is_static: bool) -> TraitDecl {
+        mut tr := TraitDecl { pos: p.cur().pos, module_name: p.module_name, is_pub: m.is_pub, name: p.ident(), .. }
+        p.eat("=>")
+        p.need("{")
+        p.skip_semis()
+        for p.until("}") {
+            if p.at_end() { p.fail("unterminated trait block"); break }
+            if !p.id("func") { p.fail("a trait block holds only function signatures, e.g. `func as_str() -> str`") }
+            f := p.parse_func(&Mods { .. })
+            if p.ast.fun(f).body != 0 { p.fail("a function in a trait has no body (trait '$(tr.name)'); put the code in a `for x: Type => { ... }` block") }
+            d := p.ast.funcs.at(f)
+            *mut d.is_pub = true
+            *mut d.is_extern = false                                 // a signature, not an external function
+            if is_static { tr.statics.push_back(f) } else { tr.methods.push_back(f) }
+            p.skip_semis()
+        }
+        p.need("}")
+        return tr
+    }
+    // for [mut | *mut] name: Type[, Type...] => { funcs }      for static Type => { ... }
+    func receiver_block(m: &Mods, out: &Vector[usize]) {
+        is_static := p.eat_id("static")
+        mut is_mut := !is_static && p.eat_id("mut")
+        by_ref := !is_static && !is_mut && p.op("*") && p.peek(1).id("mut")          // also through a reference
+        if by_ref { p.at += 2; is_mut = true }
+        if p.at_trait(is_static) {
+            tr := p.trait_block(m, is_static)
+            pos := tr.pos
+            if !p.failed { out.push_back(p.ast.add_item(Item { data: ItemData::Trait(p.ast.traits.push(tr)), pos: pos })) }
+            return
+        }
+        mut name: Text = ""
+        if !is_static { name = p.ident(); p.need(":") }
+        mut types: Vector[usize]
+        for !p.failed { types.push_back(p.parse_type()); if !p.eat(",") { break } }
+        p.eat("=>")
+        p.need("{")
+        pos := p.cur().pos
+        start := p.at
+        old := p.recv
+        mut items: Vector[usize]
+        for ty in types.as_slice() {                            // the body is read once for each receiver type
+            if p.failed { break }
+            p.at = start
+            p.recv = Receiver { active: true, is_static: is_static, is_mut: is_mut, by_ref: by_ref, name: name, ty: ty }
+            for p.until("}") {
+                if p.at_end() { p.fail("unterminated receiver block"); break }
+                p.parse_item(&items)
+                p.skip_semis()
+            }
+        }
+        p.recv = old
+        p.need("}")
+        if !p.failed { out.push_back(p.ast.add_item(Item { data: ItemData::Receiver(items), pos: pos })) }
+    }
+
+    func parse_unit() -> Unit {
+        mut u := Unit { file: p.file, .. }
+        for !p.at_end() {
+            p.parse_item(&u.items)
+            p.skip_semis()
+            if !p.failed { continue }
+            p.errors.push_back(p.bad)
+            p.failed = false
+            p.depth = 0
+            // go on at the next token that starts a line in column 1 (a declaration)
+            if !p.at_end() { p.at += 1 }
+            for !p.at_end() && !(p.cur().nl && pos_col(p.cur().pos) == 1 && !p.op("}")) { p.at += 1 }
+        }
+        for x in p.extra.as_slice() { u.items.push_back(x) }
+        u.module_name = p.module_name
+        return u
+    }
+}
+
+const ADD_LEVEL: i32 := 8
+// how tight a binary operator binds, -1 for anything else
+func binary_level(o: Text) -> i32 {
+    if o.len == 1 {
+        return match o.data[0] {
+            '|' then 4
+            '^' then 5
+            '&' then 6
+            '<', '>' then 3
+            '+', '-' then ADD_LEVEL
+            '*', '/', '%' then 9
+            default then -1
+        }
+    }
+    if o.len != 2 { return -1 }
+    if o == "||" { return 0 }
+    if o == "&&" { return 1 }
+    if o == "==" || o == "!=" { return 2 }
+    if o == "<=" || o == ">=" { return 3 }
+    if o == "<<" || o == ">>" { return 7 }
+    if o == "+%" || o == "-%" { return ADD_LEVEL }
+    if o == "*%" { return 9 }
+    return -1
+}
+// the first code point of a UTF-8 text
+func first_char(s: Text) -> u32 {
+    if s.len == 0 { return 0 }
+    a := s.data[0] as u32
+    if a < 0x80 { return a }
+    if a >> 5 == 6 && s.len >= 2 { return ((a & 0x1F) << 6) | (s.data[1] as u32 & 0x3F) }
+    if a >> 4 == 14 && s.len >= 3 { return ((a & 0x0F) << 12) | ((s.data[1] as u32 & 0x3F) << 6) | (s.data[2] as u32 & 0x3F) }
+    if s.len >= 4 { return ((a & 0x07) << 18) | ((s.data[1] as u32 & 0x3F) << 12) | ((s.data[2] as u32 & 0x3F) << 6) | (s.data[3] as u32 & 0x3F) }
+    return 0
+}

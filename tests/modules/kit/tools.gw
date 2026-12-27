@@ -1,0 +1,6 @@
+// the folder kit/ is module kit: `import kit` loads every file in it that says `module kit`
+module kit
+
+pub func hammer() -> str { return "hammer$(#suffix())" }
+func #suffix() -> str { return "!" }
+func shared() -> i32 { return 40 }

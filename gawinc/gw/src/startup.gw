@@ -1,0 +1,94 @@
+// Start-up code and helpers in assembly. The bare-metal boot code, and __chkstk for Windows (the same as LLVM's compiler-rt):
+// a function with more than 4 KB of locals touches every page of its frame first.
+module gawinc
+
+func boot_x64() -> Text {
+    mut o: Buf
+    o.add("\n# Multiboot 1 header (\"a.out kludge\" addresses come from the default linker script): QEMU -kernel, GRUB and Limine boot it\n")
+    o.add(".section .multiboot,\"a\"\n.align 4\n__gw_mb_header:\n.long 0x1BADB002\n.long 0x00010003\n.long -(0x1BADB002 + 0x00010003)\n")
+    o.add(".long __gw_mb_header\n.long __gw_load_start\n.long __gw_load_end\n.long __gw_bss_end\n.long _start\n.weak __gw_load_start\n")
+    o.add(".weak __gw_load_end\n.weak __gw_bss_end\n\n.section .text.__gw_boot,\"ax\",@progbits\n.code32\n.globl _start\n.type _start,@function\n")
+    o.add("_start:\n    cli\n    mov %eax, __gw_boot_magic\n    mov %ebx, __gw_boot_info\n    mov $__gw_stack_top, %esp\n    # identity map the first 4 GiB with 2 MiB pages: PML4[0] -> PDPT, PDPT[0..3] -> 4 page directories\n")
+    o.add("    mov $__gw_pdpt, %eax\n    or $3, %eax\n    mov %eax, __gw_pml4\n    mov $__gw_pd, %eax\n    or $3, %eax\n    mov $__gw_pdpt, %edi\n")
+    o.add("    mov %eax, (%edi)\n    add $0x1000, %eax\n    mov %eax, 8(%edi)\n    add $0x1000, %eax\n    mov %eax, 16(%edi)\n    add $0x1000, %eax\n")
+    o.add("    mov %eax, 24(%edi)\n    mov $__gw_pd, %edi\n    xor %ecx, %ecx\n1:  mov %ecx, %eax\n    shl $21, %eax\n    or $0x83, %eax\n")
+    o.add("    mov %eax, (%edi,%ecx,8)\n    inc %ecx\n    cmp $2048, %ecx\n    jne 1b\n    mov %cr4, %eax\n    or $0x20, %eax\n    mov %eax, %cr4\n")
+    o.add("    mov $__gw_pml4, %eax\n    mov %eax, %cr3\n    mov $0xC0000080, %ecx\n    rdmsr\n    or $0x100, %eax\n    wrmsr\n    mov %cr0, %eax\n")
+    o.add("    or $0x80000001, %eax\n    mov %eax, %cr0\n    lgdt __gw_gdt_ptr\n    ljmp $0x08, $__gw_long_mode\n.code64\n__gw_long_mode:\n")
+    o.add("    mov $0x10, %ax\n    mov %ax, %ds\n    mov %ax, %es\n    mov %ax, %ss\n    xor %ax, %ax\n    mov %ax, %fs\n    mov %ax, %gs\n")
+    o.add("    mov $__gw_stack_top, %rsp\n    # enable SSE (Gawin uses it for floating point): CR0.EM = 0, CR0.MP = 1, CR4.OSFXSR = CR4.OSXMMEXCPT = 1\n")
+    o.add("    mov %cr0, %rax\n    and $-5, %rax\n    or $2, %rax\n    mov %rax, %cr0\n    mov %cr4, %rax\n    or $0x600, %rax\n")
+    o.add("    mov %rax, %cr4\n    xor %ebp, %ebp\n    call __gw_start\n2:  cli\n    hlt\n    jmp 2b\n\n.section .rodata.__gw_boot,\"a\",@progbits\n")
+    o.add(".align 16\n__gw_gdt:\n.quad 0\n.quad 0x00AF9A000000FFFF\n.quad 0x00CF92000000FFFF\n__gw_gdt_ptr:\n.word 23\n.long __gw_gdt\n")
+    o.add("\n.section .data.__gw_boot,\"aw\",@progbits\n.align 4\n.globl __gw_boot_magic\n.globl __gw_boot_info\n__gw_boot_magic: .long 0\n")
+    o.add("__gw_boot_info: .long 0\n\n.section .bss.__gw_boot,\"aw\",@nobits\n.align 4096\n__gw_pml4: .skip 4096\n__gw_pdpt: .skip 4096\n")
+    o.add("__gw_pd: .skip 16384\n.align 16\n__gw_stack: .skip 65536\n__gw_stack_top:\n.text\n")
+    return o.text()
+}
+func boot_arm64() -> Text {
+    mut o: Buf
+    o.add("\n.section .text.__gw_boot,\"ax\",@progbits\n.globl _start\n.type _start,%function\n_start:\n    adrp x1, __gw_stack_top\n")
+    o.add("    add x1, x1, :lo12:__gw_stack_top\n    mov sp, x1\n    # clear .bss when the linker script defines its bounds (the default one does)\n")
+    o.add("    adrp x1, __gw_bss_start\n    add x1, x1, :lo12:__gw_bss_start\n    adrp x2, __gw_bss_end\n    add x2, x2, :lo12:__gw_bss_end\n")
+    o.add("1:  cmp x1, x2\n    b.hs 2f\n    str xzr, [x1], #8\n    b 1b\n2:  mov x1, #(3 << 20)\n    msr cpacr_el1, x1\n    isb\n")
+    o.add("    bl __gw_start\n3:  wfi\n    b 3b\n.weak __gw_bss_start\n.weak __gw_bss_end\n\n.section .bss.__gw_stack,\"aw\",@nobits\n")
+    o.add(".align 16\n__gw_stack: .skip 65536\n__gw_stack_top:\n.text\n")
+    return o.text()
+}
+func chkstk_x64() -> Text {
+    mut o: Buf
+    o.add("\n.text\n.globl __chkstk\n.p2align 4\n__chkstk:\n    push %rcx\n    push %rax\n    cmp $0x1000, %rax\n    lea 24(%rsp), %rcx\n")
+    o.add("    jb 1f\n2:\n    sub $0x1000, %rcx\n    test %rcx, (%rcx)\n    sub $0x1000, %rax\n    cmp $0x1000, %rax\n    ja 2b\n")
+    o.add("1:\n    sub %rax, %rcx\n    test %rcx, (%rcx)\n    pop %rax\n    pop %rcx\n    ret\n")
+    return o.text()
+}
+func chkstk_x86() -> Text {
+    mut o: Buf
+    o.add("\n.text\n.globl __chkstk\n.p2align 4\n__chkstk:\n    push %ecx\n    cmp $0x1000, %eax\n    lea 8(%esp), %ecx\n    jb 1f\n")
+    o.add("2:\n    sub $0x1000, %ecx\n    test %ecx, (%ecx)\n    sub $0x1000, %eax\n    cmp $0x1000, %eax\n    ja 2b\n1:\n    sub %eax, %ecx\n")
+    o.add("    test %ecx, (%ecx)\n    lea 4(%esp), %eax\n    mov %ecx, %esp\n    mov -4(%eax), %ecx\n    push (%eax)\n    sub %esp, %eax\n")
+    o.add("    ret\n")
+    return o.text()
+}
+func chkstk_arm64() -> Text {
+    mut o: Buf
+    o.add("\n.text\n.globl __chkstk\n.p2align 2\n__chkstk:\n    lsl x16, x15, #4\n    mov x17, sp\n1:\n    sub x17, x17, #4096\n    subs x16, x16, #4096\n")
+    o.add("    ldr xzr, [x17]\n    b.gt 1b\n    ret\n")
+    return o.text()
+}
+func chkstk_arm32() -> Text {
+    mut o: Buf
+    o.add("\n.text\n.thumb\n.globl __chkstk\n.p2align 2\n.thumb_func\n__chkstk:\n    lsl r4, r4, #2\n    mov r12, sp\n    push {r4, r6}\n")
+    o.add("    mov r6, r4\n1:\n    sub r12, r12, #4096\n    subs r6, r6, #4096\n    ldr r4, [r12]\n    bgt 1b\n    pop {r4, r6}\n")
+    o.add("    bx lr\n")
+    return o.text()
+}
+
+// the text of the assembly inside a string literal of LLVM
+func asm_escaped(s: Text) -> Text {
+    digits: Text := "0123456789ABCDEF"
+    mut o: Buf
+    for x in s {
+        if x == '"' || x == '\\' || x < 32 { o.byte('\\'); o.byte(digits.data[(x >> 4) as usize]); o.byte(digits.data[(x & 15) as usize]) } else { o.byte(x) }
+    }
+    return o.text()
+}
+func arch_asm(t: &Target) -> Text {
+    if t.os == "Browser" {                                     // the pointer to the stack that compiled code keeps in memory (threads switch it)
+        w := ".globaltype __stack_pointer, i32\n.globl __gw_get_sp\n.type __gw_get_sp,@function\n__gw_get_sp:\n.functype __gw_get_sp () -> (i32)\nglobal.get __stack_pointer\nend_function\n"
+        s := ".globl __gw_set_sp\n.type __gw_set_sp,@function\n__gw_set_sp:\n.functype __gw_set_sp (i32) -> ()\nlocal.get 0\nglobal.set __stack_pointer\nend_function\n"
+        return "module asm \"$(asm_escaped("$(w)$(s)"))\"\n"
+    }
+    arm := t.arch == "arm"
+    x86 := t.arch == "x86"
+    mut a: Text = ""
+    if t.os == "None" { a = asm_escaped(if t.arch == "x86_64" then boot_x64() else boot_arm64()) }
+    else if t.os == "Windows" { a = asm_escaped(if t.arch == "x86_64" then chkstk_x64() else if x86 then chkstk_x86() else if t.arch == "aarch64" then chkstk_arm64() else chkstk_arm32()) }
+    else {
+        if t.arch == "x86_64" { a = ".text\\0A.globl _start\\0A.type _start,@function\\0A_start:\\0A xor %ebp,%ebp\\0A mov %rsp,%rdi\\0A and $-16,%rsp\\0A call __gw_start\\0A hlt\\0A" }
+        else if x86 { a = ".text\\0A.globl _start\\0A.type _start,@function\\0A_start:\\0A xor %ebp,%ebp\\0A mov %esp,%eax\\0A and $-16,%esp\\0A sub $12,%esp\\0A push %eax\\0A call __gw_start\\0A hlt\\0A" }
+        else if t.arch == "aarch64" { a = ".text\\0A.globl _start\\0A.type _start,%function\\0A_start:\\0A mov x0, sp\\0A bl __gw_start\\0A brk #0\\0A" }
+        else if arm { a = ".text\\0A.arm\\0A.globl _start\\0A.type _start,%function\\0A_start:\\0A mov r0, sp\\0A bic sp, sp, #7\\0A bl __gw_start\\0A udf #0\\0A" }
+    }
+    return "module asm \"$(a)\"\n"
+}

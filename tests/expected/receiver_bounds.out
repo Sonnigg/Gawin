@@ -1,0 +1,6 @@
+Pair[str, i32] { a: x, b: 1 }
+Pair[f64, str] { a: 2.5, b: y }
+5 1
+any, named: Rex, sized: box 3, two numbers
+hello Rex, sized pair
+any?

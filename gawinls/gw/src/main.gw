@@ -1,0 +1,5 @@
+// The program gawinls, the Gawin language server. See loop.gw.
+import "../../../gawinc/gw/src/driver"
+import "loop"
+
+func main(argv: []str) -> i32 { return gawinc::serve(argv) }

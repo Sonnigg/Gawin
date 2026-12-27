@@ -1,0 +1,3 @@
+// error: the function behind this pointer may change what this reference looks at
+func poke(n: &i32) { *mut n = 2 }
+func main() { n := 1; f := poke; f(&n) }

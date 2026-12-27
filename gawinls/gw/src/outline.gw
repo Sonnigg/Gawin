@@ -1,0 +1,193 @@
+// Document symbols from the parser. Works on the current text, also when it does not type-check. Methods are grouped under
+// their receiver block (`for v: Vector[T] =>`).
+module gawinc
+import core::vector
+
+const SK_MODULE := 2
+const SK_BLOCK := 3
+const SK_METHOD := 6
+const SK_FIELD := 8
+const SK_ENUM := 10
+const SK_TRAIT := 11
+const SK_FUNCTION := 12
+const SK_VARIABLE := 13
+const SK_CONSTANT := 14
+const SK_MEMBER := 22
+const SK_STRUCT := 23
+const SK_TYPE := 26
+
+struct Symbol {
+    name: Text
+    detail: Text
+    container: Text
+    kind: i32
+    at: Spot                    // the name, `len` bytes long
+    len: i32
+    from: Spot                  // the whole declaration
+    to: Spot
+    children: Vector[Symbol]
+}
+struct Outline {
+    s: Text
+    l: Lines
+    cls: Vector[u8]
+    c: Compiler                 // for the text of types; holds the tree
+    all: Vector[Symbol]
+}
+
+// ---- how declarations are shown
+func param_text(c: &Compiler, p: &Param) -> Text { return "$(if p.is_mut then "mut " else "")$(p.name): $(c.type_text(p.ty))$(if p.variadic then "..." else "")$(if p.default_value != 0 then " = ..." else "")" }
+func results_text(c: &Compiler, f: &FuncDecl) -> Text {
+    if f.ret == 0 && f.ret_more.len() == 0 { return "" }
+    mut s: Text = " -> $(if f.ret != 0 then c.type_text(f.ret) else "void")"
+    for r in f.ret_more { s = "$(s), $(c.type_text(r))" }
+    return s
+}
+func generics_text(gens: &Vector[GenericParam]) -> Text {
+    if gens.len() == 0 { return "" }
+    mut s: Text = "["
+    for i, g in gens { s = "$(s)$(if i > 0 then ", " else "")$(g.name)$(if g.variadic then "..." else "")" }
+    return "$(s)]"
+}
+func function_text_of(c: &Compiler, id: usize) -> Text {
+    f := c.ast.fun(id)
+    mut s: Text = "$(if f.is_guarded then "__UNSAFE " else "")$(if f.is_pub then "pub " else "")$(if f.is_unsafe && !f.is_guarded then "unsafe " else "")$(if f.is_extern then "extern " else "")func $(f.name)$(generics_text(&f.generics))("
+    for i, p in f.params { s = "$(s)$(if i > 0 then ", " else "")$(param_text(c, &p))" }
+    return "$(s))$(results_text(c, f))"
+}
+// the block a method belongs to, as it is written; "" for none
+func receiver_text(c: &Compiler, id: usize) -> Text {
+    f := c.ast.fun(id)
+    if !f.has_receiver { return "" }
+    if f.recv_static { return "for static $(c.type_text(f.recv_type)) =>" }
+    return "for $(if f.recv_ref then "*mut " else if f.recv_mut then "mut " else "")$(if f.recv_name.len == 0 then "self" else f.recv_name): $(c.type_text(f.recv_type)) =>"
+}
+func payload_text(c: &Compiler, x: &VariantCase) -> Text {
+    if x.payload.len() == 0 { return "" }
+    mut s: Text = "("
+    for i, p in x.payload { s = "$(s)$(if i > 0 then ", " else "")$(c.type_text(p))" }
+    return "$(s))"
+}
+// what stands behind the name
+func signature_part(c: &Compiler, id: usize) -> Text {
+    s := function_text_of(c, id)
+    k := s.find("func ") else { return s }
+    t := cut(s, k + 5 + c.ast.fun(id).name.len, s.len)
+    return if t.len > 200 then cut(t, 0, 200) else t
+}
+
+for *mut o: Outline => {
+    func place(sy: &Symbol, pos: u32, block: bool) -> bool {
+        ln := pos_line(pos) as i32 - 1
+        col := larger(pos_col(pos) as i64 - 1, 0) as i32
+        if ln < 0 || ln as usize >= o.l.count() { return false }
+        t := o.l.line(ln)
+        found := find_word(t, sy.name, col) else larger(col as i64, 0) as usize
+        at := found as i32
+        *mut sy.at = Spot { line: ln, col: at }
+        *mut sy.len = sy.name.len as i32
+        *mut sy.from = Spot { line: ln, col: if at < col then at else col }
+        *mut sy.to = Spot { line: ln, col: t.len as i32 }
+        if block { e := block_end(o.s, &o.cls, o.l.offset(ln, at)) else { return true }; x := o.l.spot(e - 1); *mut sy.to = Spot { line: x.line, col: x.col + 1 } }
+        return true
+    }
+    func child(owner: &Symbol, name: Text, kind: i32, detail: Text, pos: u32) {
+        mut x := Symbol { name: name, kind: kind, detail: detail, container: owner.name, .. }
+        if o.place(&x, pos, false) { owner.children.push_back(x) }
+    }
+    func walk(items: &Vector[usize]) {
+        for i in items {
+            it := o.c.ast.item(i)
+            match it.data {
+                ItemData::Func(id) then {
+                    f := o.c.ast.fun(id)
+                    mut sy := Symbol { name: f.name, kind: if f.has_receiver then SK_METHOD else SK_FUNCTION, detail: signature_part(&o.c, id), container: receiver_text(&o.c, id), .. }
+                    if o.place(&sy, f.pos, f.body != 0) { o.all.push_back(sy) }
+                }
+                ItemData::Struct(id) then {
+                    d := o.c.ast.structs.at(id)
+                    mut sy := Symbol { name: d.name, kind: SK_STRUCT, detail: if d.is_union then "union" else "struct", .. }
+                    if o.place(&sy, d.pos, true) { for f in d.fields { o.child(&sy, f.name, SK_FIELD, o.c.type_text(f.ty), if f.pos != 0 then f.pos else d.pos) }; o.all.push_back(sy) }
+                }
+                ItemData::Enum(id) then {
+                    d := o.c.ast.enums.at(id)
+                    mut sy := Symbol { name: d.name, kind: SK_ENUM, detail: "enum", .. }
+                    if o.place(&sy, d.pos, true) { for m in d.members { o.child(&sy, m.name, SK_MEMBER, "", if m.pos != 0 then m.pos else d.pos) }; o.all.push_back(sy) }
+                }
+                ItemData::Variant(id) then {
+                    d := o.c.ast.variants.at(id)
+                    mut sy := Symbol { name: d.name, kind: SK_ENUM, detail: "variant", .. }
+                    if o.place(&sy, d.pos, true) { for x in d.cases { o.child(&sy, x.name, SK_MEMBER, payload_text(&o.c, &x), if x.pos != 0 then x.pos else d.pos) }; o.all.push_back(sy) }
+                }
+                ItemData::Alias(id) then {
+                    d := o.c.ast.aliases.at(id)
+                    mut sy := Symbol { name: d.name, kind: SK_TYPE, detail: "= $(o.c.type_text(d.target))", .. }
+                    if o.place(&sy, if d.pos != 0 then d.pos else it.pos, false) { o.all.push_back(sy) }
+                }
+                ItemData::Const(id) then {
+                    d := o.c.ast.consts.at(id)
+                    mut sy := Symbol { name: d.name, kind: if d.is_var then SK_VARIABLE else SK_CONSTANT, detail: if d.ty != 0 then o.c.type_text(d.ty) else "", .. }
+                    if o.place(&sy, d.pos, false) { o.all.push_back(sy) }
+                }
+                ItemData::Module(ns) then {
+                    mut n: Text = ""
+                    for x in ns { n = if n.len == 0 then x else "$(n), $(x)" }
+                    mut sy := Symbol { name: n, kind: SK_MODULE, detail: "module", .. }
+                    if o.place(&sy, it.pos, false) { o.all.push_back(sy) }
+                }
+                ItemData::Stop(_x) then { }
+                ItemData::ConstIf(b) then { o.walk(&b.then_items); o.walk(&b.else_items) }
+                ItemData::Receiver(v) then o.walk(&v)
+                ItemData::Trait(id) then {
+                    d := o.c.ast.traits.at(id)
+                    mut sy := Symbol { name: d.name, kind: SK_TRAIT, detail: "trait", .. }
+                    if o.place(&sy, d.pos, true) {
+                        for f in d.methods { o.child(&sy, o.c.ast.fun(f).name, SK_METHOD, signature_part(&o.c, f), o.c.ast.fun(f).pos) }
+                        for f in d.statics { o.child(&sy, o.c.ast.fun(f).name, SK_METHOD, signature_part(&o.c, f), o.c.ast.fun(f).pos) }
+                        o.all.push_back(sy)
+                    }
+                }
+                default then { }
+            }
+        }
+    }
+    // methods go into their receiver block
+    func group() -> Vector[Symbol] {
+        mut r: Vector[Symbol]
+        for i in 0..o.all.len() {
+            sy := take(&o.all.as_slice()[i])
+            if sy.kind != SK_METHOD { r.push_back(sy); continue }
+            if r.len() > 0 {
+                g := &r.as_slice()[r.len() - 1]
+                if g.kind == SK_BLOCK && g.name == sy.container { *mut g.to = sy.to; g.children.push_back(sy); continue }
+            }
+            mut ln := sy.from.line                             // the `for ... =>` line is usually right above the first method
+            mut k := ln
+            for k >= 0 && k >= sy.from.line - 3 { if o.l.line(k).trim().starts_with("for ") { ln = k; break }; k -= 1 }
+            t := o.l.line(ln)
+            mut g := Symbol { name: sy.container, kind: SK_BLOCK, detail: "methods", from: Spot { line: ln, col: 0 }, at: Spot { line: ln, col: (t.len - t.trim().len) as i32 }, len: t.trim().len as i32, to: sy.to, .. }
+            g.children.push_back(sy)
+            r.push_back(g)
+        }
+        for i in 0..r.len() {                                  // up to the block's own closing brace
+            g := &r.as_slice()[i]
+            if g.kind != SK_BLOCK { continue }
+            e := block_end(o.s, &o.cls, o.l.offset(g.from.line, 0)) else { continue }
+            x := o.l.spot(e - 1)
+            if x.line >= g.to.line { *mut g.to = Spot { line: x.line, col: x.col + 1 } }
+        }
+        return r
+    }
+}
+
+func outline_of(s: Text, file: Text) -> Vector[Symbol] {
+    nothing: Vector[Symbol]
+    lx := lex(s, "$(file)") else { return nothing }
+    mut o := Outline { s: s, l: lines_of(s), cls: classify(s), c: new_compiler(all_targets().as_slice()[0], ""), .. }
+    mut p := new_parser(lx, "$(file)", take(&o.c.ast))
+    u := p.parse_unit()
+    o.c.ast = take(&p.ast)
+    if p.errors.len() > 0 && u.items.len() == 0 { return nothing }
+    o.walk(&u.items)
+    return o.group()
+}

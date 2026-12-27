@@ -1,0 +1,20 @@
+// how imports are found: a path (geo/shapes/circle.gw), a folder module (kit/), a module whose file has
+// another name (renamed_module.gw), modules that import each other, and values of a module that is not imported
+import "../modules/geo/shapes/circle"
+import "../modules/geo/shapes/square"
+import "../modules/kit"
+import "../modules/renamed_module"
+import "../modules/cycle_a"
+import "../modules/mid"
+
+func main() {
+    println("circle ", geo::shapes::circle::area(2), " square ", geo::shapes::square::area(3), " fits ", geo::shapes::square::fits_circle(4))
+    println("short names: ", circle::area(1), " ", square::area(2))
+    c := geo::shapes::circle::Circle { r: 5 }
+    println("circle r ", c.r)
+    println("kit: ", kit::hammer(), " ", kit::saw())
+    println("fancy_name: ", fancy_name::hi())
+    println("cycle: ", cycle_a::ping(5))
+    it := mid::item()                     // a shop::Item, although shop is not imported here
+    println("from mid: ", it.label(), " ", it.price, " ", mid::price_of("x"))
+}

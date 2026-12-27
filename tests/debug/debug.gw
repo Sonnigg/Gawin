@@ -1,0 +1,36 @@
+// program for tools/test_debug.py: the debugger must see these functions, lines, locals and types.
+// Line numbers matter (the gdb script stops at them): add new code at the end.
+struct Point {
+    pub:
+    x: i32
+    y: i32
+}
+enum Color { red, green = 5, blue }
+
+for p: Point => {
+    func sum() -> i32 { return p.x + p.y }                 // line 11
+}
+
+func depth(n: i32) -> i32 {
+    if n == 0 { return 100 }                               // line 15: deepest frame of the recursion
+    return depth(n - 1) + 1
+}
+
+func describe(p: Point, name: str, parts: []i64) -> i32 {
+    total := p.sum()
+    c := Color::green
+    arr: [3]i64 := [1, 2, 3]
+    msg := "point $(name)"
+    mut v := core::vector::Vector[i32]::new() else { return -1 }
+    v.push_back(4)
+    v.push_back(9)
+    println(msg, " ", total, " ", arr[1], " ", parts.len(), " ", c == Color::green, " ", v.len())   // line 27
+    return total + depth(3)
+}
+
+func main() {
+    p := Point { x: 3, y: 4 }
+    nums: [2]i64 := [10, 20]
+    r := describe(p, "origin", nums)
+    println(r)
+}

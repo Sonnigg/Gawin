@@ -1,0 +1,46 @@
+/*
+    This is the Oses module (oses::*) and gives access to system calls on your underlying OS
+*/
+
+module oses
+
+/*
+    Usage:
+    ```gawin
+    oses::os()
+    ```
+    Outputs for example:
+        ```gawin
+        "Windows"
+        ```
+    example:
+
+        ```gawin
+        import oses
+
+        if oses::os() == oses::OS::Windows() {
+            println("You're on Windows!")
+        } else {
+            println("You're not on Windows!") 
+        }
+        ```
+    
+    important:
+    OS names always start with a capital letter; MacOS is not called Darwin but MacOS
+*/
+
+pub variant OS {
+    Windows(),
+    Linux(),
+    MacOS(),
+    Unknown(),
+}
+
+pub const func os() -> OS {
+    return const match __MYOS /* __MYOS is a compiler intrinsic */ {
+        "Windows"   then OS::Windows()
+        "Linux"     then OS::Linux()
+        "MacOS"     then OS::MacOS()
+        default     then OS::Unknown()
+    }
+}

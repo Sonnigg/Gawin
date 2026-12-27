@@ -1,0 +1,10 @@
+// imports by path, relative to this file: a folder, a file without .gw, and shell patterns (* ? [..] **)
+import "../modules/kit"                  // a folder: every .gw file in it
+import "..\\modules\\geo\\**\\*"         // every file below geo/, written with backslashes
+import "../MODULES/Samename_[ab]"        // names match regardless of case
+
+func main() {
+    println(kit::hammer(), " ", kit::saw())
+    println(geo::shapes::circle::area(2), " ", geo::shapes::square::area(3))
+    println(samename_a::limit(), " ", samename_b::limit())
+}

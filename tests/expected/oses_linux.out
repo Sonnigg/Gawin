@@ -1,0 +1,7 @@
+Linux
+on Linux
+pid ok: true
+raw write
+10
+open errno 2
+-1

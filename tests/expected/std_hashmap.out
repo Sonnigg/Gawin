@@ -1,0 +1,21 @@
+len=3
+ada=36
+old=36 now=37
+has alan: true has bob: false
+removed=41 again=none len=2
+total=122
+len=3500 neg=1000 sum=20833332500
+4999 -> 24990001
+missing 4: true
+keys=3500
+grid b a none
+replaced is some: true
+taken is some: true
+end of scope
+drop tok 3
+drop tok 2
+drop tok 20
+drop tok 1
+true true false len=2
+true true false
+distinct=8

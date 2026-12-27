@@ -1,0 +1,67 @@
+//@wasm32
+// Conway's Game of Life in the browser. Build it into one page and open that:
+//
+//   gawinc --target browser-wasm32 -o life.html examples/browser/life.gw
+//
+// The mouse paints cells, space pauses, "r" fills the field with random cells, "c" clears it.
+import browser
+import rng
+
+const W: i32 = 240
+const H: i32 = 135
+const CELLS: usize = 32400
+const STEP_MS: f64 = 50.0
+
+// `main` is over when the first frame comes, so everything that lives longer is global
+mut cells: [CELLS]u8                 // 0: dead; otherwise how long the cell has been alive
+mut before: [CELLS]u8
+mut picture: [CELLS]u32
+mut next_step: f64
+mut paused: bool
+mut space_was_down: bool
+
+func at(x: i32, y: i32) -> usize { return (((y + H) % H) * W + (x + W) % W) as usize }          // the edges are connected
+func alive(x: i32, y: i32) -> i32 { return if before[at(x, y)] != 0 then 1 else 0 }
+
+func fill() { for i in 0..CELLS { cells[i] = if rng::chance(0.2) then 1 else 0 } }
+
+func step() {
+    before = cells
+    for y in 0..H { for x in 0..W {
+        n := alive(x - 1, y - 1) + alive(x, y - 1) + alive(x + 1, y - 1) + alive(x - 1, y) + alive(x + 1, y) +
+            alive(x - 1, y + 1) + alive(x, y + 1) + alive(x + 1, y + 1)
+        i := at(x, y)
+        age := before[i]
+        cells[i] = if age != 0 && (n == 2 || n == 3) then (if age < 250 then age + 1 else age) else if age == 0 && n == 3 then 1 else 0
+    } }
+}
+
+func paint(px: i32, py: i32) {
+    for dy in -2..3 { for dx in -2..3 { if px + dx >= 0 && px + dx < W && py + dy >= 0 && py + dy < H && rng::coin() { cells[at(px + dx, py + dy)] = 1 } } }
+}
+
+// young cells are bright, old ones turn blue
+func color(age: u8) -> u32 {
+    if age == 0 { return browser::rgb(14, 16, 24) }
+    a := if age > 60 then 60 as u8 else age
+    return browser::rgb(255 - a * 4, 230 - a * 2, 120 + a * 2)
+}
+
+func frame(ms: f64) {
+    space := browser::key_down(" ")
+    if space && !space_was_down { paused = !paused }
+    space_was_down = space
+    if browser::key_down("r") { fill() }
+    if browser::key_down("c") { for i in 0..CELLS { cells[i] = 0 } }
+    if browser::mouse_down() { paint(browser::mouse_x(), browser::mouse_y()) }
+    if !paused && ms >= next_step { step(); next_step = ms + STEP_MS }
+    for i in 0..CELLS { picture[i] = color(cells[i]) }
+    browser::draw(picture, W, H)
+}
+
+func main() {
+    browser::title("Life, written in Gawin")
+    println("Mouse: paint   space: pause   r: random   c: clear")
+    fill()
+    browser::on_frame(frame)
+}

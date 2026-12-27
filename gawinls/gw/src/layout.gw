@@ -1,0 +1,120 @@
+// What only needs the text: matching braces, folding, and the formatter. Strings and comments are never changed.
+module gawinc
+import core::vector
+
+// just past the `}` that closes the first `{` at or after `from`
+func block_end(s: Text, cls: &Vector[u8], from: usize) -> ?usize {
+    mut depth := 0
+    mut open := false
+    kinds := cls.as_slice()
+    for i in from..s.len {
+        if kinds[i] != CODE { continue }
+        x := s.data[i]
+        if x == '{' { depth += 1; open = true }
+        else if x == '}' { depth -= 1; if open && depth == 0 { return i + 1 }; if depth < 0 { return none } }
+        else if !open && x == ';' { return none }
+    }
+    return none
+}
+
+func fold_json(a: i32, b: i32, kind: Text) -> Text { return obj(["startLine", num(a), "endLine", num(b), "kind", if kind.len > 0 then json_str(kind) else ""]) }
+func folding_ranges(s: Text) -> Vector[Text] {
+    mut out: Vector[Text]
+    cls := classify(s)
+    kinds := cls.as_slice()
+    l := lines_of(s)
+    mut stack: Stack[i32]
+    mut ln := 0
+    for i in 0..s.len {
+        x := s.data[i]
+        if x == 10 { ln += 1; continue }
+        if kinds[i] != CODE { continue }
+        if x == '{' || x == '[' || x == '(' { stack.push(ln) }
+        else if x == '}' || x == ']' || x == ')' {
+            st := stack.pop() else { continue }
+            if ln >= st + 2 { out.push_back(fold_json(st, ln - 1, "")) }          // the line of the closing bracket stays visible
+        }
+    }
+    mut start := -1                                            // runs of // lines and of imports
+    mut run: Text = ""
+    for n in 0..=l.count() as i32 {
+        t := l.line(n).trim()
+        kind: Text = if n as usize >= l.count() then "" else if t.starts_with("//") then "comment" else if t.starts_with("import ") then "imports" else ""
+        if kind.len > 0 && kind == run && start >= 0 { continue }
+        if start >= 0 && n - 1 > start { out.push_back(fold_json(start, n - 1, run)) }
+        start = if kind.len > 0 then n else -1
+        run = kind
+    }
+    mut i: usize = 0
+    for i + 1 < s.len {
+        if kinds[i] == COMMENT && s.data[i] == '/' && s.data[i + 1] == '*' && (i == 0 || kinds[i - 1] != COMMENT) {
+            mut j := i
+            for j < s.len && kinds[j] == COMMENT { j += 1 }
+            a := l.spot(i)
+            b := l.spot(j - 1)
+            if b.line > a.line { out.push_back(fold_json(a.line, b.line, "comment")) }
+            i = j
+        }
+        i += 1
+    }
+    return out
+}
+
+func is_label(t: Text) -> bool { return (t.starts_with("pub:") || t.starts_with("exposed:") || t == "public:") && !t.contains(" ") && !t.contains("\t") }
+// Indents by bracket depth, trims the ends of lines, keeps at most two empty lines in a row and ends the file with one
+// newline. Lines that start inside a string or a block comment are left alone. `pub:` and `exposed:` stand one level further out.
+func formatted(s: Text, tab: i32, spaces: bool) -> Text {
+    cls := classify(s)
+    kinds := cls.as_slice()
+    mut unit: Text = "\t"
+    if spaces { unit = " "; for _i in 1..tab { unit = "$(unit) " } }
+    nl: Text = if s.contains("\r\n") then "\r\n" else "\n"
+    mut out: Buf
+    mut depth := 0
+    mut blank := 0
+    mut empty := 0                                             // empty lines that are written when something follows
+    mut i: usize = 0
+    n := s.len
+    for i <= n {
+        e := s.find_from("\n", i) else n
+        mut le := e
+        if le > i && s.data[le - 1] == 13 { le -= 1 }
+        inside := i > 0 && kinds[i - 1] != CODE && s.data[i - 1] == 10
+        mut line := cut(s, i, le)
+        if !inside {
+            mut b: usize = 0
+            for b < line.len && (line.data[b] == ' ' || line.data[b] == '\t') { b += 1 }
+            mut end := line.len
+            goes_on := le > i && kinds[le - 1] != CODE && kinds[le - 1] != COMMENT
+            if !goes_on { for end > b && (line.data[end - 1] == ' ' || line.data[end - 1] == '\t') { end -= 1 } }
+            t := cut(line, b, end)
+            mut closers := 0
+            for k in 0..t.len {
+                x := t.data[k]
+                if kinds[i + b + k] == CODE && (x == '}' || x == ')' || x == ']') { closers += 1 } else { break }
+            }
+            mut d := if depth > closers then depth - closers else 0
+            if d > 0 && is_label(t) { d -= 1 }
+            line = t
+            if t.len > 0 { for _k in 0..d { line = "$(unit)$(line)" } }
+        }
+        if line.len == 0 && !inside { blank += 1; if blank <= 2 { empty += 1 } }
+        else if line.len == 0 { blank = 0; empty += 1 }
+        else {
+            blank = 0
+            for _k in 0..empty { out.add(nl) }
+            empty = 0
+            out.add(line)
+            out.add(nl)
+        }
+        for k in i..le {
+            if kinds[k] != CODE { continue }
+            x := s.data[k]
+            if x == '{' || x == '(' || x == '[' { depth += 1 }
+            else if (x == '}' || x == ')' || x == ']') && depth > 0 { depth -= 1 }
+        }
+        if e == n { break }
+        i = e + 1
+    }
+    return out.text()
+}

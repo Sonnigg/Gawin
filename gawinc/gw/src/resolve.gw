@@ -1,0 +1,586 @@
+// What names mean: types, visibility, traits, and which functions a type has.
+module gawinc
+import core::vector
+
+func is_digit_at(s: Text, i: usize) -> bool { return i < s.len && is_digit(s.data[i]) }
+func leading_number(s: Text) -> i32 { mut n := 0; for c in s { if !is_digit(c) || n > 9999 { break }; n = n * 10 + (c - '0') as i32 }; return n }
+
+for *mut c: Compiler => {
+    // the declaration a name means, 0 for none; several that fit equally well are an error
+    func find(t: &DeclTable, path: Text, module_name: Text, file: str) -> usize, !!Diag {
+        mut clash: Vector[Text]
+        id := t.resolve(path, module_name, file, &clash)
+        if clash.len() == 0 { return id }
+        mut list := ""
+        for i, n in clash { list = "$(list)$(if i == 0 then "" else if i + 1 == clash.len() then " or " else ", ")`$(n)`" }
+        return !!Error(diag(c.cur_file, c.line_hint, "'$(last_name(path))' is ambiguous: several modules declare it", "write $(list)"))
+    }
+
+    // ---- visibility
+    //   pub X    wherever the module is imported;   X    inside its module;   #X    inside its file
+    // why a declaration is not visible from (module, file), "" when it is
+    func hidden_reason(name: Text, is_pub: bool, decl_module: Text, decl_file: str, module_name: Text, file: str, by_name: bool = true) -> str {
+        if name.starts_with("#") {
+            if decl_file.len > 0 && file.len > 0 && decl_file != file && c.canon(decl_file) != c.canon(file) { return "private to the file $(short_file(decl_file))" }
+            return ""
+        }
+        why := if by_name then c.not_imported(decl_module, module_name, file) else ""
+        if why.len > 0 { return why }
+        if is_pub || decl_module == "grt" || decl_module == module_name { return "" }
+        return "private to module '$(if decl_module.len == 0 then "(main)" else decl_module)'"
+    }
+    // a module of the program (not of the std) can only be named where it is imported
+    func not_imported(decl_module: Text, module_name: Text, file: str) -> str {
+        if decl_module.len == 0 || decl_module == module_name || decl_module == "grt" || !c.user_modules.contains(decl_module) { return "" }
+        if file.len == 0 || c.is_std(file) { return "" }
+        may := c.module_imports.get(module_name)
+        if may {
+            if has_text(may, decl_module) { return "" }
+            for m in may { if main_name(&c.other_names, m) == decl_module { return "" } }
+        }
+        return "in module '$(decl_module)', which is not imported here"
+    }
+    func vis_hint(name: Text, why: str, decl_module: Text, decl_file: str) -> str {
+        if name.starts_with("#") { return "a `#` name can only be used inside the file that declares it" }
+        if why.starts_with("in module") { return "add `import $(decl_module)` at the top of this file (or of another file of this module)" }
+        return "mark it `pub` in $(short_file(decl_file)) to use it from other modules"
+    }
+    func check_type_visible(what: str, name: Text, is_pub: bool, decl_module: Text, decl_file: str, module_name: Text, file: str, pos: u32) -> !!Diag {
+        why := c.hidden_reason(name, is_pub, decl_module, decl_file, module_name, file)
+        if why.len == 0 { return }
+        return !!Error(diag(file, if pos == 0 then c.line_hint else pos, "$(what) '$(name)' is $(why)", c.vis_hint(name, why, decl_module, decl_file)))
+    }
+
+    // ---- types
+    func resolve_args(from: &Vector[usize], s: &Subst, module_name: Text, file: str) -> Vector[usize], !!Diag {
+        mut v: Vector[usize]
+        for a in from { x := c.resolve_type(a, s, module_name, file) else { return !!Error(err) }; v.push_back(x) }
+        return v
+    }
+    func resolve_type(i: usize, s: &Subst, module_name: Text, file: str) -> usize, !!Diag {
+        t := c.ast.ty(i)
+        if t.kind == TypeKind::array {
+            v := c.ceval(t.len, file) else { return !!Error(err) }
+            mut n: i64 = 0
+            match v {
+                none then { return !!Error(diag(file, t.pos, "array length must be a compile-time integer")) }
+                x then { match x { Const::Int(k) then { n = k }
+                    default then { return !!Error(diag(file, t.pos, "array length must be a compile-time integer")) } } }
+            }
+            e := c.resolve_type(t.inner, s, module_name, file) else { return !!Error(err) }
+            return c.array_of(e, n)
+        }
+        if t.kind == TypeKind::type_of {                        // names the value type: references are looked through
+            if c.cur == 0 { return !!Error(diag("?", t.pos, "typeof() is not allowed here")) }
+            x := c.type_of_expr(t.len, t.pos) else { return !!Error(err) }
+            return if c.types.at(x).kind == Kind::reference then c.types.at(x).elem else x
+        }
+        if t.kind == TypeKind::function {
+            mut ps: Vector[usize]
+            for a in t.args {
+                p := c.resolve_type(a, s, module_name, file) else { return !!Error(err) }
+                if p == c.t_void { return !!Error(diag(file, t.pos, "a function parameter cannot be 'void'")) }
+                ps.push_back(p)
+            }
+            mut ret := c.t_void
+            if t.inner != 0 { ret = c.resolve_type(t.inner, s, module_name, file) else { return !!Error(err) } }
+            return c.fn_ty(ps, ret, t.name)
+        }
+        if t.kind == TypeKind::dynamic { r := c.resolve_dyn(t, module_name, file) else { return !!Error(err) }; return r }
+        if t.kind != TypeKind::named && t.kind != TypeKind::binder {
+            if t.kind == TypeKind::pointer && t.inner == 0 { return c.ptr_to(c.t_void) }
+            e := c.resolve_type(t.inner, s, module_name, file) else { return !!Error(err) }
+            if t.kind == TypeKind::pointer { return c.ptr_to(e) }
+            if t.kind == TypeKind::reference { return c.ref_to(e) }
+            if t.kind == TypeKind::slice { return c.slice_of(e) }
+            if t.kind == TypeKind::error { return c.err_of(e) }
+            if t.kind == TypeKind::opt {
+                if e == c.t_void || e == c.t_never { return !!Error(diag(file, t.pos, "an optional type needs a value type, '?$(c.show(e))' is not allowed")) }
+                return c.opt_of(e)
+            }
+            return e                                            // const T
+        }
+        known := s.get(t.name)
+        if known != 0 { return known }
+        last := last_name(t.name)
+        if t.args.len() == 0 { p := c.builtin_type(last); if p != 0 { return p } }
+        if last == "str" && t.args.len() == 1 {
+            u := c.resolve_type(t.args.as_slice()[0], s, module_name, file) else { return !!Error(err) }
+            if u != c.t_u8 && u != c.t_u16 { return !!Error(diag(file, t.pos, "str code units must be u8 (UTF-8) or u16 (UTF-16), found '$(c.show(u))'")) }
+            return c.str_ty(u)
+        }
+        r := c.declared_type(t, last, s, module_name, file) else { return !!Error(err) }
+        return r
+    }
+    func builtin_type(n: Text) -> usize {
+        if n == "void" { return c.t_void }
+        if n == "never" { return c.t_never }
+        if n == "bool" { return c.t_bool }
+        if n == "str" { return c.t_str }
+        if n == "__OS_DEFAULT" { return c.default_unit() }
+        if n == "bool32" { return c.t_i32 }
+        if n == "char" { return c.t_char }
+        if n == "usize" || n == "size" { return c.t_usize }
+        if n == "isize" { return c.t_isize }
+        if is_digit_at(n, 1) && (n.data[0] == 'i' || n.data[0] == 'u') {
+            b := leading_number(cut(n, 1, n.len))
+            if b == 8 || b == 16 || b == 32 || b == 64 || b == 128 { return c.int_ty(b, n.data[0] == 'i') }
+        }
+        if n == "f32" { return c.float_ty(32) }
+        if n == "f64" { return c.t_f64 }
+        if n == "f128" { return c.float_ty(128) }
+        return 0
+    }
+    func declared_type(t: &TypeExpr, last: Text, s: &Subst, module_name: Text, file: str) -> usize, !!Diag {
+        n := t.name
+        mut id := c.find(&c.aliases, n, module_name, file) else { return !!Error(err) }
+        if id != 0 {
+            a := c.ast.aliases.at(id)
+            if a.target != 0 {                                  // `type RECT = struct["C"] RECT { ... }`: the alias is the declaration
+                g := c.ast.ty(a.target)
+                if g.kind == TypeKind::named && g.args.len() == 0 && g.name == last && (c.structs.has(n, module_name, file) || c.variants.has(n, module_name, file) || c.enums.has(n, module_name, file)) { id = 0 }
+            }
+        }
+        if id != 0 {
+            a := c.ast.aliases.at(id)
+            c.check_type_visible("type", last, a.is_pub, a.module_name, a.file, module_name, file, t.pos) else { return !!Error(err) }
+            c.rec_named("a", a.file, a.pos, last, file, t.pos)
+            c.alias_depth += 1
+            if c.alias_depth > 64 { c.alias_depth = 0; return !!Error(diag(file, t.pos, "type alias '$(last)' refers to itself")) }
+            r := c.alias_target(a, t, s, module_name, file) else { if c.alias_depth > 0 { c.alias_depth -= 1 }; return !!Error(err) }
+            if c.alias_depth > 0 { c.alias_depth -= 1 }
+            return r
+        }
+        id = c.find(&c.structs, n, module_name, file) else { return !!Error(err) }
+        if id != 0 {
+            d := c.ast.structs.at(id)
+            c.check_type_visible("struct", last, d.is_pub, d.module_name, d.file, module_name, file, t.pos) else { return !!Error(err) }
+            c.rec_named("s", d.file, d.pos, last, file, t.pos)
+            args := c.resolve_args(&t.args, s, module_name, file) else { return !!Error(err) }
+            r := c.struct_inst(id, &args, t.pos, file) else { return !!Error(err) }
+            return r
+        }
+        id = c.find(&c.variants, n, module_name, file) else { return !!Error(err) }
+        if id != 0 {
+            d := c.ast.variants.at(id)
+            c.check_type_visible("variant", last, d.is_pub, d.module_name, d.file, module_name, file, t.pos) else { return !!Error(err) }
+            c.rec_named("v", d.file, d.pos, last, file, t.pos)
+            args := c.resolve_args(&t.args, s, module_name, file) else { return !!Error(err) }
+            r := c.variant_inst(id, &args, t.pos, file) else { return !!Error(err) }
+            return r
+        }
+        id = c.find(&c.enums, n, module_name, file) else { return !!Error(err) }
+        if id != 0 {
+            d := c.ast.enums.at(id)
+            c.check_type_visible("enum", last, d.is_pub, d.module_name, d.file, module_name, file, t.pos) else { return !!Error(err) }
+            c.rec_named("e", d.file, d.pos, last, file, t.pos)
+            return c.enum_ty(id)
+        }
+        return !!Error(diag(file, t.pos, "unknown type '$(n)'", c.similar_type(n)))
+    }
+    func alias_target(a: &TypeAlias, t: &TypeExpr, s: &Subst, module_name: Text, file: str) -> usize, !!Diag {
+        mut sub: Subst
+        for i, g in a.generics { if i < t.args.len() { x := c.resolve_type(t.args.as_slice()[i], s, module_name, file) else { return !!Error(err) }; sub.set(g.name, x) } }
+        r := c.resolve_type(a.target, &sub, a.module_name, file) else { return !!Error(err) }
+        return r
+    }
+    func similar_type(n: Text) -> str {
+        mut names: Vector[Text]
+        for i in c.structs.sorted() { d := &c.structs.all.as_slice()[i]; if d.module_name != "grt" { names.push_back(d.name) } }
+        for i in c.enums.sorted() { names.push_back(c.enums.all.as_slice()[i].name) }
+        for i in c.aliases.sorted() { names.push_back(c.aliases.all.as_slice()[i].name) }
+        prims: [18]Text := ["bool", "bool32", "char", "f32", "f64", "i16", "i32", "i64", "i8", "isize", "size", "str", "u16", "u32", "u64", "u8", "usize", "void"]
+        for p in prims { names.push_back(p) }
+        return did_you_mean(n, &names)
+    }
+    func resolve_dyn(t: &TypeExpr, module_name: Text, file: str) -> usize, !!Diag {
+        n := t.name
+        id := c.find_trait(n, module_name)
+        if id == 0 { return !!Error(diag(file, t.pos, "there is no trait '$(n)'", "declare it with `for $(n) => { func ... }`")) }
+        tr := c.ast.traits.at(id)
+        if tr.methods.len() == 0 { return !!Error(diag(file, t.pos, "'dyn $(n)' needs a trait with methods; '$(n)' has only static functions")) }
+        if tr.statics.len() > 0 { return !!Error(diag(file, t.pos, "'dyn $(n)' is not possible: the trait has static functions, which a value cannot call")) }
+        for m in tr.methods {
+            f := c.ast.fun(m)
+            mut bad := c.uses_self(f.ret)
+            for p in f.params { if c.uses_self(p.ty) { bad = true } }
+            if bad { return !!Error(diag(file, t.pos, "'dyn $(n)' is not possible: its method $(f.name) uses 'Self'", "a dyn value does not know its type; use a generic parameter [type T: $(n)] instead")) }
+            if f.generics.len() > 0 { return !!Error(diag(file, t.pos, "'dyn $(n)' is not possible: its method $(f.name) is generic")) }
+        }
+        return c.dyn_of(id, n)
+    }
+    func uses_self(i: usize) -> bool {
+        if i == 0 { return false }
+        t := c.ast.ty(i)
+        if t.kind == TypeKind::named && t.name == "Self" { return true }
+        if c.uses_self(t.inner) { return true }
+        for a in t.args { if c.uses_self(a) { return true } }
+        return false
+    }
+    // a type as it is written
+    func type_text(i: usize) -> Text {
+        if i == 0 { return "void" }
+        t := c.ast.ty(i)
+        match t.kind {
+            .dynamic then return "dyn $(t.name)"
+            .named then {
+                mut s := t.name
+                if t.args.len() > 0 { s = "$(s)["; for k, a in t.args { s = "$(s)$(if k > 0 then ", " else "")$(c.type_text(a))" }; s = "$(s)]" }
+                return if t.pack_expand then "$(s)..." else s
+            }
+            .pointer then return "ptr[$(c.type_text(t.inner))]"
+            .reference then return "&$(c.type_text(t.inner))"
+            .slice then return "[]$(c.type_text(t.inner))"
+            .opt then return "?$(c.type_text(t.inner))"
+            .error then return if t.soft then "?void(!!$(c.type_text(t.inner)))" else "!!$(c.type_text(t.inner))"
+            .array then {
+                mut n: Text = "N"
+                if t.len != 0 { e := c.ast.ex(t.len); if e.kind == ExprKind::int { n = "$(e.iv)" } else if e.kind == ExprKind::ident { n = e.s } }
+                return "[$(n)]$(c.type_text(t.inner))"
+            }
+            .binder then {
+                mut s := t.name
+                for k, b in t.bounds { s = "$(s)$(if k > 0 then " + " else ": ")$(c.type_text(b))" }
+                return s
+            }
+            .constant then return "const $(c.type_text(t.inner))"
+            .type_of then return "typeof(...)"
+            .function then {
+                mut s: Text = "$(t.name)$(if t.name.len > 0 then " " else "")func("
+                for k, a in t.args { s = "$(s)$(if k > 0 then ", " else "")$(c.type_text(a))" }
+                return if t.inner != 0 then "$(s)) -> $(c.type_text(t.inner))" else "$(s))"
+            }
+        }
+        return ""
+    }
+
+    // ---- traits
+    func find_trait(path: Text, module_name: Text) -> usize {
+        want := main_name(&c.other_names, norm_mod(all_but_last(path)))
+        found := c.trait_in(last_name(path), want, module_name)
+        if found != 0 || want.len == 0 { return found }
+        other := tail_name(&c.other_names, want)
+        return if other.len > 0 then c.trait_in(last_name(path), other, module_name) else 0
+    }
+    func trait_in(name: Text, want: Text, module_name: Text) -> usize {
+        same := c.traits.get(name) else { return 0 }
+        mut any: usize = 0
+        mut prelude: usize = 0
+        for i in same {
+            m := c.ast.traits.at(i).module_name
+            if want.len > 0 { if m == want || m.ends_with(":$(want)") { return i }; continue }
+            if m == module_name { return i }
+            if m == "core" || m.starts_with("core::") { if prelude == 0 { prelude = i } } else if any == 0 { any = i }
+        }
+        return if prelude != 0 then prelude else any
+    }
+    // a type, 0 when it cannot be resolved
+    func try_type(i: usize, s: &Subst, module_name: Text, file: str) -> usize {
+        if i == 0 { return c.t_void }
+        return c.resolve_type(i, s, module_name, file) else 0
+    }
+    func signature_text(f: &FuncDecl) -> Text {
+        mut s: Text = "func $(f.name)("
+        for i, p in f.params { s = "$(s)$(if i > 0 then ", " else "")$(p.name): $(c.type_text(p.ty))" }
+        return if f.ret != 0 then "$(s)) -> $(c.type_text(f.ret))" else "$(s))"
+    }
+    // does t have every function of the trait? "" when it does, else what it lacks
+    // (exact: for the table of a dyn, where the results must be the same down to the error a caller may leave out)
+    func lacks(t: usize, trait_id: usize, exact: bool = false) -> str, !!Diag {
+        tr := c.ast.traits.at(trait_id)
+        for k in 0..2 {
+            for r in (if k == 1 then &tr.statics else &tr.methods) {
+                w := c.ast.fun(r)
+                want := "$(if k == 1 then "static " else "")$(c.signature_text(w))"
+                mut sub: Subst
+                m := c.find_method(t, w.name, k == 1, &sub, false) else { return !!Error(err) }
+                if m == 0 && !exact && k == 0 && w.name == "clone" && w.params.len() == 0 && w.ret_more.len() == 0 && c.is_copy_type(t) {
+                    mut same: Subst
+                    same.set("Self", t)
+                    if c.try_type(w.ret, &same, tr.module_name, tr.file) == t { continue }
+                }
+                if m == 0 { return "it has no $(want)" }
+                f := c.ast.fun(m)
+                if f.is_guarded { return "its $(w.name) is marked __UNSAFE, and a trait is for everyone" }
+                if f.params.len() != w.params.len() { return "its $(w.name) takes $(f.params.len()) parameter(s); the trait wants $(want)" }
+                mut self_: Subst
+                self_.set("Self", t)
+                for i, p in f.params {
+                    a := c.try_type(w.params.as_slice()[i].ty, &self_, tr.module_name, tr.file)
+                    b := c.try_type(p.ty, &sub, f.module_name, f.file)
+                    if a != 0 && b != 0 && a != b { return "parameter $(i + 1) of its $(w.name) is '$(c.show(b))'; the trait wants $(want)" }
+                }
+                a := c.try_type(w.ret, &self_, tr.module_name, tr.file)
+                b := c.try_type(f.ret, &sub, f.module_name, f.file)
+                if a != 0 && b != 0 && a != b { return "its $(w.name) returns '$(c.show(b))'; the trait wants $(want)" }
+                mut soft := !exact && w.ret_more.len() == 0          // `-> T, ?void(!!E)` may be used as a plain T
+                for x in f.ret_more { if !c.ast.ty(x).soft { soft = false } }
+                if !soft && w.ret_more.len() != f.ret_more.len() { return "its $(w.name) has a different error result; the trait wants $(want)" }
+            }
+        }
+        return ""
+    }
+    // a bound on a pack is about each of its types
+    func each_of(t: usize) -> Vector[usize] {
+        if c.types.at(t).kind == Kind::pack { return c.types.at(t).items.clone() }
+        mut r: Vector[usize]
+        r.push_back(t)
+        return r
+    }
+    // [type T: u8, u16]: T is one of these types;  [type T: Display + Hash]: T has these traits
+    func check_bounds(gens: &Vector[GenericParam], sub: &Subst, module_name: Text, file: str, err_file: str, pos: u32, who: str) -> !!Diag {
+        if c.trying { return }
+        for g in gens {
+            if g.allowed.len() == 0 || g.is_const { continue }
+            whole := sub.get(g.name)
+            if whole == 0 { continue }
+            mut one_of: Vector[usize]
+            mut need: Vector[usize]
+            for a in g.allowed {
+                x := c.ast.ty(a)
+                tr := if x.kind == TypeKind::named && x.args.len() == 0 then c.find_trait(x.name, module_name) else 0
+                if tr != 0 {
+                    d := c.ast.traits.at(tr)
+                    why := c.hidden_reason(d.name, d.is_pub, d.module_name, d.file, module_name, file)
+                    if why.len > 0 { return !!Error(diag(err_file, pos, "trait '$(d.name)' in the bound '$(g.name): $(x.name)' of $(who) is $(why)", c.vis_hint(d.name, why, d.module_name, d.file))) }
+                    need.push_back(tr)
+                    continue
+                }
+                nothing: Subst := Subst { .. }
+                y := c.try_type(a, &nothing, module_name, file)
+                if y != 0 { one_of.push_back(y) }
+            }
+            for t in c.each_of(whole) {
+                mut ok := one_of.len() == 0
+                for x in one_of { if x == t { ok = true } }
+                if !ok { return !!Error(diag(err_file, pos, "'$(g.name)' of $(who) must be one of $(c.list_text(&one_of)), found '$(c.show(t))'")) }
+                for tr in need {
+                    why := c.lacks(t, tr) else { return !!Error(err) }
+                    if why.len > 0 { return !!Error(diag(err_file, pos, "'$(c.show(t))' does not have the trait '$(c.ast.traits.at(tr).name)' that $(who) needs for '$(g.name)': $(why)", "add the function in a `for x: $(c.show(t)) => { ... }` block")) }
+                }
+            }
+        }
+    }
+
+    // values that are copied as they are: they have a built-in clone()
+    func is_copy_type(t: usize) -> bool {
+        y := c.types.at(t)
+        return match y.kind {
+            .int, .float, .boolean, .pointer, .choice, .reference, .text, .slice, .function then true
+            .opt, .array then c.is_copy_type(y.elem)
+            default then false
+        }
+    }
+    // ---- bounds of type variables in receivers and parameters:  for d: Duo[type A: Cloneable, type B] => { ... }
+    func bounded_binders(i: usize, out: &Vector[GenericParam]) {
+        if i == 0 { return }
+        t := c.ast.ty(i)
+        if t.kind == TypeKind::binder && t.bounds.len() > 0 { out.push_back(GenericParam { name: t.name, allowed: t.bounds.clone(), .. }) }
+        c.bounded_binders(t.inner, out)
+        for a in t.args { c.bounded_binders(a, out) }
+    }
+    // do the types that a receiver's variables stand for have the traits it asks for? The reason when not, else ""
+    func bounds_miss(gens: &Vector[GenericParam], sub: &Subst, module_name: Text, file: str) -> str, !!Diag {
+        for g in gens {
+            whole := sub.get(g.name)
+            if whole == 0 { continue }
+            for b in g.allowed {
+                x := c.ast.ty(b)
+                tr := if x.kind == TypeKind::named && x.args.len() == 0 then c.find_trait(x.name, module_name) else 0
+                if tr == 0 { return !!Error(diag(file, x.pos, "'$(if x.name.len == 0 then "this" else x.name)' is not a trait; a type variable of a receiver can only ask for traits", "a trait is declared as `for Name => { func ... }`")) }
+                name := c.ast.traits.at(tr).name
+                for t in c.each_of(whole) {
+                    key: Text = "$(t):$(tr)"
+                    if !c.asking.insert(key) { return "it only has '$(name)' if it already has it" }
+                    why := c.lacks(t, tr) else { c.asking.remove(key); return !!Error(err) }
+                    c.asking.remove(key)
+                    if why.len > 0 { return "'$(c.show(t))' does not have the trait '$(name)' ($(why))" }
+                }
+            }
+        }
+        return ""
+    }
+    // a method of this name exists, but only for types with certain traits: the reason why this one has it not
+    func why_no_method(t: usize, name: Text, is_static: bool) -> str {
+        same := c.methods.get(name) else { return "" }
+        for i in same {
+            f := c.ast.fun(i)
+            mut gens: Vector[GenericParam]
+            c.bounded_binders(f.recv_type, &gens)
+            if f.recv_static != is_static || gens.len() == 0 { continue }
+            mut sub: Subst
+            ok := c.match_receiver(f.recv_type, t, &sub, f.module_name, f.file, 0) else { continue }
+            if !ok { continue }
+            why := c.bounds_miss(&gens, &sub, f.module_name, f.file) else { continue }
+            if why.len > 0 { return "'$(name)' needs more of the type: $(why)" }
+        }
+        return ""
+    }
+
+    // ---- receivers: does `for x: <pattern> =>` accept the type? What its type variables stand for goes to `out`
+    func is_type_name(path: Text) -> bool {
+        n := last_name(path)
+        return is_prim(n) || n == "__OS_DEFAULT" || c.structs.has(n, c.cur_module, c.cur_file) || c.variants.has(n, c.cur_module, c.cur_file) ||
+            c.enums.has(n, c.cur_module, c.cur_file) || c.aliases.has(n, c.cur_module, c.cur_file)
+    }
+    func bind(name: Text, t: usize, out: &Subst) -> bool {
+        k := out.get(name)
+        if k == 0 { out.set(name, t); return true }
+        return k == t
+    }
+    func match_receiver(pat: usize, act: usize, out: &Subst, module_name: Text, file: str, depth: i32) -> bool, !!Diag {
+        if pat == 0 || act == 0 || depth > 20 { return false }
+        p := c.ast.ty(pat)
+        y := c.types.at(act)
+        want: Kind = match p.kind {
+            .pointer then Kind::pointer
+            .reference then Kind::reference
+            .slice then Kind::slice
+            .array then Kind::array
+            .opt then Kind::opt
+            .error then Kind::error
+            default then Kind::unit
+        }
+        if want != Kind::unit {
+            if y.kind != want { return false }
+            if p.inner == 0 { return y.elem == c.t_void }
+            r := c.match_receiver(p.inner, y.elem, out, module_name, file, depth + 1) else { return !!Error(err) }
+            return r
+        }
+        match p.kind {
+            .binder then return c.bind(p.name, act, out)
+            .constant then { r := c.match_receiver(p.inner, act, out, module_name, file, depth + 1) else { return !!Error(err) }; return r }
+            .type_of then return false
+            .dynamic then return y.kind == Kind::dynamic && (y.name == p.name || c.ast.traits.at(y.decl).name == p.name)
+            .function then {
+                if y.kind != Kind::function || y.items.len() != p.args.len() || y.name != (if p.name == "cdecl" then "" else p.name) { return false }
+                for i, a in p.args { ok := c.match_receiver(a, y.items.as_slice()[i], out, module_name, file, depth + 1) else { return !!Error(err) }; if !ok { return false } }
+                if p.inner == 0 { return y.elem == c.t_void }
+                r := c.match_receiver(p.inner, y.elem, out, module_name, file, depth + 1) else { return !!Error(err) }
+                return r
+            }
+            default then { }
+        }
+        n := p.name
+        last := last_name(n)
+        if p.args.len() == 0 {
+            if last == "default" { return true }
+            k := out.get(last)
+            if k != 0 { return k == act }
+            if !c.is_type_name(last) { return c.bind(last, act, out) }         // an unknown name in a receiver acts as a type variable
+        }
+        if last == "str" {
+            if y.kind != Kind::text { return false }
+            if p.args.len() == 0 { return act == c.t_str }
+            r := c.match_receiver(p.args.as_slice()[0], y.elem, out, module_name, file, depth + 1) else { return !!Error(err) }
+            return r
+        }
+        al := c.find(&c.aliases, n, module_name, file) else { return !!Error(err) }
+        if al != 0 {
+            a := c.ast.aliases.at(al)
+            target := if a.generics.len() > 0 && p.args.len() > 0 then c.with_args(a.target, &a.generics, &p.args) else a.target
+            r := c.match_receiver(target, act, out, module_name, file, depth + 1) else { return !!Error(err) }
+            return r
+        }
+        sd := c.find(&c.structs, n, module_name, file) else { return !!Error(err) }
+        if sd != 0 {
+            if y.kind != Kind::record || c.struct_infos.at(y.info).decl != sd { return false }
+            r := c.match_args(&p.args, &c.ast.structs.at(sd).generics, &c.struct_infos.at(y.info).subst, out, module_name, file, depth) else { return !!Error(err) }
+            return r
+        }
+        vd := c.find(&c.variants, n, module_name, file) else { return !!Error(err) }
+        if vd != 0 {
+            if y.kind != Kind::union_of || c.var_infos.at(y.info).decl != vd { return false }
+            r := c.match_args(&p.args, &c.ast.variants.at(vd).generics, &c.var_infos.at(y.info).subst, out, module_name, file, depth) else { return !!Error(err) }
+            return r
+        }
+        r := c.resolve_type(pat, out, module_name, file) else { return false }
+        return r == act || (act == c.t_char && r == c.t_u32)
+    }
+    func match_args(args: &Vector[usize], gens: &Vector[GenericParam], given: &Subst, out: &Subst, module_name: Text, file: str, depth: i32) -> bool, !!Diag {
+        for i, a in args {
+            if i >= gens.len() { break }
+            t := given.get(gens.as_slice()[i].name)
+            if t == 0 { continue }
+            ok := c.match_receiver(a, t, out, module_name, file, depth + 1) else { return !!Error(err) }
+            if !ok { return false }
+        }
+        return true
+    }
+    // a copy of a type expression with the generic names replaced by the arguments
+    func with_args(i: usize, gens: &Vector[GenericParam], args: &Vector[usize]) -> usize {
+        if i == 0 { return 0 }
+        t := c.ast.ty(i)
+        if t.kind == TypeKind::named && t.args.len() == 0 { for k, g in gens { if k < args.len() && g.name == t.name { return args.as_slice()[k] } } }
+        mut n := TypeExpr { kind: t.kind, soft: t.soft, pack_expand: t.pack_expand, name: t.name, len: t.len, pos: t.pos, .. }
+        n.inner = c.with_args(t.inner, gens, args)
+        for a in t.args { n.args.push_back(c.with_args(a, gens, args)) }
+        return c.ast.add_type(n)
+    }
+    func has_binders(i: usize) -> bool {
+        if i == 0 { return false }
+        t := c.ast.ty(i)
+        if t.kind == TypeKind::binder { return true }
+        if t.kind == TypeKind::named && t.name == "default" { return false }
+        if c.has_binders(t.inner) { return true }
+        for a in t.args { if c.has_binders(a) { return true } }
+        return false
+    }
+    func all_default(i: usize) -> bool {
+        if i == 0 { return false }
+        t := c.ast.ty(i)
+        if t.kind != TypeKind::named || t.args.len() == 0 { return false }
+        for a in t.args { x := c.ast.ty(a); if x.kind != TypeKind::named || x.name != "default" { return false } }
+        return true
+    }
+    // the function `name` of the type, 0 for none. `explicit_args`: the call spelled the type arguments
+    // (Duo[i32, str]::new), so receivers that bind them come first
+    func find_method(t: usize, name: Text, is_static: bool, out: &Subst, explicit_args: bool) -> usize, !!Diag {
+        if c.trying { m := c.method_of_bounds(t, name, is_static, out); if m != 0 { return m } }
+        same := c.methods.get(name) else { return 0 }
+        mut best: usize = 0
+        mut best_score := -1
+        for i in same {
+            f := c.ast.fun(i)
+            if f.recv_static != is_static { continue }
+            mut sub: Subst
+            ok := c.match_receiver(f.recv_type, t, &sub, f.module_name, f.file, 0) else { return !!Error(err) }
+            if !ok { continue }
+            mut gens: Vector[GenericParam]
+            c.bounded_binders(f.recv_type, &gens)
+            mut asks: i32 = 0
+            if gens.len() > 0 {
+                why := c.bounds_miss(&gens, &sub, f.module_name, f.file) else { return !!Error(err) }
+                if why.len > 0 { continue }
+                for g in gens { asks += g.allowed.len() as i32 }
+            }
+            mut score := if c.has_binders(f.recv_type) then 100 + asks else 300                     // the most specific one: Vector[u8], Vector[type T: Display], Vector[type T]
+            if is_static && c.all_default(f.recv_type) { score = if explicit_args then 0 else 400 }
+            if asks > 0 && score == best_score {
+                o := c.ast.fun(best)
+                return !!Error(diag(f.file, f.pos, "'$(name)' of '$(c.show(t))' could be this method or the one at $(short_file(o.file)):$(pos_line(o.pos)): the type has the traits of both",
+                    "add a method for types with all of these traits, or use another name"))
+            }
+            if score > best_score { best = i; best_score = score; *mut out = sub }
+        }
+        return best
+    }
+    func method_names(t: usize) -> Vector[Text], !!Diag {
+        mut r: Vector[Text]
+        for name in sorted_keys(&c.methods) {
+            same := c.methods.get(name) else { continue }
+            for i in same {
+                f := c.ast.fun(i)
+                if f.recv_static { continue }
+                mut sub: Subst
+                ok := c.match_receiver(f.recv_type, t, &sub, f.module_name, f.file, 0) else { return !!Error(err) }
+                if !ok { continue }
+                mut gens: Vector[GenericParam]
+                c.bounded_binders(f.recv_type, &gens)
+                why := c.bounds_miss(&gens, &sub, f.module_name, f.file) else { return !!Error(err) }
+                if why.len == 0 { r.push_back(name); break }
+            }
+        }
+        return r
+    }
+}

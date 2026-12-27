@@ -1,0 +1,69 @@
+struct Tok { id: i32 }
+for static Tok => {
+    func drop(t: Tok) { println("drop tok $(t.id)") }
+}
+
+struct Pt { x: i32, y: i32 }
+for p: Pt => {
+    pub func hash() -> u64 { return core::map::hash_combine(p.x.hash(), p.y.hash()) }
+}
+
+func main() {
+    mut ages := core::map::HashMap[str, i32]::new()
+    ages.insert("ada", 36)
+    ages.insert("alan", 41)
+    ages.insert("grace", 85)
+    println("len=$(ages.len())")
+    a := ages.get("ada") else { println("missing"); return }
+    println("ada=$(a)")
+    old := ages.insert("ada", 37)
+    println("old=$(old) now=$(ages.get("ada"))")
+    println("has alan: $(ages.contains("alan")) has bob: $(ages.contains("bob"))")
+    gone := ages.remove("alan")
+    println("removed=$(gone) again=$(ages.remove("alan")) len=$(ages.len())")
+    mut total := 0
+    for e in ages.entries() { total += *e.value }
+    println("total=$(total)")
+
+    // growth, removal and reinsertion over many keys
+    mut sq := core::map::HashMap[i64, i64]::new()
+    for i := 0; i < 5000; i += 1 { sq.insert(i as i64, (i * i) as i64) }
+    for i := 0; i < 5000; i += 2 { sq.remove(i as i64) }
+    for i := 0; i < 1000; i += 1 { sq.insert((i * 2) as i64, -1) }
+    mut sum: i64 = 0
+    mut neg := 0
+    for v in sq.values() { if *v < 0 { neg += 1 } else { sum += *v } }
+    println("len=$(sq.len()) neg=$(neg) sum=$(sum)")
+    k := sq.get(4999) else { println("lost 4999"); return }
+    println("4999 -> $(k)")
+    println("missing 4: $(sq.get(4000) == none)")
+    mut kc := 0
+    for key in sq.keys() { kc += 1 }
+    println("keys=$(kc)")
+
+    // struct keys
+    mut grid := core::map::HashMap[Pt, str]::new(4)
+    grid.insert(Pt { x: 1, y: 2 }, "a")
+    grid.insert(Pt { x: 2, y: 1 }, "b")
+    println("grid $(grid.get(Pt { x: 2, y: 1 })) $(grid.get(Pt { x: 1, y: 2 })) $(grid.get(Pt { x: 3, y: 3 }))")
+
+    // owned values are dropped exactly once
+    {
+        mut toks := core::map::HashMap[i32, Tok]::new()
+        toks.insert(1, Tok { id: 1 })
+        toks.insert(2, Tok { id: 2 })
+        toks.insert(3, Tok { id: 3 })
+        replaced := toks.insert(2, Tok { id: 20 })
+        println("replaced is some: $(replaced != none)")
+        taken := toks.remove(3)
+        println("taken is some: $(taken != none)")
+        println("end of scope")
+    }
+
+    mut seen := core::map::HashSet[str]::new()
+    println("$(seen.insert("x")) $(seen.insert("y")) $(seen.insert("x")) len=$(seen.len())")
+    println("$(seen.contains("y")) $(seen.remove("y")) $(seen.contains("y"))")
+    mut chars := core::map::HashSet[char]::new()
+    for c in "hello world".chars() { chars.insert(c as char) }
+    println("distinct=$(chars.len())")
+}

@@ -1,0 +1,4 @@
+// error: type 'i32' has no method 'name'
+for Named => { func name() -> str }
+for x: type T: Named => { func name() -> str { return x.name() } }
+func main() { println(5.name()) }

@@ -1,4 +1,4 @@
-import math
+// A small interactive integer calculator: "12 + 30", "7 % 3", "2 ^ 10". Empty input or "q" quits.
 
 enum Mode {
     basecalc
@@ -7,7 +7,8 @@ enum Mode {
 func main(args: []str) {
     mut mode := Mode.basecalc
     if args.len < 2 {
-        if preadln("Do you want to initiate the default mode (basecalc)? (y/N) ").to_lower()[0] == 'n' {
+        answer := preadln("Do you want to initiate the default mode (basecalc)? (Y/n) ").to_lower()
+        if answer.len > 0 && answer[0] == 'n' {
             println("Then please input the mode you want to use when starting the program.")
             exit(0)
         }
@@ -17,7 +18,6 @@ func main(args: []str) {
 
     match mode {
         .basecalc then basecalc()
-        default then exit(1)
     }
 }
 
@@ -32,6 +32,24 @@ func make_mode(s: str) -> Mode {
     }
 }
 
+func is_operator(u: CodeUnitOf) -> bool {
+    return u == '+' || u == '-' || u == '*' || u == '/' || u == '%' || u == '^'
+}
+
+// `str` is UTF-16 on Windows and UTF-8 elsewhere, so its code unit type depends on the target
+const if __MYOS == "Windows" {
+    type CodeUnitOf = u16
+} const else {
+    type CodeUnitOf = u8
+}
+
+func ipow(base: i64, e: i64) -> i64 {
+    mut r: i64 := 1
+    mut i: i64 := 0
+    for i < e { r *= base; i += 1 }
+    return r
+}
+
 /*
     --- calculate ---
 */
@@ -39,44 +57,24 @@ func make_mode(s: str) -> Mode {
 func basecalc() -> void {
     println("basecalc initiated.")
     for true {
-        string := preadln("Input your equation: ")
-        // we assume string[0..N] is a number, string[N] is an operator, and string[N+1..-1] is another number
-        idx_op := 1
-        new_string := for idx, s in string.slice_away(' ') {
-            match s {
-                .is_digit() then s
-                default {
-                    if s.is_operator() {
-                        idx_op = idx
-                    }
-                }
-            }
-        } // accumulates the expressions in the for loop (here s)
-        match new_string[idx_op] {
-            u8("+") {
-                res := new_string.substr(0, idx_op).to_int() + new_string.substr(idx_op+1, -1).to_int()
-                println(res)
-            }
-            u8("-") {
-                res := new_string.substr(0, idx_op).to_int() - new_string.substr(idx_op+1, -1).to_int()
-                println(res)
-            }            
-            u8("*") {
-                res := new_string.substr(0, idx_op).to_int() * new_string.substr(idx_op+1, -1).to_int()
-                println(res)
-            }
-            u8("/") {
-                res := new_string.substr(0, idx_op).to_int() / new_string.substr(idx_op+1, -1).to_int()
-                println(res)
-            }
-            u8("%") {
-                res := new_string.substr(0, idx_op).to_int() % new_string.substr(idx_op+1, -1).to_int()
-                println(res)
-            }
-            u8("^") {
-                res := math::pow(new_string.substr(0, idx_op).to_int(), new_string.substr(idx_op+1, -1).to_int())
-                println(res)
-            }
+        line := preadln("Input your equation: ").trim()
+        if line.len == 0 || line == "q" { break }
+        // find the operator (skip a leading sign of the first number)
+        mut idx_op: usize := 0
+        for idx, u in line {
+            if idx > 0 && is_operator(u) { idx_op = idx; break }
         }
+        if idx_op == 0 { println("no operator found"); continue }
+        lhs := line.substr(0, idx_op as isize).to_int() else { println("left side: $(err)"); continue }
+        rhs := line.substr(idx_op + 1, -1).to_int() else { println("right side: $(err)"); continue }
+        res := match line[idx_op] {
+            '+' then lhs + rhs
+            '-' then lhs - rhs
+            '*' then lhs * rhs
+            '/' then if rhs == 0 then { println("division by zero"); continue } else lhs / rhs
+            '%' then if rhs == 0 then { println("division by zero"); continue } else lhs % rhs
+            default then ipow(lhs, rhs)
+        }
+        println(res)
     }
 }

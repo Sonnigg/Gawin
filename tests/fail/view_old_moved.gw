@@ -1,0 +1,7 @@
+// error: 's' looks into 'v', which was moved in line 6
+import core::vector
+import core::map
+func eat(v: Vector[i32]) { println(v.len()) }
+func main() { mut v: Vector[i32]; v.push_back(1)
+    s := v.as_slice(); eat(v)
+    println(s[0]) }

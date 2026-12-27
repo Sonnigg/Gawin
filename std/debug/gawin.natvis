@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Visual Studio / WinDbg views of Gawin values. gawinc -g embeds this file in the .pdb (lld-link /natvis). -->
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+  <Type Name="str[u16]">
+    <DisplayString Condition="len == 0">""</DisplayString>
+    <DisplayString>{data,[len]su}</DisplayString>
+    <StringView>data,[len]su</StringView>
+    <Expand>
+      <Item Name="[len]">len</Item>
+      <Item Name="[owners]" Condition="__owner != 0">*(unsigned __int64*)__owner</Item>
+      <ArrayItems><Size>len</Size><ValuePointer>data</ValuePointer></ArrayItems>
+    </Expand>
+  </Type>
+  <Type Name="str[u8]">
+    <DisplayString Condition="len == 0">""</DisplayString>
+    <DisplayString>{data,[len]s8}</DisplayString>
+    <StringView>data,[len]s8</StringView>
+    <Expand>
+      <Item Name="[len]">len</Item>
+      <Item Name="[owners]" Condition="__owner != 0">*(unsigned __int64*)__owner</Item>
+      <ArrayItems><Size>len</Size><ValuePointer>data</ValuePointer></ArrayItems>
+    </Expand>
+  </Type>
+  <Type Name="Vector&lt;*&gt;">
+    <DisplayString>{{ len={len} }}</DisplayString>
+    <Expand>
+      <Item Name="[len]">len</Item>
+      <Item Name="[capacity]">cap</Item>
+      <ArrayItems><Size>len</Size><ValuePointer>data</ValuePointer></ArrayItems>
+    </Expand>
+  </Type>
+</AutoVisualizer>

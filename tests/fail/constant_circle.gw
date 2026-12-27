@@ -1,0 +1,4 @@
+// error: the constant 'B' is defined by itself
+const A := B + 1
+const B := A
+func main() { println(B) }

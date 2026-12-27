@@ -1,0 +1,6 @@
+// error: dereferencing a raw pointer requires an `unsafe` block
+// error: casting an integer to a pointer requires an `unsafe` block
+// error: indexing a raw pointer requires an `unsafe` block
+func read(p: ptr[i32]) -> i32 { return *p }
+func index(p: ptr[i32]) -> i32 { return p[1] }
+func main() { q := 4096 as ptr[i32]; println(read(q)) }

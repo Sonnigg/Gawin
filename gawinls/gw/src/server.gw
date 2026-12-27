@@ -1,0 +1,469 @@
+// The server: open documents, settings, when to analyse, and which feature answers which request.
+module gawinc
+import core::vector
+
+const LS_VERSION := "0.2.0"
+
+struct Doc {
+    uri: Text
+    text: Text
+    changed: i64                // the edit counter at the last change
+    shape: u64                  // of the lines that decide which files belong together
+}
+struct Server {
+    docs: core::map::HashMap[Text, Doc]                        // by path
+    overlay: core::map::HashMap[Text, Text]                    // what the compiler reads instead of the files
+    analyses: core::map::HashMap[Text, Analysis]               // by target and the file they start at: "windows-x64 /src/main.gw"
+    roots: core::map::HashMap[Text, Text]                      // a file -> the program that it belongs to: target and start
+    programs: core::map::HashMap[Text, core::map::HashSet[Text]]          // such a program -> its files (both until an import, module or main changes)
+    paths: Paths
+    edits: i64
+    disk: i64
+    published: core::map::HashMap[Text, Text]                  // uri -> the diagnostics that were sent last
+    dirty: bool                 // diagnostics have to be looked at again
+    folders: Vector[Text]
+    self_dir: Text
+    std_dir: Text
+    disk_texts: core::map::HashMap[Text, Text]
+    line_tables: core::map::HashMap[Text, Lines]
+    outlines: core::map::HashMap[Text, Outlined]
+    // settings
+    std_path: Text
+    target: Text
+    include_dirs: Vector[Text]
+    inlay_hints: bool
+    formatting: bool
+    semantic_tokens: bool
+    delay: i32
+    plain: bool                 // answers like the C++ gawinls (tools/test_lsp_same.py)
+    // what the editor can do
+    snippets: bool
+    nested_symbols: bool
+    markdown: bool
+    started: bool
+    stopping: bool
+    // the error of the request being answered
+    code: i32
+    problem: Text
+}
+struct Outlined { time: u64  list: Vector[Symbol] }
+struct Where { path: Text  line: i32  col: i32 }                // a position in a document, the column in bytes
+
+func new_server(self_dir: Text) -> Server {
+    return Server { self_dir: self_dir, inlay_hints: true, formatting: true, semantic_tokens: true, delay: 200, snippets: true, nested_symbols: true, markdown: true, edits: 1, disk: 1, plain: env("GAWINLS_PLAIN").len > 0, .. }
+}
+func send(body: Text) {
+    core::io::write_utf8(1, "Content-Length: $(body.len)\r\n\r\n")
+    core::io::write_utf8(1, body)
+    grt::flush()
+}
+func target_in(key: Text) -> Text { return cut(key, 0, key.find(" ") else key.len) }          // "windows-x64 /src/main.gw"
+func start_in(key: Text) -> Text { return cut(key, (key.find(" ") else 0) + 1, key.len) }
+func inside_dir(path: Text, dir: Text) -> bool { return dir.len > 0 && path.starts_with(dir) && (path.len == dir.len || path.data[dir.len] == '/' || path.data[dir.len] == '\\' || dir.ends_with("/") || dir.ends_with("\\")) }
+
+for *mut s: Server => {
+    func notify(method: Text, params: Text) { send(obj(["jsonrpc", json_str("2.0"), "method", json_str(method), "params", params])) }
+    func log(msg: Text, level: i32) { s.notify("window/logMessage", obj(["type", num(level), "message", json_str("[gawinls] $(msg)")])) }
+    func fail(msg: Text) -> Text { s.code = -32803; s.problem = msg; return "null" }
+
+    // ---- texts and positions
+    func text(path: Text) -> Text {
+        d := s.docs.get(path)
+        if d { return d.text }
+        k := s.disk_texts.get(path)
+        if k { return *k }
+        t := read_all(path)
+        s.disk_texts.insert(path, t)
+        return t
+    }
+    func lines(path: Text) -> &Lines {
+        if !s.line_tables.contains(path) { s.line_tables.insert(path, lines_of(s.text(path))) }
+        r := s.line_tables.get(path) else { panic("unreachable") }
+        return r
+    }
+    func line(path: Text, n: i32) -> Text { return s.lines(path).line(n) }
+    func uri(path: Text) -> Text { d := s.docs.get(path); if d { return d.uri }; return path_to_uri(path) }
+    func pos(path: Text, line: i32, col: i32) -> Text { return obj(["line", num(line), "character", num(client_col(s.line(path, line), col))]) }
+    func range(path: Text, l1: i32, c1: i32, l2: i32, c2: i32) -> Text { return obj(["start", s.pos(path, l1, c1), "end", s.pos(path, l2, c2)]) }
+    func range_of(l: &Loc) -> Text { return s.range(l.file, l.line, l.col, l.line, l.col + l.len) }
+    func location(l: &Loc) -> Text { return obj(["uri", json_str(s.uri(l.file)), "range", s.range_of(l)]) }
+    func path_in(j: &Json, p: usize) -> Text { return s.paths.of(uri_to_path(j.text(p, "textDocument.uri"))) }
+    func where(j: &Json, p: usize) -> Where { path := s.path_in(j, p); return s.where_in(path, j, j.get(p, "position")) }
+    func where_in(path: Text, j: &Json, at: usize) -> Where {
+        line := j.int(at, "line")
+        return Where { path: path, line: line, col: byte_col(s.line(path, line), j.int(at, "character")) }
+    }
+
+    // ---- settings
+    func switch(j: &Json, g: usize, name: Text, now: bool) -> bool {          // "x": true or "x": { "enabled": true }
+        i := j.key(g, name)
+        if j.kind(i) == JKind::object { return j.flag(i, "enabled", true) }
+        return j.flag(g, name, now)
+    }
+    func configure(j: &Json, v: usize) {
+        g := if j.has(v, "gawin") then j.key(v, "gawin") else v
+        if j.kind(j.key(g, "stdPath")) == JKind::text { s.std_path = j.text(g, "stdPath") }
+        if j.kind(j.key(g, "target")) == JKind::text { s.target = j.text(g, "target") }
+        if j.kind(j.key(g, "includeDirs")) == JKind::list {
+            mut dirs: Vector[Text]
+            for i in j.list(g, "includeDirs") { if j.kind(i) == JKind::text { dirs.push_back(j.node(i).s) } }
+            s.include_dirs = dirs
+        }
+        s.inlay_hints = s.switch(j, g, "inlayHints", s.inlay_hints)
+        s.formatting = s.switch(j, g, "formatting", s.formatting)
+        s.semantic_tokens = s.switch(j, g, "semanticTokens", s.semantic_tokens)
+        s.delay = larger(j.int(g, "debounceMs", s.delay) as i64, 0) as i32
+        s.delay = larger(j.int(g, "diagnostics.delay", s.delay) as i64, 0) as i32
+        s.std_dir = s.paths.of(find_std_dir(s.std_path, s.self_dir, &s.folders))
+    }
+    func target_name() -> Text { return if s.target.len == 0 then "$(host_target())" else s.target }
+    // the target that `//@win64` in the file asks for, "" when there is none
+    func wish(path: Text) -> Text { return if s.plain then "" else wished_target(s.text(path)) }
+    // the target that a file is looked at for when it is not (or as if it was not) part of a program
+    func target_of(path: Text) -> Text {
+        w := s.wish(path)
+        if w.len > 0 { return w }
+        return if !s.plain && inside_dir(path, s.std_dir) then target_for(path, s.target_name()) else s.target_name()
+    }
+    func setup(root: Text, whole_std: bool, target: Text) -> Setup {
+        mut o := Setup { std_dir: s.std_dir, target: target, plain: s.plain, whole_std: whole_std, .. }
+        pr := find_project(root)
+        for d in pr.include_dirs { o.include_dirs.push_back(d) }
+        for d in s.include_dirs { o.include_dirs.push_back(if is_relative(d) && s.folders.len() > 0 then file_in(s.folders.as_slice()[0], d) else d) }
+        return o
+    }
+
+    // ---- analysis
+    func stale(key: Text) -> bool {
+        a := s.analyses.get(key) else { return true }
+        if a.at_disk != s.disk { return true }
+        for e in s.docs.entries() { if e.value.changed > a.at_edit && (a.lines.contains(*e.key) || *e.key == a.root) { return true } }
+        return false
+    }
+    func made(root: Text, target: Text, whole_std: bool, overlay: &core::map::HashMap[Text, Text], only_file: Text = "") -> Analysis {
+        if s.std_dir.len == 0 { s.std_dir = s.paths.of(find_std_dir(s.std_path, s.self_dir, &s.folders)) }
+        mut a := Analysis { at_edit: s.edits, at_disk: s.disk, .. }
+        mut o := s.setup(root, whole_std, target)
+        o.only_file = only_file
+        a.run(root, &o, overlay, &s.paths)
+        if !s.plain && !whole_std && inside_dir(root, s.std_dir) && !a.knows(root) && s.wish(root).len == 0 && o.target.ends_with("-x64") && !o.target.starts_with("none") {
+            mut b := Analysis { at_edit: s.edits, at_disk: s.disk, .. }          // a file that is only there for 32-bit systems
+            mut o32 := s.setup(root, false, o.target.replace("-x64", "-x86"))
+            b.run(root, &o32, overlay, &s.paths)
+            if b.knows(root) { a = b }
+        }
+        if s.std_dir.len == 0 { a.notes.push_back(Note { file: root, line: 0, col: 0, end: 1, msg: "gawinls cannot find the Gawin standard library", hint: "set \"gawin.stdPath\" in the settings, or GAWIN_STD", warning: false }) }
+        return a
+    }
+    // ---- which program a file belongs to
+    func new_shape() { s.roots.clear(); s.programs.clear() }
+    func program(key: Text) -> &core::map::HashSet[Text] {
+        if !s.programs.contains(key) {
+            start := start_in(key)
+            o := s.setup(start, false, target_in(key))
+            mut c := new_compiler(target_named(o.target), "$(o.std_dir)")
+            for d in o.include_dirs { c.include_dirs.push_back("$(d)") }
+            for e in s.overlay.entries() { c.overlay.insert(c.canon("$(*e.key)"), *e.value) }
+            mut files: core::map::HashSet[Text]
+            for f in c.files_from("$(start)") { files.insert(s.paths.of(f.to_utf8())) }
+            s.programs.insert(key, files)
+        }
+        r := s.programs.get(key) else { panic("unreachable") }
+        return r
+    }
+    // target and start of the program that `path` belongs to: the file that gawinc would be started with to compile it (`path`
+    // itself when it has a main, or when nothing uses it), for the target that `path` asks for, or that start, or the settings
+    func root_of(path: Text) -> Text {
+        k := s.roots.get(path)
+        if k { return *k }
+        if s.std_dir.len == 0 { s.std_dir = s.paths.of(find_std_dir(s.std_path, s.self_dir, &s.folders)) }
+        wish := s.wish(path)
+        mut root: Text = "$(s.target_of(path)) $(path)"
+        if !s.plain && !inside_dir(path, s.std_dir) && !starts_program(s.text(path)) {
+            mut tried: core::map::HashSet[Text]
+            tried.insert(path)
+            mut n := 0
+            for x in possible_starts(path, &s.folders) {
+                if !file_there(x) { continue }
+                start := s.paths.of(x)
+                if !tried.insert(start) || inside_dir(start, s.std_dir) { continue }
+                t := s.text(start)
+                lib := folder_of(start) == source_dir(find_project(path).dir) && !starts_program(t)
+                if !starts_program(t) && !lib { continue }
+                n += 1
+                if n > 60 { break }
+                key: Text = "$(if wish.len > 0 then wish else s.target_of(start)) $(start)"
+                if s.program(key).contains(path) { root = key; break }
+            }
+        }
+        s.roots.insert(path, root)
+        return root
+    }
+    // the analysis of the program that `path` belongs to
+    func analysis(path: Text) -> &Analysis {
+        root := s.root_of(path)
+        if s.stale(root) { s.analyses.remove(root); a := s.made(start_in(root), target_in(root), false, &s.overlay); s.analyses.insert(root, a) }
+        r := s.analyses.get(root) else { panic("unreachable") }
+        return r
+    }
+    // while typing: the same program, but only the functions of this file are looked at. A finished analysis is as good
+    func quick(path: Text) -> &Analysis {
+        root := s.root_of(path)
+        if !s.stale(root) || s.plain { return s.analysis(path) }
+        key: Text = "<quick> $(path)"
+        if s.stale(key) { s.analyses.remove(key); a := s.made(start_in(root), target_in(root), false, &s.overlay, path); s.analyses.insert(key, a) }
+        r := s.analyses.get(key) else { panic("unreachable") }
+        return r
+    }
+    // the whole standard library, as the file `like` sees it
+    func whole_std(like: Text) -> Text {
+        target := s.target_of(like)
+        key: Text = "<std> $(target)"
+        if s.stale(key) { s.analyses.remove(key); a := s.made(like, target, true, &s.overlay); s.analyses.insert(key, a) }
+        return key
+    }
+    func open_paths() -> Vector[Text] {
+        mut v: Vector[Text]
+        for k in s.docs.keys() { v.push_back(*k) }
+        core::sort::sort(v.as_slice())
+        return v
+    }
+    func has_work() -> bool { if s.dirty { return true }; for k in s.docs.keys() { if s.stale(s.root_of(*k)) { return true } }; return false }
+
+    // analyses the open documents again where needed and sends the diagnostics that changed (when the editor is quiet)
+    func publish() {
+        s.dirty = false
+        open := s.open_paths()
+        mut roots: Vector[Text]
+        for p in open { s.analysis(p); add_new(&roots, s.root_of(p)) }
+        s.forget_others(&roots)
+        mut by_uri: core::map::HashMap[Text, Vector[Text]]
+        mut uris: Vector[Text]
+        mut seen: core::map::HashSet[Text]
+        for p in open { u := s.uri(p); if !by_uri.contains(u) { none_: Vector[Text]; by_uri.insert(u, none_); uris.push_back(u) } }
+        for u in s.published.keys() { if !by_uri.contains(*u) { none_: Vector[Text]; by_uri.insert(*u, none_); uris.push_back(*u) } }
+        for p in roots {
+            a := s.analyses.get(p) else { continue }
+            for n in a.notes {
+                if a.std_files.contains(n.file) && (s.plain || !s.docs.contains(n.file)) { continue }          // the standard library only when it is open
+                if s.docs.contains(n.file) && s.root_of(n.file) != p { continue }                               // the program that it belongs to reports it
+                u := s.uri(n.file)
+                if !seen.insert("$(u)|$(n.line):$(n.col):$(n.msg)") { continue }
+                x := obj(["range", s.range(n.file, n.line, n.col, n.line, n.end), "severity", num(if n.warning then 2 else 1), "source", json_str("gawin"),
+                    "message", json_str(if n.hint.len == 0 then n.msg else "$(n.msg)\nhelp: $(n.hint)"), "tags", if n.msg.starts_with("unused variable") then "[1]" else ""])
+                if !by_uri.contains(u) { none_: Vector[Text]; by_uri.insert(u, none_); uris.push_back(u) }
+                l := by_uri.get(u) else { continue }
+                l.push_back(x)
+            }
+        }
+        if !s.plain { for p in open { l := by_uri.get(s.uri(p)) else { continue }; for x in s.check_wishes(p) { l.push_back(x) } } }
+        core::sort::sort(uris.as_slice())
+        for u in uris {
+            l := by_uri.get(u) else { continue }
+            now := arr(l)
+            old := s.published.get(u)
+            if old { if *old == now { continue } }
+            s.notify("textDocument/publishDiagnostics", obj(["uri", json_str(u), "diagnostics", now]))
+            s.published.insert(u, now)
+            if l.len() == 0 && !s.is_open_uri(u) { s.published.remove(u) }
+        }
+    }
+    // `//@win46`, or two different targets in one file
+    func check_wishes(path: Text) -> Vector[Text] {
+        mut out: Vector[Text]
+        mut first: Text = ""
+        for w in wishes(s.text(path)) {
+            mut msg: Text = ""
+            if w.target.len == 0 {
+                mut names: Text = ""
+                for i, m in target_marks() { if i < 9 { names = "$(names)$(if i > 0 then " " else "")@$(m.name)" } }
+                msg = "there is no target '@$(w.name)'\nhelp: $(names)"
+            }
+            else if first.len > 0 && first != w.target { msg = "this file is already looked at for $(first)\nhelp: one `//@target` line is enough; the first one counts" }
+            else { first = w.target }
+            if msg.len > 0 { out.push_back(obj(["range", s.range(path, w.line, w.col, w.line, w.col + 1 + w.name.len as i32), "severity", "2", "source", json_str("gawin"), "message", json_str(msg)])) }
+        }
+        return out
+    }
+    func forget_others(roots: &Vector[Text]) {                 // analyses of programs that have no open file any more
+        mut gone: Vector[Text]
+        for k in s.analyses.keys() { if !has_text(roots, *k) && !k.starts_with("<std>") && !(k.starts_with("<quick> ") && s.docs.contains(cut(*k, 8, k.len))) { gone.push_back(*k) } }
+        for k in gone { s.analyses.remove(k) }
+    }
+    // A file was closed: its analyses go at once, unless another open file belongs to the same program. (forget_others waits until
+    // the editor is quiet, and until then every file that was only looked at for a moment would stay in memory.)
+    func forget_closed(path: Text) {
+        s.analyses.remove("<quick> $(path)")
+        known := s.roots.get(path) else { return }
+        root := *known
+        for k in s.docs.keys() { r := s.roots.get(*k) else { return }; if *r == root { return } }
+        s.analyses.remove(root)
+    }
+    func is_open_uri(u: Text) -> bool { for d in s.docs.values() { if d.uri == u { return true } }; return false }
+
+    // ---- documents
+    func changed(path: Text) { s.edits += 1; s.line_tables.remove(path); s.dirty = true }
+    func did_open(j: &Json, p: usize) {
+        uri := j.text(p, "textDocument.uri")
+        mut path := s.path_in(j, p)
+        s.changed(path)
+        t := j.text(p, "textDocument.text")
+        as_saved := t == read_all(path)
+        s.overlay.insert(path, t)
+        s.disk_texts.remove(path)
+        s.published.remove(uri)                                // an editor wants to hear about a file that it opens
+        s.docs.insert(path, Doc { uri: uri, text: t, changed: if as_saved then 0 else s.edits, shape: shape_of(t) })          // 0: an analysis that read it from the disk is still right
+        if !as_saved { s.new_shape() }
+    }
+    func did_change(j: &Json, p: usize) {
+        path := s.path_in(j, p)
+        d := s.docs.get(path) else { return }
+        for ch in j.list(p, "contentChanges") {
+            t := j.text(ch, "text")
+            if !j.has(ch, "range") { *mut d.text = t; continue }
+            l := lines_of(d.text)
+            mut a := offset_in(&l, j, j.get(ch, "range.start"))
+            mut b := offset_in(&l, j, j.get(ch, "range.end"))
+            if b < a { x := a; a = b; b = x }
+            *mut d.text = "$(cut(d.text, 0, a))$(t)$(cut(d.text, b, d.text.len))"
+        }
+        s.changed(path)
+        *mut d.changed = s.edits
+        s.overlay.insert(path, d.text)
+        now := shape_of(d.text)
+        if now != d.shape { *mut d.shape = now; s.new_shape() }
+    }
+    func did_close(j: &Json, p: usize) {
+        path := s.path_in(j, p)
+        d := s.docs.get(path) else { return }
+        as_saved := d.text == read_all(path)
+        s.docs.remove(path)
+        s.forget_closed(path)
+        s.overlay.remove(path)
+        s.disk_texts.remove(path)
+        s.changed(path)
+        if as_saved { return }
+        s.new_shape()
+        s.disk += 1                                            // what was in the editor may differ from the file
+    }
+    func disk_changed() {
+        s.disk += 1
+        s.new_shape()
+        s.disk_texts.clear()
+        s.line_tables.clear()
+        s.dirty = true
+    }
+
+    func notification(method: Text, j: &Json, p: usize) {
+        if method == "textDocument/didOpen" { s.did_open(j, p) }
+        else if method == "textDocument/didChange" { s.did_change(j, p) }
+        else if method == "textDocument/didClose" { s.did_close(j, p) }
+        else if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" { s.disk_changed() }
+        else if method == "workspace/didChangeConfiguration" { s.configure(j, j.key(p, "settings")); s.analyses.clear(); s.new_shape(); s.dirty = true }
+        else if method == "workspace/didChangeWorkspaceFolders" {
+            for f in j.list(p, "event.added") { s.folders.push_back(s.paths.of(uri_to_path(j.text(f, "uri")))) }
+            for f in j.list(p, "event.removed") {
+                gone := s.paths.of(uri_to_path(j.text(f, "uri")))
+                mut left: Vector[Text]
+                for x in s.folders { if x != gone { left.push_back(x) } }
+                s.folders = left
+            }
+            s.new_shape()
+        }
+    }
+    func request(method: Text, j: &Json, p: usize) -> Text {
+        if method == "initialize" { return s.initialize(j, p) }
+        if method == "shutdown" { s.stopping = true; return "null" }
+        if method == "textDocument/hover" { return s.hover(&s.where(j, p)) }
+        if method == "textDocument/definition" || method == "textDocument/declaration" { return s.definition(&s.where(j, p)) }
+        if method == "textDocument/typeDefinition" { return s.type_definition(&s.where(j, p)) }
+        if method == "textDocument/references" { return s.references(&s.where(j, p), j.flag(p, "context.includeDeclaration", true)) }
+        if method == "textDocument/documentHighlight" { return s.highlights(&s.where(j, p)) }
+        if method == "textDocument/prepareRename" { return s.prepare_rename(&s.where(j, p)) }
+        if method == "textDocument/rename" { return s.rename(&s.where(j, p), j.text(p, "newName")) }
+        if method == "textDocument/completion" { return s.completion(&s.where(j, p)) }
+        if method == "textDocument/signatureHelp" { return s.signature_help(&s.where(j, p)) }
+        if method == "textDocument/documentSymbol" { return s.document_symbols(s.path_in(j, p)) }
+        if method == "workspace/symbol" { return s.workspace_symbols(j.text(p, "query")) }
+        if method == "textDocument/foldingRange" { return arr(&folding_ranges(s.text(s.path_in(j, p)))) }
+        if method == "textDocument/formatting" { return s.format(s.path_in(j, p), j.int(p, "options.tabSize", 4), j.flag(p, "options.insertSpaces", true)) }
+        if method == "textDocument/semanticTokens/full" { return s.tokens(s.path_in(j, p)) }
+        if method == "textDocument/inlayHint" { return s.hints(s.path_in(j, p), j.int(p, "range.start.line"), j.int(p, "range.end.line", 1 << 30)) }
+        if method == "textDocument/codeAction" { return s.code_actions(j, p) }
+        s.code = -32601
+        s.problem = "method not supported by gawinls: $(method)"
+        return "null"
+    }
+    func initialize(j: &Json, p: usize) -> Text {
+        caps := j.key(p, "capabilities")
+        s.snippets = j.flag(caps, "textDocument.completion.completionItem.snippetSupport", false)
+        s.nested_symbols = j.flag(caps, "textDocument.documentSymbol.hierarchicalDocumentSymbolSupport", false)
+        formats := j.get(caps, "textDocument.hover.contentFormat")
+        if j.kind(formats) == JKind::list { s.markdown = false; for f in j.node(formats).items { if j.node(f).s == "markdown" { s.markdown = true } } }
+        utf8_columns = false
+        for e in j.list(caps, "general.positionEncodings") { if j.node(e).s == "utf-8" { utf8_columns = true } }
+        for f in j.list(p, "workspaceFolders") { s.folders.push_back(s.paths.of(uri_to_path(j.text(f, "uri")))) }
+        root := j.text(p, "rootUri")
+        if s.folders.len() == 0 && root.len > 0 { s.folders.push_back(s.paths.of(uri_to_path(root))) }
+        root_path := j.text(p, "rootPath")
+        if s.folders.len() == 0 && root_path.len > 0 { s.folders.push_back(s.paths.of(root_path)) }
+        s.configure(j, j.key(p, "initializationOptions"))
+        if s.std_dir.len == 0 { s.log("cannot find the Gawin standard library; set gawin.stdPath or GAWIN_STD", 1) }
+        else { s.log("standard library: $(s.std_dir), target: $(s.target_name())", 3) }
+        yes_: Text = "true"
+        c := obj([
+            "positionEncoding", json_str(if utf8_columns then "utf-8" else "utf-16"),
+            "textDocumentSync", "{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":false}}",
+            "hoverProvider", yes_, "definitionProvider", yes_, "declarationProvider", yes_, "typeDefinitionProvider", yes_, "referencesProvider", yes_, "documentHighlightProvider", yes_,
+            "renameProvider", "{\"prepareProvider\":true}",
+            "completionProvider", "{\"triggerCharacters\":[\".\",\":\",\"@\"],\"resolveProvider\":false}",
+            "signatureHelpProvider", "{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}",
+            "documentSymbolProvider", yes_, "workspaceSymbolProvider", yes_, "foldingRangeProvider", yes_, "documentFormattingProvider", yes_, "documentRangeFormattingProvider", "false",
+            "codeActionProvider", "{\"codeActionKinds\":[\"quickfix\"]}", "inlayHintProvider", yes_,
+            "semanticTokensProvider", "{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"function\",\"method\",\"variable\",\"parameter\",\"property\",\"typeParameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\"]},\"full\":true,\"range\":false}",
+            "workspace", "{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true}}"])
+        return obj(["capabilities", c, "serverInfo", obj(["name", json_str("gawinls"), "version", json_str("$(LS_VERSION)")])])
+    }
+
+    // ---- one message
+    func handle(body: Text) -> bool {
+        j := parse_json(body) else { send(obj(["jsonrpc", json_str("2.0"), "id", "null", "error", obj(["code", "-32700", "message", json_str("parse error: $(err)")])])); return true }
+        m := j.root()
+        method := j.text(m, "method")
+        p := j.key(m, "params")
+        if method == "exit" { return false }
+        if method.len == 0 { return true }                     // an answer to something we asked
+        if !j.has(m, "id") {
+            if method == "initialized" { s.started = true } else { s.notification(method, &j, p) }
+            return true
+        }
+        s.code = 0
+        mut result: Text = "null"
+        if s.stopping && method != "shutdown" { s.code = -32600; s.problem = "the server is shutting down" } else { result = s.request(method, &j, p) }
+        id := j.written(j.key(m, "id"))
+        if s.code != 0 { send(obj(["jsonrpc", json_str("2.0"), "id", id, "error", obj(["code", num(s.code), "message", json_str(s.problem)])])) }
+        else { send(obj(["jsonrpc", json_str("2.0"), "id", id, "result", result])) }
+        if method == "initialize" { s.started = true }
+        return true
+    }
+}
+// the lines that decide which files belong together
+func shape_of(t: Text) -> u64 {
+    mut h: u64 = 14695981039346656037
+    mut more := false
+    for l in t.split('\n') {
+        x := l.trim()
+        if !more && !x.starts_with("import") && !x.starts_with("module") && !x.contains("func main(") { continue }
+        more = x.ends_with(",")                                // module a,
+        for b in x { h = (h ^ (b as u64)) *% 1099511628211 }
+        h = (h ^ 10) *% 1099511628211
+    }
+    for b in wished_target(t) { h = (h ^ (b as u64)) *% 1099511628211 }          // //@win64
+    return h
+}
+func offset_in(l: &Lines, j: &Json, at: usize) -> usize {
+    ln := larger(j.int(at, "line") as i64, 0) as i32
+    if ln as usize >= l.count() { return l.s.len }
+    o := l.offset(ln, byte_col(l.line(ln), j.int(at, "character")))
+    return if o > l.s.len then l.s.len else o
+}

@@ -1,0 +1,11 @@
+// error: cannot move 'v'
+import core::vector
+variant E { A (Vector[i32])  N }
+func take(v: Vector[i32]) { println(v.len()) }
+func f(e: &E) {
+    match e {
+        E::A(v) then take(v)
+        E::N then println(0)
+    }
+}
+func main() { f(&E::N) }

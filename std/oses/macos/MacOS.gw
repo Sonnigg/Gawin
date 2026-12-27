@@ -1,0 +1,6 @@
+module oses::macos
+
+pub unsafe[unsafe /* this is the context, meaning in what block you can use everything in here */] {
+
+    
+}

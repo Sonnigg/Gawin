@@ -1,52 +1,55 @@
-module std::core::vector
-module core::vector
-
+module std::core::vector, core::vector, vector
 //@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
 
 pub unsafe {
-    pub struct Vector[type T] {
-    exposed mut:
-        data: ptr[T]
-        len : usize
+    __ABI pub struct Vector[T] {
+        data: ptr[T],
+        len : usize,
         cap : usize
     }
 }
 
-const #INITIAL_CAPACITY: u16 = 256 // this is internal
+const #INITIAL_CAPACITY: usize = 256 // this is internal via the fuzzy operator (#...)
 
 for static Vector[type T] => {
     pub unsafe {
-        pub func new() -> Vector[T], Definitely(!!str) {
-            ptr := malloc(sizeof(T) * #INITIAL_CAPACITY) else {
-                return !!Error("[ERROR]: Not enough memory available for allocation (Vector::new() allocation failure malloc).")
+        __ABI pub func new(capacity: usize = #INITIAL_CAPACITY) -> Vector[T], !!str {
+            ptr := malloc_grt(sizeof(T) * capacity) else {
+                return !!Error("[ERROR]: Not enough memory available for allocation (Vector::new() allocation failure malloc_grt).")
             }
 
             return Vector[T] {
                 data: ptr
                 len : 0
-                cap : #INITIAL_CAPACITY as usize
+                cap : capacity
             }
         }
 
-        pub func drop(inst: Vector[T]) -> void {
-            free(inst.data)
+        __ABI pub func drop(mut inst: Vector[T]) -> void {
+            for i: usize := 0; i < inst.len; i += 1 {
+                __DROP_IN_PLACE(inst.data[i])
+            }
+            free_grt(inst.data)
             inst.len = 0
             inst.cap = 0
         }
     }
 }
 
-for vec: Vector[type T] => {
+for *mut vec: Vector[type T] => {
     pub unsafe {
-        pub func push_back(value: T) -> void, Definitely(!!str) {
+        // ?void(...) in return signature means you do not have to explicitly use else { ... } everytime you call this function
+        __ABI pub func push_back(value: T) -> void, ?void(!!str) {
             if vec.len == vec.cap {
-                new_cap := (vec.cap * 1.5) as usize
+                tmp := vec.cap + vec.cap / 2      // grow by 1.5x (integer arithmetic: Gawin has no implicit int/float mixing)
+                new_cap := if tmp == vec.cap then tmp + 1 else tmp // this also handles the vec.cap == 0 case which then becomes 1 for new_cap
 
-                new_ptr := realloc(
+                new_ptr := realloc_grt(
                     vec.data,
                     sizeof(T) * new_cap
                 ) else {
-                    return !!Error("[ERROR]: Not enough memory available for reallocation (vec.push_back(T) reallocation failure realloc).")
+                    return !!Error("[ERROR]: Not enough memory available for reallocation (vec.push_back(T) reallocation failure realloc_grt).")
                 }
 
                 vec.data = new_ptr  // move
@@ -56,21 +59,123 @@ for vec: Vector[type T] => {
             vec.data[vec.len] = value
             vec.len += 1
         }
+    }
+}
 
-        pub func clone() -> Vector[T], Definitely(!!str) {
+for vec: Vector[type T] => {
+    pub unsafe {
+        // optional at because it returns ?T
+        __ABI pub func oat(idx: usize) -> ?T {
+            if vec.len == 0 || idx >= vec.len {
+                return none
+            }
+            // the vector keeps its element, so one that owns memory is cloned
+            const if __COPYABLE(T) { return vec.data[idx] }
+            else { const if T: core::traits::Cloneable { return vec.data[idx].clone() }
+            else {
+                const if !__HAS(T, "clone") { __COMPILE_STOP("a '$(T)' cannot be copied out of a Vector: give it a clone()") }
+                return vec.data[idx].clone() else { return none }
+            } }
+        }
+
+        // error at because it returns T, !!str
+        __ABI pub func eat(idx: usize) -> T, !!str {
+            if vec.len == 0 || idx >= vec.len {
+                return !!Error("[ERROR]: Could not access index $(idx) because it is out of bounds of the array, the length is $(vec.len).")
+            }
+            // the vector keeps its element, so one that owns memory is cloned
+            const if __COPYABLE(T) { return vec.data[idx] }
+            else { const if T: core::traits::Cloneable { return vec.data[idx].clone() }
+            else {
+                const if !__HAS(T, "clone") { __COMPILE_STOP("a '$(T)' cannot be copied out of a Vector: give it a clone()") }
+                return vec.data[idx].clone() else { return !!Error(err) }
+            } }
+        }
+
+        // normal at because it returns T, panics if out of bounds
+        __ABI pub func at(idx: usize, line: i32 = __LINE) -> T {
+            return vec.eat(idx) else { panic(err, line) }
+        }
+
+        __ABI pub func sub_vec(
+            start: usize,
+            end: ?usize
+        ) -> Vector[T],
+        !!str
+        {
+            mut new_end := end.unpack() else { vec.len - 1 }
+
+            if start >= vec.len {
+                return Vector[T]::new(0) else { return !!Error(err) }
+            }
+
+            if new_end >= vec.len {
+                new_end = vec.len - 1
+            }
+
+            if new_end < start {
+                return Vector[T]::new(0) else { return !!Error(err) }
+            }
+
+            slice_len := new_end - start + 1
+
+            mut result := Vector[T]::new(slice_len) else { return !!Error(err) }
+
+            for i := start; i <= new_end; i += 1 {
+                result.push_back(vec.data[i]) else { return !!Error(err) }
+            }
+
+            return result
+        }
+    }
+        
+    __ABI pub func length() -> usize {
+        return vec.len
+    }
+
+    __ABI pub func len() -> usize {
+        return vec.len
+    }
+
+    __ABI pub func capacity() -> usize {
+        return vec.cap
+    }
+
+    __ABI pub func cap() -> usize {
+        return vec.cap
+    }
+
+    __ABI pub func as_slice() -> []T {
+        return []T {
+            data: vec.data
+            len : vec.len
+        }
+    }
+
+    __ABI pub func as_str() -> str {
+        return vec.as_slice().as_str()
+    }
+}
+
+for vec: Vector[type T: Cloneable] => {
+    pub unsafe {
+        // ?void(...) in return signature means you do not have to explicitly use else { ... } everytime you call this function
+        //
+        // deep copies the Vector
+        __ABI pub func clone() -> Vector[T], ?void(!!str) {
             new_cap := vec.cap
             new_len := vec.len
             new_size := sizeof(T) * new_cap
             
-            new_data := malloc(new_size) else {
-                return !!Error("[ERROR]: Not enough memory available for allocation (vec.clone() allocation failure malloc).")
+            new_data := malloc_grt(new_size) as ptr[T] else {
+                return !!Error("[ERROR]: Not enough memory available for allocation (vec.clone() allocation failure malloc_grt).")
             }
 
             mut current_data := new_data
 
             // Loop through the existing elements and deeply clone each one
             for i := 0; i < new_len; i += 1 {
-                // Assuming T has its own .clone() method defined
+                // Assuming T has its own .clone() method defined -> has to have .clone() due to Cloneable
                 current_data[i] = vec.data[i].clone()
             }
 
@@ -81,52 +186,4 @@ for vec: Vector[type T] => {
             }
         }
     }
-
-    pub func at(idx: usize) -> T {
-        if idx >= vec.len {
-            eprintln("Given index surpasses the length of the vector, safe wrap-around (idx % vec.len) is used nonetheless.")
-        }
-        return vec.data[idx % vec.len]
-    }
-
-    pub func slice(start: usize, end: ?usize) -> []T, Definitely(!!str) {
-        mut new_end := end.unpack() else    { vec.len - 1 }
-        new_start := if start >= vec.len    { vec.len - 1 }
-        new_end = if new_end >= vec.len     { vec.len - 1 }
-        
-        // 1. Calculate length and total byte size
-        slice_len := new_end - new_start + 1
-        new_size := sizeof(T) * slice_len
-        
-        // 2. Allocate the exact memory needed
-        new_slice := malloc(new_size) as []T else {
-            return !!Error("[ERROR]: Not enough memory available for slice allocation (vec.slice(usize, ?usize) allocation failure malloc).")
-        }
-        
-        // 3. Populate using a local relative index
-        mut slice_idx: usize = 0
-        for idx := start, idx <= new_end, idx++ {
-            new_slice[slice_idx] = vec.data[idx]
-            slice_idx++
-        }
-        
-        return new_slice
-    }
-    
-    pub func length() -> usize {
-        return vec.len
-    }
-
-    pub func len() -> usize {
-        return vec.len
-    }
-
-    pub func capacity() -> usize {
-        return vec.cap
-    }
-
-    pub func cap() -> usize {
-        return vec.cap
-    }
-
 }

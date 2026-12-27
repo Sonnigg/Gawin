@@ -1,0 +1,50 @@
+module std::core::slices, core::slices, slices
+//@GRT-GW
+
+// A slice with memory of its own: what `.to_own()` of a slice gives. It is used like a slice (s[0], s.len, `for x in s`, an
+// argument where a []T is wanted), and frees its elements when it goes away.
+pub unsafe {
+    __ABI pub struct OwnSlice[T] {
+        data: ptr[T],
+        len : usize
+    }
+}
+
+for slice: []type T => {
+    pub func as_str() -> str {
+        return "$(slice)"
+    }
+
+    // a copy of all elements on the heap, which does not depend on where the slice looks into
+    pub func to_own() -> OwnSlice[T] {
+        n := slice.len
+        data := unsafe { malloc_grt(sizeof(T) * n) as ptr[T] }
+        for i: usize := 0; i < n; i += 1 {
+            const if T: core::traits::Cloneable { unsafe { data[i] = slice[i].clone() } }
+            else {
+                const if !__COPYABLE(T) { __COMPILE_STOP("a '$(T)' cannot be copied by to_own(): give it a clone()") }
+                unsafe { data[i] = slice[i] }
+            }
+        }
+        return OwnSlice[T] { data: data, len: n }
+    }
+}
+
+for static OwnSlice[type T] => {
+    pub unsafe {
+        __ABI pub func drop(mut inst: OwnSlice[T]) -> void {
+            for i: usize := 0; i < inst.len; i += 1 { __DROP_IN_PLACE(inst.data[i]) }
+            free_grt(inst.data)
+            inst.len = 0
+        }
+    }
+}
+
+for own: OwnSlice[type T] => {
+    pub unsafe {
+        pub func as_slice() -> []T { return []T { data: own.data, len: own.len } }
+    }
+    pub func len() -> usize { return own.len }
+    pub func as_str() -> str { return own.as_slice().as_str() }
+    pub func clone() -> OwnSlice[T] { return own.as_slice().to_own() }
+}

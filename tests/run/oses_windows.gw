@@ -1,0 +1,15 @@
+// targets: windows
+import oses
+import oses::windows
+
+func main() {
+    println(oses::os())
+    h := oses::windows::get_std_handle(oses::windows::STD_OUTPUT_HANDLE) else { println("no handle: $(err)"); return }
+    msg := "raw WriteFile\n".to_utf8()
+    n := oses::windows::write_file(h, msg.ptr as oses::windows::LPCVOID, msg.len as u32, 0 as oses::windows::LPOVERLAPPED) else { println("write failed: $(err)"); 0 }
+    println(n)
+    p := oses::windows::virtual_alloc(0 as ptr[void], 4096, oses::windows::MEM_COMMIT | oses::windows::MEM_RESERVE, oses::windows::PAGE_READWRITE) else { println("alloc failed"); return }
+    println(p as usize != 0)
+    oses::windows::virtual_free(p, 0, oses::windows::MEM_RELEASE) else { println("free failed: $(err)") }
+    println("done")
+}

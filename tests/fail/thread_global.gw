@@ -1,0 +1,8 @@
+// target: linux-x64
+// error: the global 'hits' can change while the thread 'work' uses it
+// help: make it `atomic`, put it into a thread::Mutex
+import thread
+mut hits: i32
+func deeper() { hits += 1 }
+func work(n: i32) { deeper() }
+func main() { t := thread::start(work, 1) else { return }; t.join(); println(hits) }

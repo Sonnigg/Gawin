@@ -1,0 +1,4 @@
+// error: 'through' changes what this reference looks at, but 'n' is not
+func poke(n: &i32) { *mut n = 2 }
+func through(n: &i32) { m := n; poke(m) }
+func main() { n := 1; through(&n) }

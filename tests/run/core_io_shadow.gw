@@ -1,0 +1,9 @@
+// a module's own println is used instead of core's; core's stays reachable as core::io::println
+func println(message: str) {
+    core::io::println("[mine] ", message)
+}
+
+func main() {
+    println("hello")
+    core::io::println("core: $(1 + 1)")
+}

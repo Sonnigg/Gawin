@@ -1,0 +1,4 @@
+// p.__name when an argument of the call has a method call in it
+struct P { a: i32 }
+for p: P => { func show(k: usize) { println(p.__name, " ", k) } }
+func main() { q := P { a: 1 }; q.show(1); q.show("abc".len()); q.show("abc".trim().len()) }

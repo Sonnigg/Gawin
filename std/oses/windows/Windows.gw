@@ -1,0 +1,129 @@
+module oses::windows
+
+pub unsafe[unsafe /* this is the context, meaning in what block you can use everything in here */] {
+    // module declaration in pub unsafe block meaning you can only use it in an unsafe context
+
+    pub type
+        UINT            = u32
+    pub type
+        DWORD           = u32
+    pub type
+        SIZE            = usize
+    pub type
+        PVOID           = ptr[void]
+    pub type
+        LPVOID          = ptr[void]
+    pub type
+        LPCVOID         = const ptr[void]
+    pub type
+        LPDWORD         = ptr[DWORD]
+    pub type
+        ULONGPTR        = usize
+    pub type 
+        OVERLAPPED      = struct["C"] OVERLAPPED { // ["C"] is deprecated in usage, but is kept for backward compatibility as Gawin targets C-layouts natively
+            internal: ULONGPTR
+            internal_high: ULONGPTR
+            variant["C"] DUMMYUNIONNAME {
+                struct["C"] DUMMYSTRUCTNAME {
+                    offset: DWORD
+                    offset_high: DWORD
+                },
+                pointer: PVOID
+            }
+            h_event: HANDLE
+        }
+    pub type
+        LPOVERLAPPED    = ptr[OVERLAPPED]
+    /*
+    typedef struct _OVERLAPPED {
+        ULONG_PTR Internal;
+        ULONG_PTR InternalHigh;
+        union {
+            struct {
+                DWORD Offset;
+                DWORD OffsetHigh;
+            } DUMMYSTRUCTNAME;
+            PVOID Pointer;
+        } DUMMYUNIONNAME;
+
+        HANDLE  hEvent;
+    } OVERLAPPED, *LPOVERLAPPED;
+    */
+    pub type
+        BOOL            = bool32
+    pub type
+        HANDLE          = ptr[void] // Gawin doesn't have an opaque pointer type; ptr[void] is the best analogy
+
+    pub const MEM_COMMIT        := 0x00001000
+    pub const MEM_RESERVE       := 0x00002000
+    pub const PAGE_READWRITE    := 0x04
+    pub const MEM_RELEASE       := 0x00008000
+
+    pub const STD_INPUT_HANDLE : DWORD := -10 as DWORD
+    pub const STD_OUTPUT_HANDLE: DWORD := -11 as DWORD
+    pub const STD_ERROR_HANDLE : DWORD := -12 as DWORD
+
+    // ---- kernel32 imports (stdcall on x86; the linker resolves them through kernel32.dll)
+    extern "kernel32" stdcall func VirtualAlloc(lp_address: LPVOID, dw_size: SIZE, fl_allocation_type: DWORD, fl_protect: DWORD) -> LPVOID
+    extern "kernel32" stdcall func VirtualFree(lp_address: LPVOID, dw_size: SIZE, dw_free_type: DWORD) -> BOOL
+    extern "kernel32" stdcall func WriteFile(h_file: HANDLE, lp_buffer: LPCVOID, n: DWORD, written: LPDWORD, ov: LPOVERLAPPED) -> BOOL
+    extern "kernel32" stdcall func ReadFile(h_file: HANDLE, lp_buffer: LPVOID, n: DWORD, read: LPDWORD, ov: LPOVERLAPPED) -> BOOL
+    extern "kernel32" stdcall func GetStdHandle(n_std_handle: DWORD) -> HANDLE
+    extern "kernel32" stdcall func ExitProcess(u_exit_code: UINT) -> void
+    extern "kernel32" stdcall func GetLastError() -> DWORD
+
+    // The wrappers below report failures as `!!DWORD`: the Win32 error code from GetLastError().
+    // (`!!T` is the error path only: success values are returned normally.)
+
+    pub func virtual_alloc(lp_address: LPVOID, dw_size: SIZE, fl_allocation_type: DWORD, fl_protect: DWORD) -> LPVOID, !!DWORD {
+        p := VirtualAlloc(lp_address, dw_size, fl_allocation_type, fl_protect)
+        if p as usize == 0 { return !!Error(GetLastError()) }
+        return p
+    }
+    // LPVOID __stdcall VirtualAlloc(LPVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect)
+
+    pub func virtual_free(lp_address: LPVOID, dw_size: SIZE, dw_free_type: DWORD) -> !!DWORD {
+        if VirtualFree(lp_address, dw_size, dw_free_type) == 0 { return !!Error(GetLastError()) }
+    }
+    // BOOL __stdcall VirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType)
+
+    // returns the number of bytes written
+    pub func write_file(
+        h_file: HANDLE,
+        lp_buffer: LPCVOID,
+        n_number_of_bytes_to_write: DWORD,
+        lp_overlapped: LPOVERLAPPED
+    ) -> DWORD, !!DWORD {
+        flush()                                     // keep the order with println output
+        mut written: DWORD := 0
+        if WriteFile(h_file, lp_buffer, n_number_of_bytes_to_write, &written as LPDWORD, lp_overlapped) == 0 { return !!Error(GetLastError()) }
+        return written
+    }
+    // BOOL __stdcall WriteFile(HANDLE hFile, LPCVOID lpBuffer, DWORD nNumberOfBytesToWrite, LPDWORD lpNumberOfBytesWritten, LPOVERLAPPED lpOverlapped)
+
+    // returns the number of bytes read (0 at end of file)
+    pub func read_file(
+        h_file: HANDLE,
+        lp_buffer: LPVOID,
+        n_number_of_bytes_to_read: DWORD,
+        lp_overlapped: LPOVERLAPPED
+    ) -> DWORD, !!DWORD {
+        mut got: DWORD := 0
+        if ReadFile(h_file, lp_buffer, n_number_of_bytes_to_read, &got as LPDWORD, lp_overlapped) == 0 { return !!Error(GetLastError()) }
+        return got
+    }
+    // BOOL __stdcall ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead, LPDWORD lpNumberOfBytesRead, LPOVERLAPPED lpOverlapped)
+
+    pub func get_std_handle(n_std_handle: DWORD) -> HANDLE, !!DWORD {
+        h := GetStdHandle(n_std_handle)
+        if h as isize == -1 { return !!Error(GetLastError()) }
+        return h
+    }
+    // HANDLE __stdcall GetStdHandle(DWORD nStdHandle)
+
+    pub func exit_process(u_exit_code: UINT) -> void {
+        flush()
+        ExitProcess(u_exit_code)
+    }
+    // void __stdcall ExitProcess(UINT uExitCode)
+}

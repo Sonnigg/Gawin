@@ -1,0 +1,11 @@
+// an unhandled `?void(!!E)` error panics with its message
+func check(n: i32) -> i32, ?void(!!str) {
+    if n < 0 { return !!Error("negative input") }
+    return n * 2
+}
+func main() {
+    a := check(21)
+    println(a)
+    b := check(-1)
+    println(b)
+}

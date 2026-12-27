@@ -1,0 +1,5 @@
+// error: struct 'Cart' is private to module 'shop'
+// flags: --check-all
+import "../modules/shop"
+for x: shop::Cart => { pub func z() -> i64 { return x.total } }
+func main() {}

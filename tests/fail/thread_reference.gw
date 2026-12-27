@@ -1,0 +1,14 @@
+// error: a '&i32' cannot go to another thread: it looks into memory of this one
+// error: a 'Part' cannot go to another thread
+// error: a '[]i32' cannot go to another thread
+import thread
+struct Part { items: []i32 }
+func by_ref(n: &i32) { }
+func part(p: Part) { }
+func main() {
+    x := 5
+    a: [3]i32 = [1, 2, 3]
+    { t := thread::start(by_ref, &x) else { return }; t.join() }
+    { t := thread::start(part, Part { items: a }) else { return }; t.join() }
+    c := thread::Channel[[]i32]::new()
+}

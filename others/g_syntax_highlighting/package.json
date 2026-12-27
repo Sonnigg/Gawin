@@ -1,29 +1,51 @@
 {
   "name": "gawin-syntax-highlighting",
-  "displayName": "Gawin Syntax Highlighting",
-  "description": "Syntax highlighting, snippets, and file icon support for Gawin language files (.g, .gawin, .gwin, .gw and g.mod).",
-  "version": "0.0.1",
-  "publisher": "Gawin Programming Language",
+  "displayName": "Gawin",
+  "description": "Gawin language support: syntax highlighting, snippets, and the gawinls language server (diagnostics, hover, go to definition, references, rename, completion, formatting, inlay hints, semantic highlighting).",
+  "version": "0.2.0",
+  "publisher": "sonnigg",
+  "license": "MIT",
   "engines": {
-    "vscode": "^1.60.0"
+    "vscode": "^1.82.0"
   },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:gawin",
+    "workspaceContains:**/gawin.pl"
+  ],
   "scripts": {
-    "package": "npx vsce package"
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {
-    "@vscode/vsce": "^2.0.0"
+    "@vscode/vsce": "^3.2.0"
   },
   "categories": [
     "Programming Languages",
-    "Snippets"
+    "Snippets",
+    "Formatters",
+    "Linters"
+  ],
+  "keywords": [
+    "gawin",
+    "language server",
+    "lsp"
   ],
   "icon": "g_logo.png",
   "contributes": {
     "languages": [
       {
         "id": "gawin",
-        "aliases": ["Gawin", "G", "gawin", "g"],
-        "extensions": [".g", ".gw"],
+        "aliases": [
+          "Gawin",
+          "gawin"
+        ],
+        "extensions": [
+          ".gw",
+          ".g"
+        ],
         "configuration": "./language-configuration.json",
         "icon": {
           "dark": "g_logo_ext.png",
@@ -31,15 +53,10 @@
         }
       },
       {
-        "id": "mawin",
-        "aliases": ["Mawin", "M", "mawin", "m"],
-        "extensions": [".gawin", ".gwin"],
-        "filenames": ["g.mod", "GVERSION", "GERSION"],
-        "configuration": "./language-configuration.json",
-        "icon": {
-          "dark": "g_meta_ext.png",
-          "light": "g_meta_ext.png"
-        }
+        "id": "perl",
+        "filenames": [
+          "gawin.lock"
+        ]
       }
     ],
     "grammars": [
@@ -47,23 +64,95 @@
         "language": "gawin",
         "scopeName": "source.gawin",
         "path": "./syntaxes/g.tmLanguage.json"
-      },
-      {
-        "language": "mawin",
-        "scopeName": "source.mawin",
-        "path": "./syntaxes/m.tmLanguage.json"
       }
     ],
     "snippets": [
       {
         "language": "gawin",
         "path": "./snippets/g.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "gawin.restartServer",
+        "title": "Gawin: Restart Language Server"
       },
       {
-        "language": "mawin",
-        "path": "./snippets/m.json"
+        "command": "gawin.showOutput",
+        "title": "Gawin: Show Language Server Output"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Gawin",
+      "properties": {
+        "gawin.server.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path of `gawinls` (`gawinls.exe` on Windows). Empty: look in `bin/` and `gawinls/` of the workspace folders and their parents, then on `PATH`."
+        },
+        "gawin.server.logFile": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Write every protocol message to this file (for debugging the setup). Empty: no log."
+        },
+        "gawin.stdPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The Gawin standard library folder (the one that contains `grt`). Empty: `$GAWIN_STD`, the `std` folder next to `gawinls`, or a `std` folder in the workspace."
+        },
+        "gawin.target": {
+          "type": "string",
+          "default": "",
+          "enum": [
+            "",
+            "linux-x64",
+            "linux-x86",
+            "linux-arm64",
+            "linux-arm32",
+            "windows-x64",
+            "windows-x86",
+            "windows-arm64",
+            "windows-arm32",
+            "browser-wasm32",
+            "none-x64",
+            "none-arm64"
+          ],
+          "markdownDescription": "The target the code is checked for: it decides `__MYOS`, `__ARCH`, which platform files of the standard library are used and what `str` is. Empty: this machine."
+        },
+        "gawin.includeDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Extra import folders (like `gawinc -I`). gwpm packages and their locked dependencies are found automatically."
+        },
+        "gawin.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the inferred type after `name :=` and loop variables."
+        },
+        "gawin.formatting.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Offer **Format Document** (re-indents by bracket depth, trims trailing spaces; strings and comments are never changed)."
+        },
+        "gawin.semanticTokens.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Colour names by what they are (module, type, function, parameter, field, ...) on top of the grammar."
+        },
+        "gawin.diagnostics.delay": {
+          "type": "number",
+          "default": 200,
+          "minimum": 0,
+          "markdownDescription": "Milliseconds without typing before the files are checked again."
+        }
+      }
+    }
   },
-  "repository": {}
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sonnigg/Gawin.git"
+  }
 }

@@ -1,0 +1,4 @@
+// error: function 'with_tax' is in module 'shop', which is not imported here
+// help: add `import shop` at the top of this file (or of another file of this module)
+import "../modules/mid"
+func main() { println(mid::price_of("a"), shop::with_tax(1)) }

@@ -1,0 +1,3 @@
+// error: cannot infer generic parameter 'T' of 'make'
+func make[type T]() -> ?T { return none }
+func main() { x := make(); println(x) }

@@ -1,0 +1,38 @@
+// generic functions, structs, receivers, defaults and inference
+struct Pair[type A, type B] {
+    a: A
+    b: B
+}
+
+for p: Pair[type A, type B] => {
+    func swap() -> Pair[B, A] { return Pair[B, A] { a: p.b, b: p.a } }
+    func first() -> A { return p.a }
+}
+
+func largest[type T](xs: []T) -> T {
+    mut best := xs[0]
+    for x in xs { if x > best { best = x } }
+    return best
+}
+
+func count_if[type T](xs: []T, want: T) -> usize {
+    mut n: usize := 0
+    for x in xs { if x == want { n += 1 } }
+    return n
+}
+
+func describe[type T = i64](v: T) -> str { return "<$(v)>" }
+
+func main() {
+    p := Pair[i32, str] { a: 1, b: "x" }
+    q := p.swap()
+    println("$(q.a) $(q.b) $(p.first())")
+    ints := [3, 9, 4]
+    println(largest(ints))
+    floats := [1.5, -2.0, 0.25]
+    println(largest(floats))
+    println(count_if(["a", "b", "a"], "a"))
+    println(describe(5))
+    println(describe("hi"))
+    println(describe(true))
+}

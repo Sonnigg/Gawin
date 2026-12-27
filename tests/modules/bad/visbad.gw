@@ -1,0 +1,6 @@
+// a file of module visshapes in another folder (imported as bad::visbad) that (wrongly) uses a `#` name of
+// visshapes.gw. `import visshapes` brings the rest of its own module, which lives in tests/modules.
+module visshapes
+import "../visshapes"
+
+pub func uses_file_private() -> i32 { return #twice(1) }

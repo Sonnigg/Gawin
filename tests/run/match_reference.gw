@@ -1,0 +1,49 @@
+// `match` on a reference looks through it: variants, optionals, enums, integers; bindings borrow
+variant Expr {
+    Num (i64)
+    Name (String)
+    Add (Vector[Expr])
+}
+enum Color { red, green }
+
+func eval(e: &Expr) -> i64 {
+    return match e {
+        Expr::Num(n) then n
+        Expr::Name(s) then s.len() as i64
+        Expr::Add(xs) then {
+            mut t: i64 = 0
+            for x in xs.as_slice() { t += eval(&x) }
+            t
+        }
+    }
+}
+func opt(o: &?i32) -> i32 { return match o {
+        none then -1
+        v then v
+    } }
+func col(c: &Color) -> str {
+    return match c {
+        .red then "red"
+        .green then "green"
+    }
+}
+func num(n: &i32) -> str {
+    return match n {
+        1 then "one"
+        2..=5 then "few"
+        default then "many"
+    }
+}
+
+func main() {
+    mut v: Vector[Expr]
+    v.push_back(Expr::Num(4))
+    v.push_back(Expr::Name("abc".to_string()))
+    e := Expr::Add(v)
+    println(eval(&e), " ", eval(&e))
+    a: ?i32 := 7
+    b: ?i32 := none
+    println(opt(&a), " ", opt(&b))
+    c := Color::green
+    println(col(&c), " ", num(&1), " ", num(&4), " ", num(&9))
+}

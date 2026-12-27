@@ -1,0 +1,4 @@
+// error: this changes a value through a reference
+struct P { x: i32 }
+func poke(p: &P) { p.x = 1 }
+func main() { mut p := P { x: 0 }; poke(&p) }

@@ -1,0 +1,110 @@
+// gawinls - the Gawin language server, written in Gawin: reading and writing messages, and the command line.
+//
+//   gawinls                 serves the Language Server Protocol on standard input and output (what editors run)
+//   gawinls --check <file>  prints the diagnostics of a file the way the server sees them
+//   gawinls --log <file>    also writes every message to a file
+//
+// Diagnostics, types and references come from the compiler itself (gawinc/gw/src), run on the texts in the editor. All
+// files are in the compiler's module, because they use its tables directly.
+module gawinc
+import core::vector
+
+struct Input {                  // standard input, read in blocks
+    buf: Vector[u8]
+    at: usize
+    end: bool
+}
+for *mut n: Input => {
+    func fill() {
+        mut block := Vector[u8]::new(65536) else { panic("out of memory") }
+        for _i in 0..65536 { block.push_back(0) }
+        got := unsafe { grt::sys_read(0, block.as_slice().ptr, 65536) }
+        if got <= 0 { n.end = true; return }
+        mut left: Vector[u8]
+        for i in n.at..n.buf.len() { left.push_back(n.buf.as_slice()[i]) }
+        for i in 0..got as usize { left.push_back(block.as_slice()[i]) }
+        n.buf = left
+        n.at = 0
+    }
+    func has_some() -> bool { return n.at < n.buf.len() }
+    func line() -> ?Text {
+        mut o: Buf
+        for true {
+            if !n.has_some() { if !n.end { n.fill() }; if !n.has_some() { if o.len == 0 { return none }; return o.text() } }
+            x := n.buf.as_slice()[n.at]
+            n.at += 1
+            if x == 10 { break }
+            o.byte(x)
+        }
+        t := o.text()
+        return if t.ends_with("\r") then cut(t, 0, t.len - 1) else t
+    }
+    // the body of the next message, none at the end of the input
+    func message() -> ?Text {
+        mut len: i64 = -1
+        for true {
+            h := n.line() else { return none }
+            if h.len == 0 { if len >= 0 { break }; continue }
+            k := h.find(":") else { continue }
+            if cut(h, 0, k).to_lower() == "content-length" { len = cut(h, k + 1, h.len).to_int() else 0 }
+        }
+        mut o: Buf
+        o.room(len as usize)
+        for o.len < len as usize {
+            if !n.has_some() { if n.end { return none }; n.fill(); continue }
+            want := len as usize - o.len
+            have := n.buf.len() - n.at
+            k := if want < have then want else have
+            o.add(text_of(unsafe { []u8 { data: n.buf.as_slice().ptr + n.at, len: k } }))
+            n.at += k
+        }
+        return o.text()
+    }
+}
+
+func write_log(file: str, way: str, body: Text) { if file.len > 0 { os::append_text(file, "$(way) $(body)\n") else { } } }
+
+pub func serve(argv: []str) -> i32 {
+    self: Text = full_path("$(os::exe_path() else "")")
+    mut s := new_server(folder_of(self))
+    mut log := ""
+    mut i: usize = 1
+    for i < argv.len {
+        a := argv[i]
+        i += 1
+        if a == "--version" || a == "-V" { println("gawinls ", LS_VERSION); return 0 }
+        if a == "--log" && i < argv.len { log = argv[i]; i += 1; continue }
+        if a == "--check" && i < argv.len { return check_file(&s, "$(argv[i])") }
+        if a == "--help" || a == "-h" {
+            println("gawinls $(LS_VERSION) - the Gawin language server")
+            println("usage: gawinls [--stdio] [--log <file>]     serve the Language Server Protocol on stdin/stdout")
+            println("       gawinls --check <file.gw>            print the diagnostics of a file and exit")
+            println("       gawinls --version")
+            println("environment: GAWIN_STD (standard library folder), GAWIN_HOME (gwpm cache)")
+            return 0
+        }
+    }
+    mut input: Input
+    for true {
+        // wait until the editor has been quiet for a moment, then look at what changed
+        if s.started && !input.has_some() && s.has_work() && !os::input_ready(s.delay as u64) { s.publish(); continue }
+        body := input.message() else { break }
+        write_log(log, "->", body)
+        if !s.handle(body) { return if s.stopping then 0 else 1 }
+    }
+    return 0
+}
+
+func check_file(s: &Server, path: Text) -> i32 {
+    file := s.paths.of(path)
+    *mut s.std_dir = s.paths.of(find_std_dir("", s.self_dir, &s.folders))
+    a := s.analysis(file)
+    mut errors := 0
+    for n in a.notes {
+        if a.std_files.contains(n.file) && n.file != file { continue }
+        println("$(n.file):$(n.line + 1):$(n.col + 1): $(if n.warning then "warning" else "error"): $(n.msg)")
+        if !n.warning { errors += 1 }
+    }
+    println("$(a.defs.len()) definitions, $(a.refs.len()) references, std: $(s.std_dir)")
+    return if errors > 0 then 1 else 0
+}

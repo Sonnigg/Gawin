@@ -1,5 +1,7 @@
 # The Gawin Language Project - Official README.md
 
+> The same as the [README.md](../README.md) in the main folder. [INFO.md](./INFO.md) lists where the sources are.
+
 ## The W-questions
 
 - **What is Gawin?**
@@ -14,7 +16,7 @@
 
 While Gawin is a new and growing language, it offers a robust ecosystem focused on developer convenience:
 
-1. **Extensive Toolchain:** Driven by `gwin` (the orchestrator), the ecosystem includes `ggc` (Gawin Compiler), `glld` (LLVM IR + GRT Linker), `gfree` (freestanding compiler), `gstdo` (GSTD builder), and `timer` (benchmarking utility).
+1. **Extensive Toolchain:** Driven by `gwpm` (the package manager), the ecosystem includes `gawinc` (Gawin Compiler), `gawinls` (language server), and `timer` (benchmarking utility `deprecated for its intended use, still part of the toolchain`).
 2. **Readability First:** Features "one way to write things," recognizing that code is read far more often than it is written.
 3. **Transparent Codebase:** An easy-to-inspect source codebase for quick scanning of logic and definitions.
 4. **First-Class Windows Support:** Excellent Windows compatibility, making modern systems development on Windows seamless.
@@ -51,7 +53,7 @@ Not only does Gawin shine with Windows, but it also shines immensely with its gi
 
 ### Where are the benchmarks?
 
-The benchmarks for **Gawin** vs **C** vs **Raw syscalls** are in a seperate [BENCHMARK.csv](./benchmarking/BENCHMARK.csv) file and listed from C to Gawin. All benchmarks were done on a simple program that, in pseudocode, looks like this:
+The benchmarks for **Gawin** vs **C** vs **Raw syscalls** are in a seperate [BENCHMARK.csv](../benchmarking/BENCHMARK.csv) file and listed from C to Gawin. All benchmarks were done on a simple program that, in pseudocode, looks like this:
 
 ```python
 i = 0
@@ -64,34 +66,68 @@ while i < 100_000:
 
 To see the individual benchmarks, follow the links below:
 
-* **C:** [OUTPUT_C.txt](./benchmarking/OUTPUT_C.txt)
-* **HARDWARE:** [OUTPUT_HARDWARE.txt](./benchmarking/OUTPUT_HARDWARE.txt)
-* **GAWIN:** [OUTPUT_GAWIN.txt](./benchmarking/OUTPUT_GAWIN.txt)
+* **C:** [OUTPUT_C.txt](../benchmarking/OUTPUT_C.txt)
+* **HARDWARE:** [OUTPUT_HARDWARE.txt](../benchmarking/OUTPUT_HARDWARE.txt)
+* **GAWIN:** [OUTPUT_GAWIN.txt](../benchmarking/OUTPUT_GAWIN.txt)
 
 ---
+
+## Packages: `gwpm`
+
+`gwpm` is Gawin's package manager. A package has a manifest, `gawin.pl`, written as plain data in Perl syntax:
+
+```perl
+my $pkg = {
+    "name"         => "calc",
+    "version"      => "0.1.0",
+    "dependencies" => [
+        { "name" => "mathx", "version" => "^1.2", "git" => "https://github.com/someone/mathx" },
+    ],
+};
+```
+
+`gwpm new app`, `gwpm add json` (from the registry) or `gwpm add mathx --git <url>`, `gwpm run`, `gwpm test`.
+Releasing a library is `gwpm publish`: it tags the commit, pushes the tag and records the version, its commit and a
+SHA-256 checksum in the registry. `gawin.lock` pins every dependency with a checksum; `--locked` / `--offline` make CI
+builds reproducible. See [gwpm/README.md](../gwpm/README.md).
+
+## Editors: `gawinls`
+
+`gawinls` is Gawin's language server, written in Gawin and built on the compiler itself: errors while you type, hover with types, go to
+definition, references, rename, completion, signature help, outline, formatting, inlay hints and quick fixes in
+VS Code (extension in `others/g_syntax_highlighting`), Neovim, Helix, Emacs, Sublime Text, Kate and other LSP
+editors. See [gawinls/README.md](../gawinls/README.md).
+
+## Kernels
+
+Gawin also builds for machines without an operating system: `gawinc --target none-x64 kernel.gw` produces an image that
+`qemu-system-x86_64 -kernel kernel.elf -serial stdio` (or GRUB) boots. See [examples/kernel](../examples/kernel/kernel.gw)
+and the "Bare metal" section of [docs/LANGUAGE.md](../docs/LANGUAGE.md).
 
 ## Downloading & Installation
 
 To install **Gawin**, run the correct setup script depending on your operating system.
 
 * **Windows (PowerShell):** `.\setup.ps1`
-* **Linux / macOS (Shell):** `chmod +x ./setup.sh && ./setup.sh`
+* **Linux (Shell):** `chmod +x ./setup.sh && ./setup.sh`
+
+Both work on x64, x86, arm64 and arm32. macOS is not supported yet.
 
 ### Verify Installation
 
 After running the installer, restart your terminal and verify the toolchain using the following commands:
 
-* `gwin version` - Displays the current GLang and installed LLVM toolchain versions.
-* `gwin path` - Shows the executable path for `gwin` and the associated LLVM `clang` binary.
+* `gawinc version` - Displays the installed version of the Gawin Compiler.
+* `gwpm version` - Displays the installed version of the package manager.
 
 ---
 
 ## Troubleshooting
 
-If the `gwin` command is not recognized after installation, follow these recovery steps.
+If the `gawinc` or `gwpm` command is not recognized after installation, follow these recovery steps.
 
 ### Short-Form Checklist
-1. **Linux/macOS:** Ensure the `bin` path is added to your `~/.bashrc` or `~/.zshrc`.
+1. **Linux:** Ensure the `bin` path is added to your `~/.bashrc` or `~/.zshrc`.
 2. **Environment:** Restart your terminal (fully close and re-open all IDE/terminal applications).
 3. **Reinstall:** Freshly download the toolchain from the GitHub repository.
 4. **Integrity:** Ensure no local source files or configurations were manually altered.
@@ -105,10 +141,10 @@ If the `gwin` command is not recognized after installation, follow these recover
 
 ## What to do after downloading?
 
-After installing **Gawin**, you can dive into writing and running code instantly! Create a file named `main.gw`, copy-paste any of the examples below into it, and run it using the orchestrator:
+After installing **Gawin**, you can dive into writing and running code instantly! Create a file named `main.gw`, copy-paste any of the examples below into it, and run it:
 
 ```bash
-gwin run main.gw
+gawinc run main.gw
 ```
 
 1. "Hello, World!" program

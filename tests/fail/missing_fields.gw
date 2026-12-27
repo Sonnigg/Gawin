@@ -1,0 +1,9 @@
+// error: missing field(s) 'y' in literal of 'Point'
+// error: struct 'Point' has no field 'z'
+// help: did you mean 'x'?
+struct Point { x: i32, y: i32 }
+func main() {
+    p := Point { x: 1 }
+    q := Point { x: 1, y: 2 }
+    println(q.z)
+}

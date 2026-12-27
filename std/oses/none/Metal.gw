@@ -1,0 +1,109 @@
+module oses::metal, metal
+// Bare-metal CPU access for kernels (targets none-x64 and none-arm64):  import metal
+// Everything here is `unsafe`: Gawin cannot guarantee what these functions do to the machine. As always in Gawin,
+// safe code may call them; the label marks where to look when something goes wrong.
+// Output, input, exit and the heap come from the runtime (std/grt/none/Sys.gw); see grt_set_heap() for the heap.
+
+// ---------------------------------------------------------------- memory-mapped registers (any architecture)
+pub unsafe func mmio_read8(addr: usize) -> u8 { return (addr as ptr[u8]).volatile_read() }
+pub unsafe func mmio_read16(addr: usize) -> u16 { return (addr as ptr[u16]).volatile_read() }
+pub unsafe func mmio_read32(addr: usize) -> u32 { return (addr as ptr[u32]).volatile_read() }
+pub unsafe func mmio_read64(addr: usize) -> u64 { return (addr as ptr[u64]).volatile_read() }
+pub unsafe func mmio_write8(addr: usize, v: u8) { (addr as ptr[u8]).volatile_write(v) }
+pub unsafe func mmio_write16(addr: usize, v: u16) { (addr as ptr[u16]).volatile_write(v) }
+pub unsafe func mmio_write32(addr: usize, v: u32) { (addr as ptr[u32]).volatile_write(v) }
+pub unsafe func mmio_write64(addr: usize, v: u64) { (addr as ptr[u64]).volatile_write(v) }
+
+const if __ARCH == "x86_64" {
+    // ------------------------------------------------------------ port I/O
+    pub unsafe __LLVM func outb(port: u16, v: u8) { "LLVM" => { r'call void asm sideeffect "outb %al, %dx", "{dx},{al},~{memory}"(i16 $0, i8 $1)'(port, v) } }
+    pub unsafe __LLVM func outw(port: u16, v: u16) { "LLVM" => { r'call void asm sideeffect "outw %ax, %dx", "{dx},{ax},~{memory}"(i16 $0, i16 $1)'(port, v) } }
+    pub unsafe __LLVM func outl(port: u16, v: u32) { "LLVM" => { r'call void asm sideeffect "outl %eax, %dx", "{dx},{eax},~{memory}"(i16 $0, i32 $1)'(port, v) } }
+    pub unsafe __LLVM func inb(port: u16) -> u8 { "LLVM" => { r'call i8 asm sideeffect "inb %dx, %al", "={al},{dx},~{memory}"(i16 $0)'(port) } }
+    pub unsafe __LLVM func inw(port: u16) -> u16 { "LLVM" => { r'call i16 asm sideeffect "inw %dx, %ax", "={ax},{dx},~{memory}"(i16 $0)'(port) } }
+    pub unsafe __LLVM func inl(port: u16) -> u32 { "LLVM" => { r'call i32 asm sideeffect "inl %dx, %eax", "={eax},{dx},~{memory}"(i16 $0)'(port) } }
+    pub unsafe func io_wait() { outb(0x80, 0) }
+
+    // ------------------------------------------------------------ interrupts and the CPU
+    pub unsafe __LLVM func cli() { "LLVM" => { r'call void asm sideeffect "cli", "~{memory}"()'() } }
+    pub unsafe __LLVM func sti() { "LLVM" => { r'call void asm sideeffect "sti", "~{memory}"()'() } }
+    pub unsafe __LLVM func hlt() { "LLVM" => { r'call void asm sideeffect "hlt", "~{memory}"()'() } }
+    pub unsafe __LLVM func pause() { "LLVM" => { r'call void asm sideeffect "pause", ""()'() } }
+    pub unsafe __LLVM func breakpoint() { "LLVM" => { r'call void asm sideeffect "int3", ""()'() } }
+    pub unsafe __LLVM func rdtsc() -> u64 {
+        "LLVM" => {
+            r'%r = call { i32, i32 } asm sideeffect "rdtsc", "={eax},={edx}"()'()
+            r'%lo = extractvalue { i32, i32 } %r, 0'()
+            r'%hi = extractvalue { i32, i32 } %r, 1'()
+            r'%l64 = zext i32 %lo to i64'()
+            r'%h64 = zext i32 %hi to i64'()
+            r'%hs = shl i64 %h64, 32'()
+            r'or i64 %hs, %l64'()
+        }
+    }
+    pub unsafe __LLVM func rdmsr(msr: u32) -> u64 {
+        "LLVM" => {
+            r'%r = call { i32, i32 } asm sideeffect "rdmsr", "={eax},={edx},{ecx}"(i32 $0)'(msr)
+            r'%lo = extractvalue { i32, i32 } %r, 0'()
+            r'%hi = extractvalue { i32, i32 } %r, 1'()
+            r'%l64 = zext i32 %lo to i64'()
+            r'%h64 = zext i32 %hi to i64'()
+            r'%hs = shl i64 %h64, 32'()
+            r'or i64 %hs, %l64'()
+        }
+    }
+    pub unsafe __LLVM func wrmsr(msr: u32, v: u64) {
+        "LLVM" => {
+            r'%lo = trunc i64 $0 to i32'(v)
+            r'%sh = lshr i64 $0, 32'(v)
+            r'%hi = trunc i64 %sh to i32'()
+            r'call void asm sideeffect "wrmsr", "{ecx},{eax},{edx},~{memory}"(i32 $0, i32 %lo, i32 %hi)'(msr)
+        }
+    }
+
+    // ------------------------------------------------------------ control registers, descriptor tables, paging
+    pub unsafe __LLVM func read_cr0() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mov %cr0, ${0}", "=r"()'() } }
+    pub unsafe __LLVM func read_cr2() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mov %cr2, ${0}", "=r"()'() } }
+    pub unsafe __LLVM func read_cr3() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mov %cr3, ${0}", "=r"()'() } }
+    pub unsafe __LLVM func read_cr4() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mov %cr4, ${0}", "=r"()'() } }
+    pub unsafe __LLVM func write_cr0(v: u64) { "LLVM" => { r'call void asm sideeffect "mov ${0}, %cr0", "r,~{memory}"(i64 $0)'(v) } }
+    pub unsafe __LLVM func write_cr3(v: u64) { "LLVM" => { r'call void asm sideeffect "mov ${0}, %cr3", "r,~{memory}"(i64 $0)'(v) } }
+    pub unsafe __LLVM func write_cr4(v: u64) { "LLVM" => { r'call void asm sideeffect "mov ${0}, %cr4", "r,~{memory}"(i64 $0)'(v) } }
+    pub unsafe __LLVM func invlpg(addr: usize) { "LLVM" => { r'call void asm sideeffect "invlpg (${0})", "r,~{memory}"(i64 $0)'(addr) } }
+    // lgdt / lidt take the address of a 10-byte descriptor (u16 limit, u64 base), e.g. a `struct["C"]` value
+    pub unsafe __LLVM func lgdt(descriptor: usize) { "LLVM" => { r'call void asm sideeffect "lgdt (${0})", "r,~{memory}"(i64 $0)'(descriptor) } }
+    pub unsafe __LLVM func lidt(descriptor: usize) { "LLVM" => { r'call void asm sideeffect "lidt (${0})", "r,~{memory}"(i64 $0)'(descriptor) } }
+
+    // ------------------------------------------------------------ boot information
+    // the values in EAX / EBX when a Multiboot loader started the kernel (magic 0x2BADB002 and the info structure)
+    pub unsafe __LLVM func multiboot_magic() -> u32 { "LLVM" => { r'call i32 asm sideeffect "movl __gw_boot_magic(%rip), ${0}", "=r"()'() } }
+    pub unsafe __LLVM func multiboot_info() -> u32 { "LLVM" => { r'call i32 asm sideeffect "movl __gw_boot_info(%rip), ${0}", "=r"()'() } }
+}
+
+const if __ARCH == "aarch64" {
+    pub unsafe __LLVM func wfi() { "LLVM" => { r'call void asm sideeffect "wfi", "~{memory}"()'() } }
+    pub unsafe __LLVM func wfe() { "LLVM" => { r'call void asm sideeffect "wfe", "~{memory}"()'() } }
+    pub unsafe __LLVM func isb() { "LLVM" => { r'call void asm sideeffect "isb", "~{memory}"()'() } }
+    pub unsafe __LLVM func dsb() { "LLVM" => { r'call void asm sideeffect "dsb sy", "~{memory}"()'() } }
+    pub unsafe __LLVM func irq_disable() { "LLVM" => { r'call void asm sideeffect "msr daifset, #2", "~{memory}"()'() } }
+    pub unsafe __LLVM func irq_enable() { "LLVM" => { r'call void asm sideeffect "msr daifclr, #2", "~{memory}"()'() } }
+    pub unsafe __LLVM func breakpoint() { "LLVM" => { r'call void asm sideeffect "brk #0", ""()'() } }
+    pub unsafe __LLVM func counter() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mrs ${0}, cntvct_el0", "=r"()'() } }
+    pub unsafe __LLVM func counter_frequency() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mrs ${0}, cntfrq_el0", "=r"()'() } }
+    pub unsafe __LLVM func current_el() -> u64 {
+        "LLVM" => {
+            r'%r = call i64 asm sideeffect "mrs ${0}, CurrentEL", "=r"()'()
+            r'lshr i64 %r, 2'()
+        }
+    }
+    pub unsafe __LLVM func read_vbar() -> u64 { "LLVM" => { r'call i64 asm sideeffect "mrs ${0}, vbar_el1", "=r"()'() } }
+    pub unsafe __LLVM func write_vbar(v: u64) { "LLVM" => { r'call void asm sideeffect "msr vbar_el1, ${0}\0Aisb", "r,~{memory}"(i64 $0)'(v) } }
+}
+
+// sleeps the CPU until the next interrupt, forever (interrupts stay as they are)
+pub unsafe func idle_forever() {
+    for {
+        const if __ARCH == "x86_64" { hlt() }
+        const if __ARCH == "aarch64" { wfi() }
+    }
+}

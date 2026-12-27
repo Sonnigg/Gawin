@@ -1,0 +1,446 @@
+// Code generation: whole functions, functions written in LLVM IR, and the program.
+module gawinc
+import core::vector
+
+struct ParamIn { name: Text  t: usize  by_ptr: bool  is_mut: bool }
+
+// is the block `target` reachable from the start of the function?
+func block_reachable(body: Text, target: Text) -> bool {
+    mut from: Lists                                            // block -> indices into `names`
+    mut names: Vector[Text]
+    mut cur: Text = "entry"
+    mut i: usize = 0
+    for i < body.len {
+        end := body.find_from("\n", i) else body.len
+        line := cut(body, i, end)
+        i = end + 1
+        if line.len > 0 && line.data[0] != ' ' && line.data[line.len - 1] == ':' { cur = cut(line, 0, line.len - 1); continue }
+        if !line.starts_with("  br ") && !line.starts_with("  switch ") { continue }
+        mut at: usize = 0
+        for true {
+            k := line.find_from("label %", at) else { break }
+            mut e := k + 7
+            for e < line.len && (is_id_char(line.data[e]) || line.data[e] == '.' || line.data[e] == '$') { e += 1 }
+            names.push_back(cut(line, k + 7, e))
+            add_to(&from, cur, names.len() - 1)
+            at = e
+        }
+    }
+    mut seen: core::map::HashSet[Text]
+    mut todo: Stack[Text]
+    todo.push("entry")
+    for true {
+        b := todo.pop() else { break }
+        if b == target { return true }
+        if !seen.insert(b) { continue }
+        next := from.get(b) else { continue }
+        for n in next { todo.push(names.as_slice()[n]) }
+    }
+    return false
+}
+
+for *mut c: Compiler => {
+    func enter_function(module_name: Text, file: str) -> OtherFn { o := c.other_function(false); c.cur_module = module_name; c.cur_file = file; return o }
+    func leave_function(o: OtherFn) { c.fns.empty(c.cur); c.back_to(o) }
+
+    func compile_function(fi: &FuncInst) {
+        before := c.diags.len()
+        c.cur_sym = fi.sym
+        id := fi.decl
+        f := c.ast.fun(id)
+        o := c.enter_function(f.module_name, f.file)
+        c.fixed_refs.clear()
+        c.wrap_inner.clear()                                   // these go by the names of values, which are per function
+        c.view_inner.clear()
+        c.dyn_sources.clear()
+        c.views.clear()
+        c.call_ids.clear()
+        c.let_go(0)
+        c.rewriting = 0
+        c.cut_temps(0)
+        nothing: Vector[Subst]
+        c.typeof_scopes = nothing
+        c.typeof_scopes.push_back(Subst { .. })
+        if f.has_receiver && fi.recv_ty != 0 { c.typeof_scopes.as_slice()[0].set(f.recv_name, fi.recv_ty) }
+        s := c.f()
+        *mut s.subst = fi.subst.copy()
+        *mut s.decl = id
+        *mut s.recv_ty = fi.recv_ty
+        *mut s.csub = fi.csub.copy()
+        *mut s.asked_file = fi.asked_file
+        *mut s.asked_pos = fi.asked_pos
+        c.function_text(fi, f, s, before)
+        if c.caught() { c.keep_error() }
+        c.leave_function(o)
+    }
+    func function_text(fi: &FuncInst, f: &FuncDecl, s: &FnState, before: usize) {
+        id := fi.decl
+        if c.rec_more() && f.has_receiver { c.rec_head(f.recv_type) }
+        if c.rec.on { for g in f.generics { for b in g.allowed { x := c.ast.ty(b); if x.kind == TypeKind::named { c.rec_type(x.name, x.pos) } } } }          // [type T: Display]
+        // `for x: other::Type =>` adds methods to another module's type: that type must be visible here
+        if f.has_receiver && f.recv_type != 0 {
+            r := c.ast.ty(f.recv_type)
+            if r.kind == TypeKind::named && r.name.contains("::") && r.args.len() == 0 { c.plain(f.recv_type, f.module_name, f.file); if c.failed { c.bad.pos = f.pos; return } }
+        }
+        ret := c.ret_type_of(id, &s.subst, f.module_name, f.file)
+        *mut s.ret = ret
+        c.check_guarded_type(ret, if f.ret != 0 then c.ast.ty(f.ret).pos else f.pos)
+        raw := f.raw_lang.len > 0
+        method := f.has_receiver && !f.recv_static
+        mut ps: Vector[ParamIn]
+        if method { ps.push_back(ParamIn { name: f.recv_name, t: fi.recv_ty, by_ptr: c.k(fi.recv_ty) == Kind::record, is_mut: f.recv_mut }) }
+        for p in f.params {
+            mut t: usize = 0
+            if p.variadic { t = s.subst.get(c.ast.ty(p.ty).name); if t == 0 { nothing: Vector[usize]; t = c.pack_of(nothing) } } else { t = c.rt(p.ty) }
+            ps.push_back(ParamIn { name: p.name, t: t, by_ptr: false, is_mut: p.is_mut })
+        }
+        mut sig: Text = ""
+        mut pts: Vector[usize]
+        mut names: Vector[Text]
+        for i, p in ps { sig = "$(sig)$(comma(sig))$(if p.by_ptr then "ptr" else c.ll(p.t)) %p$(i)"; pts.push_back(p.t); names.push_back("%p$(i)") }
+        if c.failed { return }
+        if c.debug && (f.body != 0 || raw) {                   // -g: a DISubprogram for every function with a body
+            display: Text = if f.has_receiver && fi.recv_ty != 0 then "$(c.show(fi.recv_ty))::$(f.name)" else if f.module_name.len == 0 then f.name else "$(f.module_name)::$(f.name)"
+            *mut s.dbg_fn_line = f.pos
+            *mut s.dbg_sp = c.dbg_subprogram(display, fi.sym, f.file, f.pos, !c.c_visible(id, &fi.subst), ret, &pts)
+        }
+        cc := c.cc_name(f.cc)
+        mut ret_text := c.ll(ret)
+        if c.uses_c_abi(id) && !method {                       // the C convention for structs, strings, ...
+            *mut s.abi = c.abi_sig(ret, &pts, f.cc)
+            *mut s.c_abi = true
+            if s.abi.lowered { sig = c.abi_param_list(&s.abi, ret, &pts, &names, true); ret_text = c.abi_ret_text(&s.abi, ret) }
+        }
+        lowered := s.c_abi && s.abi.lowered
+        if f.is_extern && f.body == 0 && !raw {                // a declaration only
+            if c.rec_more() { for i, p in ps { c.rec_local(p.name, p.t, p.is_mut, c.ast.ty(f.params.as_slice()[i].ty).pos, true) } }
+            mut d: Text = ""
+            if lowered { d = c.abi_param_list(&s.abi, ret, &pts, &names, false) }
+            else { for p in ps { d = "$(d)$(comma(d))$(if p.by_ptr then "ptr" else c.ll(p.t))" } }
+            if fi.sym != "__gw_user_main" && !c.failed && c.declared.insert(fi.sym) {
+                from: Text = if c.tg.os == "Browser" && f.import_lib.len > 0 then " \"wasm-import-module\"=\"$(f.import_lib)\" \"wasm-import-name\"=\"$(f.name)\"" else ""
+                c.decls_out.add("declare $(cc)$(ret_text) $(sym(fi.sym))($(d))$(from)\n")
+            }
+            return
+        }
+        c.push_scope()
+        if c.rec_more() { c.rec_defaults(f) }
+        *mut s.dbg_prologue = true
+        keeps := "the receiver, which the caller keeps"
+        for i, p in ps {
+            name: Text = "%p$(i)"
+            if p.by_ptr {
+                at: u32 = if c.rec.on && !c.rec.plain && f.recv_type != 0 then c.ast.ty(f.recv_type).pos else 0
+                l := c.locals.push(Local { name: p.name, addr: name, t: p.t, is_mut: p.is_mut, param: true, borrowed: keeps, pos: at, .. })
+                if at != 0 { c.rec_local(p.name, p.t, p.is_mut, at, true) }
+                s.scopes.as_slice()[0].put(p.name, l)
+                if i == 0 { *mut s.own_place = name }
+                c.dbg_declare(p.name, p.t, name, f.pos, i + 1)
+            } else if !raw {
+                mut at := f.pos
+                if c.rec.on && !c.rec.plain {                  // where it is written: its type is right behind it
+                    ty := if method && i == 0 then f.recv_type else f.params.as_slice()[if method then i - 1 else i].ty
+                    if ty != 0 && c.ast.ty(ty).pos != 0 { at = c.ast.ty(ty).pos }
+                }
+                l := c.decl_local(p.name, p.t, p.is_mut, at, true, i + 1)
+                v := if lowered then c.abi_param_in(name, p.t, &s.abi.ps.as_slice()[i]) else val(name, p.t)
+                c.store(v, c.loc(l).addr)
+                if i == 0 { *mut s.own_place = c.loc(l).addr }
+                if i == 0 && method { *mut c.loc(l).borrowed = keeps } else if !c.borrows(id) { c.make_owned(l) }
+            } else if c.rec_more() && !(method && i == 0) { c.rec_local(p.name, p.t, p.is_mut, c.ast.ty(f.params.as_slice()[if method then i - 1 else i].ty).pos, true) }
+        }
+        *mut s.dbg_prologue = false
+        if raw { c.raw_body(f, ret, &ps) }
+        else if f.body != 0 { c.body_of(f, s, ret) }
+        if c.failed { return }
+        c.flush_temps()
+        c.drop_scopes_from(0)
+        if !s.terminated && c.only_errors(ret) { c.term_ret(c.empty_case(ret, f.pos)) }
+        if !s.terminated && ret == c.t_never { c.need_intrinsic("declare void @llvm.trap()"); c.emit("call void @llvm.trap()"); c.term("unreachable") }          // a `-> never` function that falls off its end
+        mut no_ret := false
+        if !s.terminated {
+            if ret == c.t_void { c.term("ret void") }
+            else if fi.sym == "main" { c.term("ret $(c.ll(ret)) 0") }
+            else { c.term("br label %gw.noret"); c.label("gw.noret"); c.term("unreachable"); no_ret = true }
+        }
+        mut had_error := false
+        for i in before..c.diags.len() { if !c.diags.as_slice()[i].warning { had_error = true } }
+        if no_ret && !had_error && block_reachable(s.body.text(), "gw.noret") {
+            c.fail(f.pos, "function '$(f.name)' does not return a value on every code path", "add a `return` statement at the end of the function")
+            return
+        }
+        c.pop_scope()
+        n := fi.sym
+        attrs: Text = if f.is_abi && (n == "memcpy" || n == "memset" || n == "memmove" || n == "memcmp" || n.starts_with("__")) then " #0" else " #1"
+        // `__ABI func` of a program for the browser: JavaScript can call it
+        exported: Text = if c.tg.os == "Browser" && f.is_abi && c.c_visible(id, &fi.subst) && (!c.is_std(f.file) || n.starts_with("__gw_")) then " \"wasm-export-name\"=\"$(n)\"" else ""
+        c.funcs_out.add("define $(if c.c_visible(id, &fi.subst) then "" else "internal ")$(cc)$(ret_text) $(sym(n))($(sig))$(attrs)$(exported)$(if s.dbg_sp > 0 then " !dbg !$(s.dbg_sp)" else "") {\nentry:\n")
+        c.funcs_out.add_buf(&s.allocas)
+        c.funcs_out.add_buf(&s.body)
+        c.funcs_out.add("}\n\n")
+    }
+    func body_of(f: &FuncDecl, s: &FnState, ret: usize) {
+        ss := c.ast.bl(f.body).stmts.as_slice()
+        for i in 0..ss.len {
+            if s.stopped { return }
+            x := c.ast.st(ss[i])
+            if i + 1 < ss.len || x.kind != StmtKind::expr || ret == c.t_void || s.terminated { c.stmt(ss[i]); continue }
+            mut v := c.expr(x.e, ret)                          // the last expression is the result
+            if !c.failed {
+                if c.only_errors(ret) && v.t != ret && c.k(v.t) != Kind::error && !(c.is_err_union(v.t) && !c.is_soft(v.t)) { c.drop_result(x.e, v, x.pos) }          // `-> !!E` ending in `list.push_back(x)`
+                else if v.t != c.t_void && v.t != c.t_never {
+                    v = c.conv(v, ret, x.pos)
+                    c.consume(x.e, v)
+                    c.flush_temps()
+                    c.drop_scopes_from(0)
+                    c.term_ret(v)
+                }
+            }
+            if c.caught() { c.keep_error(); *mut s.terminated = true }
+        }
+    }
+
+    // ---- functions written in LLVM IR
+    func flat_raw(items: &Vector[usize], out: &Vector[usize], pos: u32) {
+        for i in items {
+            r := c.ast.raw(i)
+            if !r.is_if { out.push_back(i); continue }
+            cv := c.ce(r.cond, c.cur_file)
+            v := cv else { c.fail(pos, "const if in raw body must be constant"); return }
+            c.flat_raw(if truthy(v) then &r.then_items else &r.else_items, out, pos)
+        }
+    }
+    func raw_body(f: &FuncDecl, ret: usize, ps: &Vector[ParamIn]) {
+        if f.raw_lang != "LLVM" { c.fail(f.pos, "unsupported raw body language '$(f.raw_lang)'"); return }
+        mut items: Vector[usize]
+        c.flat_raw(&f.raw_items, &items, f.pos)
+        skip: usize = if f.has_receiver && !f.recv_static then 1 else 0
+        for k, i in items {
+            r := c.ast.raw(i)
+            mut vs: Vector[Val]
+            for a in r.args {
+                mut at := f.params.len()
+                if c.ekind(a) == ExprKind::ident { for n, p in f.params { if p.name == c.e(a).s { at = n } } }
+                if at < f.params.len() { vs.push_back(val("%p$(at + skip)", ps.as_slice()[at + skip].t)) } else { vs.push_back(c.expr(a)) }
+            }
+            mut o: Buf                                         // $N is an argument; $$ stays (an escape of LLVM's inline assembly)
+            t := r.text
+            mut n: usize = 0
+            for n < t.len {
+                x := t.data[n]
+                if x == '$' && n + 1 < t.len && t.data[n + 1] == '$' { o.add("$$"); n += 2; continue }
+                if x == '$' && is_digit_at(t, n + 1) {
+                    mut j := n + 1
+                    mut arg: usize = 0
+                    for is_digit_at(t, j) { arg = arg * 10 + (t.data[j] - '0') as usize; j += 1 }
+                    if arg >= vs.len() { c.fail(f.pos, "raw body refers to $$(arg) but only $(vs.len()) arguments are given"); return }
+                    o.add(vs.as_slice()[arg].v)
+                    n = j
+                    continue
+                }
+                o.byte(x)
+                n += 1
+            }
+            if k + 1 == items.len() && ret != c.t_void { c.emit("%rawr = $(o.text())"); c.term("ret $(c.ll(ret)) %rawr") } else { c.emit(o.text()) }
+        }
+        if !c.f().terminated && ret == c.t_void { c.term("ret void") }
+    }
+
+    // ---- the Gawin Style Guide: names, reported as warnings
+    func style(file: str, pos: u32, what: str, name: Text, wanted: str) {
+        mut d := diag(file, pos, "$(what) '$(name)' should be written in $(wanted)", "see the Gawin Style Guide (examples/style_guide.gw)")
+        d.warning = true
+        c.diags.push_back(d)
+    }
+    func check_style(items: &Vector[usize], file: str) {
+        for i in items {
+            x := c.ast.item(i)
+            p := x.pos
+            match x.data {
+                ItemData::Struct(k) then {
+                    d := c.ast.structs.at(k)
+                    if !d.name.contains(".") && !is_pascal_name(d.name) { c.style(file, p, "struct", d.name, "PascalCase") }
+                    for f in d.fields { if !is_snake(f.name) { c.style(file, p, "field", f.name, "snake_case") } }
+                }
+                ItemData::Enum(k) then {
+                    d := c.ast.enums.at(k)
+                    if !is_pascal_name(d.name) { c.style(file, p, "enum", d.name, "PascalCase") }
+                    for m in d.members { if !is_snake(m.name) { c.style(file, p, "enum member", m.name, "lowercase snake_case") } }
+                }
+                ItemData::Variant(k) then {
+                    d := c.ast.variants.at(k)
+                    if !is_pascal_name(d.name) { c.style(file, p, "variant", d.name, "PascalCase") }
+                    for m in d.cases { if !is_pascal_name(m.name) { c.style(file, p, "variant case", m.name, "PascalCase") } }
+                }
+                ItemData::Func(k) then { f := c.ast.fun(k); if f.name != "__call" && !f.is_extern && !f.is_err_ctor && !is_snake(f.name) { c.style(file, f.pos, "function", f.name, "snake_case") } }
+                ItemData::Const(k) then {
+                    d := c.ast.consts.at(k)
+                    if !d.is_var && !is_screaming(d.name) { c.style(file, p, "constant", d.name, "SCREAMING_SNAKE_CASE") }
+                    if d.is_var && !is_snake(d.name) { c.style(file, p, "variable", d.name, "snake_case") }
+                }
+                ItemData::Receiver(v) then c.check_style(&v, file)
+                ItemData::Stop(_x) then { }
+                ItemData::ConstIf(b) then { c.check_style(&b.then_items, file); c.check_style(&b.else_items, file) }
+                default then { }
+            }
+        }
+    }
+
+    // ---- the program
+    func instance_of(id: usize) -> Text { return c.request_instance(id, &Subst { .. }, 0, &Consts { .. }) }
+    func done_with(o: OtherFn) { if c.caught() { c.keep_error() }; c.leave_function(o) }
+    // everything that was reported, an error that several uses of a declaration ran into only once
+    func many_errors() -> Diag {
+        mut all: Vector[Diag]
+        for d in c.diags {
+            mut seen := false
+            if !d.warning { for x in all { if x.pos == d.pos && x.file == d.file && x.msg == d.msg { seen = true } } }
+            if !seen { all.push_back(d) }
+        }
+        c.diags = all
+        return Diag { silent: true, file: "", msg: "", hint: "", .. }          // they are in c.diags
+    }
+    // --check-all: every type, constant and extern signature
+    func check_everything() {
+        no_args: Vector[usize]
+        for k in c.structs.sorted() {
+            id := c.structs.all.as_slice()[k].id
+            d := c.ast.structs.at(id)
+            if d.generics.len() > 0 { continue }
+            o := c.enter_function(d.module_name, d.file)
+            t := c.struct_inst(id, &no_args, d.pos, d.file) else { c.raise(err); 0 }
+            if t != 0 { c.ll(t) }
+            c.done_with(o)
+        }
+        for k in c.aliases.sorted() {
+            d := c.ast.aliases.at(c.aliases.all.as_slice()[k].id)
+            if d.generics.len() > 0 || d.target == 0 { continue }
+            o := c.enter_function(d.module_name, d.file)
+            t := c.plain(d.target, d.module_name, d.file)
+            if !c.failed { c.ll(t) }
+            c.done_with(o)
+        }
+        for k in c.consts.sorted() {
+            id := c.consts.all.as_slice()[k].id
+            d := c.ast.consts.at(id)
+            if d.is_var { continue }
+            o := c.enter_function(d.module_name, d.file)
+            c.const_value(id)
+            c.done_with(o)
+        }
+        for n in sorted_keys(&c.funcs) {
+            same := c.funcs.get(n) else { continue }
+            for i in same {
+                f := c.ast.fun(i)
+                if !f.is_extern || f.generics.len() > 0 { continue }
+                o := c.enter_function(f.module_name, f.file)
+                c.fn_type_of(i, f.pos)
+                c.done_with(o)
+            }
+        }
+    }
+    // every non-generic function of the user's own files is compiled, even if nothing calls it
+    func request_own_functions() {
+        mut all: Vector[usize]
+        for n in sorted_keys(&c.funcs) { same := c.funcs.get(n) else { continue }; for i in same { all.push_back(i) } }
+        if c.check_all || c.keep_going { for n in sorted_keys(&c.methods) { same := c.methods.get(n) else { continue }; for i in same { if c.is_own(c.ast.fun(i).file) { all.push_back(i) } } } }
+        for i in all {
+            f := c.ast.fun(i)
+            if (!c.is_own(f.file) && !c.check_all) || f.generics.len() > 0 || f.is_extern || (f.body == 0 && f.raw_lang.len == 0) { continue }
+            mut generic := false
+            for p in f.params { if c.has_binders(p.ty) { generic = true } }          // `x: []type T` makes it generic
+            if generic { continue }
+            if !f.has_receiver { c.instance_of(i); continue }
+            if !(c.check_all || c.keep_going) || f.recv_type == 0 || c.ast.ty(f.recv_type).args.len() > 0 || c.has_binders(f.recv_type) { continue }
+            r := c.ast.ty(f.recv_type)
+            if r.kind == TypeKind::named { mut clash: Vector[Text]; d := c.structs.resolve(r.name, f.module_name, f.file, &clash); if d != 0 && c.ast.structs.at(d).generics.len() > 0 { continue } }
+            o := c.enter_function(f.module_name, f.file)
+            t := c.plain(f.recv_type, f.module_name, f.file)
+            if !c.failed { c.request_instance(i, &Subst { .. }, t, &Consts { .. }) }
+            c.done_with(o)
+        }
+    }
+    func user_main() -> usize {
+        mains := c.funcs.get("main") else { return 0 }
+        for i in mains { if c.ast.fun(i).module_name != "grt" { return i } }
+        return 0
+    }
+    // the LLVM IR of a program. A silent error: there are several, in c.diags
+    func compile_program(entry: str, need_main: bool) -> Buf, !!Diag {
+        if c.debug { c.dbg_unit(entry) }
+        c.load_std() else { return !!Error(err) }
+        c.load_file(entry) else { return !!Error(err) }
+        c.entry_file = c.canon(entry)
+        for u in c.units { if !c.is_std(u.file) { c.check_style(&u.items, u.file) } }
+        if c.has_errors() { return !!Error(c.many_errors()) }
+        main_f := c.user_main()
+        if need_main && main_f == 0 { return !!Error(diag(entry, 0, "no 'main' function found")) }
+        mut main_sym: Text = ""
+        mut args_sym: Text = ""
+        mut main_ret := c.t_void
+        if main_f != 0 {
+            f := c.ast.fun(main_f)
+            o := c.enter_function(f.module_name, f.file)
+            main_ret = c.ret_type_of(main_f, &Subst { .. }, f.module_name, f.file)
+            c.leave_function(o)
+            if c.caught() { return !!Error(take(&c.bad)) }
+            main_sym = c.instance_of(main_f)
+            if f.params.len() > 0 {
+                mk := c.find_func("make_args", "grt")
+                if mk == 0 { return !!Error(diag(entry, 0, "runtime is missing grt::make_args")) }
+                args_sym = c.instance_of(mk)
+            }
+            start := c.find_func("__gw_start", "grt")
+            if start == 0 { return !!Error(diag(entry, 0, "runtime is missing __gw_start (is the std/grt directory reachable?)")) }
+            c.instance_of(start)
+        }
+        // compiler-support symbols (memcpy, __udivdi3, ...) are referenced by LLVM itself, so always keep them
+        for n in sorted_keys(&c.funcs) {
+            same := c.funcs.get(n) else { continue }
+            for i in same {
+                f := c.ast.fun(i)
+                if f.module_name != "grt" || !f.is_abi || f.generics.len() > 0 || (f.body == 0 && f.raw_lang.len == 0) { continue }
+                if n.starts_with("_") || n == "memcpy" || n == "memmove" || n == "memset" || n == "memcmp" { c.instance_of(i) }
+            }
+        }
+        if c.check_all { c.check_everything() }
+        c.request_own_functions()
+        for c.queue_at < c.queue.len() {
+            fi := take(&c.queue.as_slice()[c.queue_at])
+            c.queue_at += 1
+            c.compiled.insert(fi.decl)
+            c.compile_function(&fi)
+        }
+        c.cur_sym = ""
+        c.check_thread_globals()
+        if c.has_errors() { c.try_the_rest(); return !!Error(c.many_errors()) }
+        mut out: Buf
+        out.add("; ModuleID = 'gawin'\nsource_filename = \"$(stem_of(entry)).gw\"\ntarget triple = \"$(c.tg.triple)\"\n\n$(arch_asm(&c.tg))\n")
+        if c.tg.os == "Browser" { out.add("declare i32 @llvm.wasm.memory.grow.i32(i32, i32)\n") }
+        if c.tg.os == "Windows" { out.add("@_fltused = dso_local global i32 1\n") }
+        for t in c.type_defs { out.add(t); out.byte('\n') }
+        out.byte('\n')
+        out.add_buf(&c.globals_out)
+        out.byte('\n')
+        out.add_buf(&c.decls_out)
+        out.byte('\n')
+        out.add_buf(&c.funcs_out)
+        out.add_buf(&c.thunks_out)
+        for d in sorted_texts(&c.intrinsics) { out.add(d); out.byte('\n') }
+        c.dbg_module(&out)
+        out.add("attributes #0 = { nobuiltin noinline nounwind \"no-builtins\" }\nattributes #1 = { nounwind \"no-builtins\" }\n")
+        c.try_the_rest()                                       // the program is in `out`: what this adds to the buffers is not used
+        if c.has_errors() { return !!Error(c.many_errors()) }
+        if main_f == 0 { return out }
+        out.add("\ndefine i32 @__gw_user_main(i32 %argc, ptr %argv) #1 {\nentry:\n")
+        mut args: Text = ""
+        if args_sym.len > 0 { out.add("  %args = call { ptr, $(c.p()) } $(sym(args_sym))(i32 %argc, ptr %argv)\n"); args = "{ ptr, $(c.p()) } %args" }
+        if main_ret == c.t_void { out.add("  call void $(sym(main_sym))($(args))\n  ret i32 0\n}\n"); return out }
+        if c.k(main_ret) != Kind::int { return !!Error(diag(entry, 0, "main must return nothing or an integer")) }
+        l := c.ll(main_ret)
+        out.add("  %r = call $(l) $(sym(main_sym))($(args))\n")
+        bits := c.y(main_ret).bits
+        if bits == 32 { out.add("  ret i32 %r\n}\n") } else { out.add("  %r2 = $(if bits > 32 then "trunc" else "sext") $(l) %r to i32\n  ret i32 %r2\n}\n") }
+        return out
+    }
+}

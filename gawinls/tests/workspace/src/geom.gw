@@ -1,0 +1,21 @@
+module geom
+
+// A point on the plane.
+pub struct Point {
+pub:
+    x: i32  // horizontal position
+    y: i32
+}
+
+pub enum Dir { north, south }
+
+for p: Point => {
+    // Length in the taxicab metric.
+    pub func manhattan() -> i32 { return p.x + p.y }
+}
+
+// The point (0, 0).
+pub func origin() -> Point { return Point { x: 0, y: 0 } }
+
+// A shape with a size.
+pub variant Shape { Circle(i32), Rect(i32, i32) }

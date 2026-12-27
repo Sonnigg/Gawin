@@ -1,0 +1,4 @@
+// error: struct 'Cart' is private to module 'shop'
+import "../modules/shop"
+struct W { n: i32, c: shop::Cart }
+func main() { w := W { n: 1, .. }; println(w.n) }

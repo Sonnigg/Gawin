@@ -1,0 +1,4 @@
+// error: the result refers to
+struct T { t: str }
+func f() -> T { mut s := String::new(); s.push(65); return T { t: s.as_str() } }
+func main() { println(f().t) }

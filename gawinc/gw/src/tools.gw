@@ -1,0 +1,434 @@
+// For programs that look into code (gawinls, the language server), and trying out the code that nothing uses, which gawinc does too.
+//
+// Recording: with c.rec.on, everything a name in the source stands for is written down while the code is compiled.
+// Positions are packed (pos_line, pos_col). What a name refers to has a key:
+//   f:<file>:<pos>:<name>       function             s:<file>:<pos>:<name>   struct / union
+//   e:<file>:<pos>:<name>       enum                 v:<file>:<pos>:<name>   variant
+//   a:<file>:<pos>:<name>       type alias           c:<file>:<pos>:<name>   constant / global
+//   t:<file>:<pos>:<name>       trait                l:<file>:<pos>:<name>   local / parameter
+//   <type key>.<member>         field / enum member / variant case
+//
+// The file being edited (c.focus) is compiled completely, also when it belongs to the standard library or nothing calls it.
+// Generic code that nothing uses is tried out: each type variable stands for a type of its own that is named like the
+// variable and can do what an i32 can, plus what its traits ask for. What only goes wrong because of that is not reported:
+// when something is wrong, the code is tried again with other types (what a bool can), and an error counts if it is the same
+// both times and does not name one of these types.
+module gawinc
+import core::vector
+
+struct RecLocal { file: str  pos: u32  name: Text  ty: usize  is_mut: bool  param: bool }
+struct RecRef { file: str  pos: u32  name: Text  key: Text  ty: usize }
+struct Recorder {
+    on: bool
+    plain: bool                 // only what the C++ gawinls knows (to compare the two)
+    locals: Vector[RecLocal]
+    refs: Vector[RecRef]
+    files: Vector[str]          // every file that was asked for, also one that could not be read
+}
+func rec_key(kind: Text, file: str, pos: u32, name: Text) -> Text { return "$(kind):$(file):$(pos):$(name)" }
+
+for *mut c: Compiler => {
+    func rec_ref(file: str, pos: u32, name: Text, key: Text, t: usize) {
+        if pos != 0 && !c.failed { c.rec.refs.push_back(RecRef { file: file, pos: pos, name: name, key: key, ty: t }) }
+    }
+    func rec_local(name: Text, t: usize, is_mut: bool, pos: u32, param: bool) {
+        if c.rec.on && c.cur != 0 && !name.starts_with("\x01") { c.rec.locals.push_back(RecLocal { file: c.cur_file, pos: pos, name: name, ty: t, is_mut: is_mut, param: param }) }
+    }
+    func rec_use(name: Text, id: usize, pos: u32) { if c.rec.on { c.rec_ref(c.cur_file, pos, name, rec_key("l", c.cur_file, c.loc(id).pos, name), c.loc(id).t) } }
+    func rec_const(id: usize, pos: u32) { if c.rec.on { d := c.ast.consts.at(id); c.rec_ref(c.cur_file, pos, d.name, rec_key("c", d.file, d.pos, d.name), 0) } }
+    func rec_func(id: usize, pos: u32, name: Text) { if c.rec.on && id != 0 { f := c.ast.fun(id); c.rec_ref(c.cur_file, pos, name, rec_key("f", if f.file.len == 0 then c.bound_file else f.file, f.pos, f.name), 0) } }
+    // a member of a type declaration: `kind` and `d...` name the type
+    func rec_member(kind: Text, file: str, at: u32, owner: Text, member: Text, pos: u32, t: usize) {
+        if c.rec.on { c.rec_ref(c.cur_file, pos, member, "$(rec_key(kind, file, at, owner)).$(member)", t) }
+    }
+    func rec_type(name: Text, pos: u32) {
+        if !c.rec.on || c.cur == 0 || pos == 0 { return }
+        mut clash: Vector[Text]
+        mut id := c.structs.resolve(name, c.cur_module, c.cur_file, &clash)
+        if id != 0 { d := c.ast.structs.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("s", d.file, d.pos, name), 0); return }
+        id = c.enums.resolve(name, c.cur_module, c.cur_file, &clash)
+        if id != 0 { d := c.ast.enums.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("e", d.file, d.pos, name), 0); return }
+        id = c.variants.resolve(name, c.cur_module, c.cur_file, &clash)
+        if id != 0 { d := c.ast.variants.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("v", d.file, d.pos, name), 0); return }
+        id = c.aliases.resolve(name, c.cur_module, c.cur_file, &clash)
+        if id != 0 { d := c.ast.aliases.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("a", d.file, d.pos, name), 0); return }
+        id = c.find_trait(name, c.cur_module)
+        if id != 0 { d := c.ast.traits.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("t", d.file, d.pos, d.name), 0) }
+    }
+    // ---- what the C++ gawinls does not know
+    func rec_more() -> bool { return c.rec.on && !c.rec.plain }
+    // something that the language itself gives a type: s.len, x.clone()
+    func rec_builtin(name: Text, pos: u32, t: usize) { if c.rec_more() { c.rec_ref(c.cur_file, pos, name, "b:$(name)", t) } }
+    // the branch that a `const if` does not take: its names are looked up, what is wrong with it does not matter
+    func look_aside(body: usize, else_if: usize) {
+        if body == 0 && else_if == 0 { return }
+        before := c.diags.len()
+        moves := c.move_states()
+        f := c.f()
+        saved := f.subst.copy()
+        c.aside += 1
+        if else_if != 0 { c.if_stmt(else_if) } else { c.scoped(body) }
+        c.aside -= 1
+        c.failed = false
+        *mut f.terminated = false
+        *mut f.jumped = false
+        *mut f.subst = saved
+        c.restore_moves(&moves)
+        c.cut_diags(before)
+    }
+    func cut_diags(n: usize) {
+        mut keep: Vector[Diag]
+        for i, d in c.diags { if i < n { keep.push_back(d) } }
+        c.diags = keep
+    }
+    // the type names in the head of a receiver block
+    func rec_head(i: usize) {
+        if i == 0 { return }
+        t := c.ast.ty(i)
+        if t.kind == TypeKind::named { n := last_name(t.name); if c.is_type_name(n) { c.rec_type(n, t.pos) } }
+        for b in t.bounds { x := c.ast.ty(b); if x.kind == TypeKind::named { c.rec_type(last_name(x.name), x.pos) } }
+        c.rec_head(t.inner)
+        for a in t.args { c.rec_head(a) }
+    }
+    // default values are compiled where they are left out; here once in the function itself, only to look at them
+    func rec_defaults(f: &FuncDecl) {
+        before := c.diags.len()
+        for p in f.params {
+            if p.default_value == 0 || p.variadic { continue }
+            c.expr(p.default_value, c.rt(p.ty))
+            c.failed = false
+        }
+        c.cut_diags(before)
+    }
+    // a type written in a declaration or in code
+    func rec_named(kind: Text, file: str, at: u32, name: Text, use_file: str, pos: u32) {
+        if c.rec.on { c.rec_ref(use_file, pos, name, rec_key(kind, file, at, name), 0) }
+    }
+
+    // ---- the file being edited
+    func in_focus(file: str) -> bool { return c.focus.len > 0 && file.len > 0 && (file == c.focus_name || c.canon(file) == c.focus) }
+    func is_own(file: str) -> bool { return !c.is_std(file) || (c.whole_std && !to_slash(file).contains("/win32/")) || c.in_focus(file) }
+    func set_focus(path: str) { c.focus = c.canon(path); c.focus_name = path }
+    // a std file is only half the module when it is opened alone: the files `import` would find with it
+    func load_std_module(path: str) -> !!Diag {
+        want := c.declared_modules(path) else { return !!Error(err) }
+        dir := dir_of(path)
+        for f in c.list_gw(c.std_dir, true) {
+            if c.skip_for_target(f) || c.loaded.contains(c.canon(f)) || !(dir_of(f) == dir || same_name(stem_of(f), stem_of(path))) { continue }
+            theirs := c.declared_modules(f) else { continue }
+            mut same := false
+            for m in theirs { if has_text(&want, m) { same = true } }
+            if same { c.load_file(f) else { return !!Error(err) } }
+        }
+    }
+
+    // ---- trying out generic code
+    // the type that a type variable stands for
+    func stand_in(name0: Text) -> usize {
+        name: Text = if c.second_try then "$(name0)\x02" else name0          // so that messages that name it can be told apart
+        key: Text = "stand-in:$(name)"
+        k := c.known(key)
+        if k != 0 { return k }
+        t := c.add_ty(key, if c.second_try then Ty { kind: Kind::boolean, bits: 1, name: name, shown: name, .. } else Ty { kind: Kind::int, bits: 32, sign: true, name: name, shown: name, .. })
+        c.stand_ins.insert(t, Vector[usize]::new(1) else { return t })
+        return t
+    }
+    func forget_bounds() { for v in c.stand_ins.values() { nothing: Vector[usize]; *mut v = nothing } }
+    // the variable `name` with its bounds; a list of types (`type T: u8, u16`) stands for the first one, then for the last one
+    func variable(name: Text, bounds: &Vector[usize], module_name: Text, file: str) -> usize {
+        t := c.stand_in(name)
+        mut last: usize = 0
+        for b in bounds {
+            x := c.ast.ty(b)
+            tr := if x.kind == TypeKind::named && x.args.len() == 0 then c.find_trait(x.name, module_name) else 0
+            if tr != 0 { l := c.stand_ins.get(t); if l { l.push_back(tr) }; continue }
+            nothing: Subst := Subst { .. }
+            y := c.try_type(b, &nothing, module_name, file)
+            if y != 0 { last = y; if !c.second_try { break } }
+        }
+        return if last != 0 then last else t
+    }
+    func method_of_bounds(t: usize, name: Text, is_static: bool, out: &Subst) -> usize {
+        trs := c.stand_ins.get(t) else { return 0 }
+        for id in trs {
+            tr := c.ast.traits.at(id)
+            for f in (if is_static then &tr.statics else &tr.methods) {
+                if c.ast.fun(f).name != name { continue }
+                mut sub: Subst
+                sub.set("Self", t)
+                *mut out = sub
+                c.bound_file = tr.file
+                return f
+            }
+        }
+        return 0
+    }
+    // gives every type variable of a type pattern something to stand for
+    func bind_all(i: usize, sub: &Subst, module_name: Text, file: str, inherited: &Vector[usize]) {
+        if i == 0 { return }
+        t := c.ast.ty(i)
+        last := last_name(t.name)
+        if t.kind == TypeKind::binder || (t.kind == TypeKind::named && t.args.len() == 0 && last != "default" && last != "str" && !c.is_type_name(last)) {
+            name := if t.kind == TypeKind::binder then t.name else last
+            if sub.get(name) != 0 { return }
+            v := c.variable(name, if t.bounds.len() > 0 then &t.bounds else inherited, module_name, file)
+            if t.pack_expand { mut one: Vector[usize]; one.push_back(v); if c.second_try { one.push_back(v) }; sub.set(name, c.pack_of(one)) } else { sub.set(name, v) }
+            return
+        }
+        if last == "str" && t.kind == TypeKind::named && t.args.len() == 1 {          // its units can only be u8 or u16
+            u := c.ast.ty(t.args.as_slice()[0])
+            if u.kind == TypeKind::binder && sub.get(u.name) == 0 { sub.set(u.name, if !c.second_try then c.default_unit() else if c.default_unit() == c.t_u8 then c.t_u16 else c.t_u8) }
+        }
+        nothing: Vector[usize]
+        c.bind_all(t.inner, sub, module_name, file, &nothing)
+        mut sd: usize = 0
+        if t.kind == TypeKind::named && t.args.len() > 0 { sd = c.find(&c.structs, t.name, module_name, file) else 0 }
+        for k, a in t.args {
+            if sd != 0 && k < c.ast.structs.at(sd).generics.len() { g := &c.ast.structs.at(sd).generics.as_slice()[k]; c.bind_all(a, sub, module_name, file, &g.allowed) }
+            else { c.bind_all(a, sub, module_name, file, &nothing) }
+        }
+    }
+    func bind_generics(gens: &Vector[GenericParam], sub: &Subst, cs: &Consts, module_name: Text, file: str) {
+        for g in gens {
+            if g.is_const { cs.set(g.name, Const::Int(if c.second_try then 7 else 4)); continue }
+            if sub.get(g.name) != 0 { continue }
+            v := c.variable(g.name, &g.allowed, module_name, file)
+            if g.variadic { mut one: Vector[usize]; one.push_back(v); if c.second_try { one.push_back(v) }; sub.set(g.name, c.pack_of(one)) } else { sub.set(g.name, v) }
+        }
+    }
+    // an error that has nothing to do with what a type variable stands for
+    func about_names(d: &Diag) -> bool {
+        m := d.msg
+        return m.starts_with("cannot find '") || m.starts_with("cannot find function '") || m.starts_with("unknown type '") || m.starts_with("there is no trait '") || m.starts_with("unknown trait '") || m.contains("' is not a trait;") ||
+            m.starts_with("cannot assign to an immutable") || m.contains(", which is gone when ")
+    }
+    // drops what was reported since `from`, except what is true for every type
+    func keep_name_errors(from: usize) {
+        mut keep: Vector[Diag]
+        if env("GAWINLS_TRIES").len > 0 { for i, d in c.diags { if i >= from { eprintln("tried: ", d.file, ":", pos_line(d.pos), ": ", d.msg) } } }
+        for i, d in c.diags { if i < from || (!d.warning && c.about_names(&d)) { keep.push_back(d) } }
+        c.diags = keep
+    }
+    // is there no method `name` that this type could have, whatever its type variables stand for?
+    func never_a_method(t: usize, name: Text, is_static: bool, pos: u32) -> bool {
+        y := c.y(t)
+        head := if y.kind == Kind::record then c.struct_infos.at(y.info).decl else if y.kind == Kind::union_of then c.var_infos.at(y.info).decl else 0
+        if head == 0 {
+            if !c.stand_ins.contains(t) || c.user_main() == 0 || c.from_package(c.cur_file) { return false }          // of a library: the program may have such a type
+            if is_one_of(name, ["clone", "to_str", "to_own", "len", "length", "at", "is_empty", "to_utf8", "to_utf16", "volatile_read", "volatile_write",
+                "is_none", "not_none", "is_some", "unwrap", "unwrap_or", "unpack", "is_ok", "is_error"]) { return false }
+        }
+        same := c.methods.get(name)
+        if same {
+            if head == 0 { return false }
+            for i in same {
+                f := c.ast.fun(i)
+                r := c.ast.ty(f.recv_type)
+                if f.recv_static != is_static { continue }
+                if r.kind != TypeKind::named { return false }                 // for x: type T
+                if last_name(r.name) == (if y.kind == Kind::record then c.ast.structs.at(head).name else c.ast.variants.at(head).name) { return false }
+                if c.aliases.has(last_name(r.name), f.module_name, f.file) { return false }
+            }
+        }
+        if head == 0 { for trs in c.traits.values() { for id in trs {
+            tr := c.ast.traits.at(id)
+            for m in (if is_static then &tr.statics else &tr.methods) { if c.ast.fun(m).name == name { return false } }
+        } } }
+        if head == 0 && !is_static { for i in 1..c.ast.structs.len() { for f in c.ast.structs.at(i).fields { if f.name == name { return false } } } }          // a function in a field
+        c.certain.push_back(pos)
+        return true
+    }
+    // the files that -I adds, unless the program is one of them
+    func from_package(file: str) -> bool {
+        f := c.canon(file)
+        for d in c.include_dirs { dir: Text = "$(c.canon(d))/"; if f.starts_with(dir) && !c.entry_file.starts_with(dir) { return true } }
+        return false
+    }
+    func like_a_method(name: Text) -> str { names := sorted_keys(&c.methods); return did_you_mean(name, &names) }
+    // an error in the generic function that was tried twice: is it one for every type? `again`: the errors of the second time
+    func for_every_type(d: &Diag, again: &Vector[Diag], sub: &Subst) -> bool {
+        if d.warning { return false }
+        for x in c.certain { if x == d.pos { return true } }
+        if c.about_names(d) {                                  // but not `T::Red`
+            for n in sub.names { if d.msg.contains("'$(n)::") { return false } }
+            return true
+        }
+        if c.guessed { return false }
+        if d.msg.starts_with("struct '") && d.msg.contains("' has no field '") { return true }
+        for x in again { if x.pos == d.pos && x.file == d.file && x.msg == d.msg && !x.msg.contains("\x02") { return true } }
+        return false
+    }
+    func try_function(id: usize) {
+        f := c.ast.fun(id)
+        if f.is_extern || (f.body == 0 && f.raw_lang.len == 0) {          // only what is written in the head
+            x := c.enter_function(f.module_name, f.file)
+            for p in f.params { t := c.plain(p.ty, f.module_name, f.file); if t != 0 { c.rec_local(p.name, t, p.is_mut, c.ast.ty(p.ty).pos, true) } }
+            if f.ret != 0 { c.plain(f.ret, f.module_name, f.file) }
+            c.done_with(x)
+            return
+        }
+        before := c.diags.len()
+        c.guessed = false
+        no_places: Vector[u32]
+        c.certain = no_places
+        mut sub := Subst { .. }
+        generic := c.try_once(id, &sub)
+        if !generic || c.diags.len() == before { return }
+        // what goes wrong because of the types that the variables stand for is no error
+        on := c.rec.on
+        c.rec.on = false
+        c.second_try = true
+        middle := c.diags.len()
+        mut other := Subst { .. }
+        c.try_once(id, &other)
+        c.second_try = false
+        c.rec.on = on
+        mut again: Vector[Diag]
+        for i, d in c.diags { if i >= middle { again.push_back(d) } }
+        c.cut_diags(middle)
+        mut keep: Vector[Diag]
+        for i, d in c.diags {
+            if i < before || c.for_every_type(&d, &again, &sub) { keep.push_back(d) }
+        }
+        if env("GAWINLS_TRIES").len > 0 { for i, d in c.diags { if i >= before { eprintln(if c.for_every_type(&d, &again, &sub) then "kept: " else "tried: ", d.file, ":", pos_line(d.pos), ": ", d.msg) } } }
+        c.diags = keep
+    }
+    // compiles a function that nothing uses; true when it is generic
+    func try_once(id: usize, sub: &Subst) -> bool {
+        f := c.ast.fun(id)
+        c.forget_bounds()
+        mut cs := Consts { .. }
+        mut recv: usize = 0
+        nothing: Vector[usize]
+        o := c.enter_function(f.module_name, f.file)
+        if f.has_receiver && f.recv_type != 0 {
+            c.bind_all(f.recv_type, sub, f.module_name, f.file, &nothing)
+            if !c.all_default(f.recv_type) { recv = c.res(f.recv_type, sub, f.module_name, f.file) }
+        }
+        c.bind_generics(&f.generics, sub, &cs, f.module_name, f.file)
+        for p in f.params { if c.has_binders(p.ty) { c.bind_all(p.ty, sub, f.module_name, f.file, &nothing) } }
+        generic := sub.names.len() > 0 || cs.names.len() > 0
+        bad := c.failed
+        c.done_with(o)
+        if !bad && (!f.has_receiver || f.recv_static || recv != 0) { c.compile_function(&FuncInst { decl: id, subst: sub.copy(), recv_ty: recv, sym: "try", csub: cs, .. }) }
+        return generic
+    }
+    // the types of the file being edited, also those that nothing uses
+    func try_types() {
+        for k in c.structs.sorted() {
+            id := c.structs.all.as_slice()[k].id
+            d := c.ast.structs.at(id)
+            if !c.is_own(d.file) { continue }
+            c.forget_bounds()
+            before := c.diags.len()
+            o := c.enter_function(d.module_name, d.file)
+            mut cs := Consts { .. }
+            mut sub := Subst { .. }
+            c.bind_generics(&d.generics, &sub, &cs, d.module_name, d.file)
+            for g in d.generics { for b in g.allowed { x := c.ast.ty(b); if x.kind == TypeKind::named { c.rec_type(x.name, x.pos) } } }
+            for f in d.fields { if !c.failed { c.res(f.ty, &sub, d.module_name, d.file); if c.caught() { c.keep_error() } } }
+            c.done_with(o)
+            if d.generics.len() > 0 { c.keep_name_errors(before) }
+        }
+        for k in c.variants.sorted() {
+            d := c.ast.variants.at(c.variants.all.as_slice()[k].id)
+            if !c.is_own(d.file) { continue }
+            c.forget_bounds()
+            before := c.diags.len()
+            o := c.enter_function(d.module_name, d.file)
+            mut cs := Consts { .. }
+            mut sub := Subst { .. }
+            c.bind_generics(&d.generics, &sub, &cs, d.module_name, d.file)
+            for x in d.cases { for p in x.payload { c.res(p, &sub, d.module_name, d.file); if c.caught() { c.keep_error() } } }
+            c.done_with(o)
+            if d.generics.len() > 0 { c.keep_name_errors(before) }
+        }
+        for k in c.aliases.sorted() {
+            d := c.ast.aliases.at(c.aliases.all.as_slice()[k].id)
+            if !c.is_own(d.file) || d.target == 0 || d.generics.len() > 0 { continue }
+            o := c.enter_function(d.module_name, d.file)
+            c.plain(d.target, d.module_name, d.file)
+            c.done_with(o)
+        }
+        for k in c.consts.sorted() {
+            id := c.consts.all.as_slice()[k].id
+            d := c.ast.consts.at(id)
+            if !c.is_own(d.file) { continue }
+            o := c.enter_function(d.module_name, d.file)
+            if d.ty != 0 { c.plain(d.ty, d.module_name, d.file) }
+            if !d.is_var && !c.is_const_array(id) && !c.failed { c.const_value(id) }
+            c.done_with(o)
+        }
+        for names in c.traits.values() { for id in names {
+            d := c.ast.traits.at(id)
+            if !c.is_own(d.file) { continue }
+            for st in 0..2 { for m in (if st == 0 then &d.methods else &d.statics) {
+                f := c.ast.fun(m)
+                before := c.diags.len()
+                o := c.enter_function(d.module_name, d.file)
+                mut sub := Subst { .. }
+                sub.set("Self", c.stand_in("Self"))
+                for p in f.params { c.res(p.ty, &sub, d.module_name, d.file) }
+                c.res(f.ret, &sub, d.module_name, d.file)
+                for r in f.ret_more { c.res(r, &sub, d.module_name, d.file) }
+                c.done_with(o)
+                c.keep_name_errors(before)
+            } }
+        } }
+    }
+    func wanted(file: str) -> bool { return c.only_file.len == 0 || c.canon(file) == c.only_file }
+    // the files of the program that starts at `entry`: what gawinc would read, found by the same code
+    func files_from(entry: str) -> Vector[str] {
+        c.keep_going = true
+        c.rec.on = true
+        c.load_file(entry) else { }
+        c.rec.on = false
+        return take(&c.rec.files)
+    }
+    func compile_queue() {
+        for c.queue_at < c.queue.len() {
+            fi := take(&c.queue.as_slice()[c.queue_at])
+            c.queue_at += 1
+            c.compiled.insert(fi.decl)
+            if c.wanted(c.ast.fun(fi.decl).file) { c.compile_function(&fi) }
+        }
+    }
+    // compiles what a tool wants to know about: the program of `entry`, or the module it belongs to. Errors end up in c.diags
+    func look_at(entry: str) {
+        c.keep_going = true
+        c.entry_file = c.canon(entry)
+        if !c.rec.plain { c.set_focus(entry) }
+        c.load_for_tools(entry) else { if !err.silent { c.diags.push_back(err) } }
+        for u in c.units { if !c.is_std(u.file) { c.check_style(&u.items, u.file) } }
+        main_f := c.user_main()
+        if main_f != 0 {
+            f := c.ast.fun(main_f)
+            o := c.enter_function(f.module_name, f.file)
+            c.ret_type_of(main_f, &Subst { .. }, f.module_name, f.file)
+            c.done_with(o)
+            c.instance_of(main_f)
+        }
+        c.request_own_functions()
+        c.compile_queue()
+        c.cur_sym = ""
+        c.check_thread_globals()
+        if c.rec.plain { return }
+        c.try_the_rest()
+    }
+    // the code that nothing has used yet
+    func try_the_rest() {
+        c.trying = true
+        c.try_types()
+        mut left: Vector[usize]
+        for n in sorted_keys(&c.funcs) { same := c.funcs.get(n) else { continue }; for i in same { left.push_back(i) } }
+        for n in sorted_keys(&c.methods) { same := c.methods.get(n) else { continue }; for i in same { left.push_back(i) } }
+        for i in left { if c.is_own(c.ast.fun(i).file) && c.wanted(c.ast.fun(i).file) && !c.compiled.contains(i) { c.try_function(i) } }
+        c.trying = false
+    }
+    func load_for_tools(entry: str) -> !!Diag {
+        c.load_std() else { return !!Error(err) }
+        if c.whole_std { for f in c.list_gw(c.std_dir, true) { if !c.skip_for_target(f) && !to_slash(f).contains("/win32/") { c.load_file(f) else { c.diags.push_back(err) } } } }
+        c.load_file(entry) else { return !!Error(err) }
+        if c.focus.len > 0 && c.is_std(entry) { c.load_std_module(entry) else { return !!Error(err) } }
+    }
+}

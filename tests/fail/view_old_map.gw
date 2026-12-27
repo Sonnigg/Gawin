@@ -1,0 +1,5 @@
+// error: 'm.remove(...)' changes 'm' while the loop goes through it
+import core::vector
+import core::map
+func main() { mut m: HashMap[str, i32]; m.insert("a", 1)
+    for k in m.keys() { m.remove(*k) } }

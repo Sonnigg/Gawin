@@ -1,0 +1,303 @@
+// The C calling convention for values that are not scalars (see gawinc/src/abi.inc for the rules of each target).
+module gawinc
+import core::vector
+
+enum AbiKind { direct, coerce, indirect, by_val }
+struct AbiArg {
+    kind: AbiKind
+    cty: Text                   // coerce: the type the value is passed as
+    size: i64
+    align: i64
+}
+struct AbiSig {
+    ret: AbiArg
+    sret: bool
+    sret_after_this: bool
+    ps: Vector[AbiArg]
+    lowered: bool               // anything differs from passing the LLVM values directly
+}
+struct Leaf { off: i64  t: usize }
+
+func int_n(bytes: i64) -> Text { return "i$(bytes * 8)" }
+func smaller(a: i64, b: i64) -> i64 { return if a < b then a else b }
+
+for *mut c: Compiler => {
+    // the scalar parts of a value with their byte offsets; true when a packed struct puts a part off its alignment
+    func abi_leaves(t: usize, off: i64, out: &Vector[Leaf]) -> bool {
+        y := c.y(t)
+        p := c.tg.ptr_bits as i64 / 8
+        mut mis := false
+        if c.failed { return false }
+        match y.kind {
+            .record then {
+                c.ll(t)
+                si := c.si(t)
+                pack: i64 = if si.decl != 0 then c.ast.structs.at(si.decl).pack as i64 else 0
+                mut o: i64 = 0
+                for f in si.fields {
+                    l := c.lay(f.ty)
+                    a := if pack != 0 then smaller(l.align, pack) else l.align
+                    if si.is_union { mis = c.abi_leaves(f.ty, off, out) || mis; continue }
+                    o = round_up(o, a)
+                    if a < l.align { mis = true }
+                    mis = c.abi_leaves(f.ty, off + o, out) || mis
+                    o += l.size
+                }
+            }
+            .array then { l := c.lay(y.elem); for i in 0..y.n { mis = c.abi_leaves(y.elem, off + i * l.size, out) || mis } }
+            .slice then { out.push_back(Leaf { off: off, t: c.t_usize }); out.push_back(Leaf { off: off + p, t: c.t_usize }) }
+            .text then { for i in 0..3 { out.push_back(Leaf { off: off + i as i64 * p, t: c.t_usize }) } }
+            .opt then { out.push_back(Leaf { off: off, t: c.t_bool }); mis = c.abi_leaves(y.elem, off + round_up(1, c.lay(y.elem).align), out) }
+            .union_of then {
+                c.ensure_var(t)
+                out.push_back(Leaf { off: off, t: c.t_i32 })
+                for w in 0..c.vi(t).words { out.push_back(Leaf { off: off + 8 + 8 * w, t: c.int_ty(64, false) }) }
+            }
+            .pack then { mut o: i64 = 0; for x in y.items { l := c.lay(x); o = round_up(o, l.align); mis = c.abi_leaves(x, off + o, out) || mis; o += l.size } }
+            .error then { mis = c.abi_leaves(y.elem, off, out) }
+            default then { out.push_back(Leaf { off: off, t: t }) }
+        }
+        return mis
+    }
+    // 1 to 4 floats (or doubles) of one width, one after another: their number and type, "" otherwise
+    func abi_hfa(t: usize) -> Text {
+        mut ls: Vector[Leaf]
+        if c.abi_leaves(t, 0, &ls) || ls.len() == 0 || ls.len() > 4 { return "" }
+        mut bits := 0
+        for i, l in ls {
+            x := c.y(l.t)
+            if x.kind != Kind::float || (x.bits != 32 && x.bits != 64) || (bits != 0 && x.bits != bits) { return "" }
+            bits = x.bits
+            if l.off != i as i64 * (bits as i64 / 8) { return "" }
+        }
+        if c.lay(t).size != ls.len() as i64 * (bits as i64 / 8) { return "" }
+        return "[$(ls.len()) x $(if bits == 32 then "float" else "double")]"
+    }
+    func abi_classify(t: usize, is_ret: bool, method_call: bool) -> AbiArg {
+        l := c.lay(t)
+        mut a := AbiArg { size: l.size, align: l.align, .. }
+        if !is_aggregate(c.k(t)) { return a }
+        win := c.tg.os == "Windows"
+        s := l.size
+        small := s == 1 || s == 2 || s == 4 || s == 8
+        a.kind = AbiKind::indirect
+        if c.tg.arch == "x86_64" && win {
+            if !(is_ret && method_call) && small { a.kind = AbiKind::coerce; a.cty = int_n(s) }
+            return a
+        }
+        if c.tg.arch == "x86" {
+            if is_ret { if win && !method_call && small { a.kind = AbiKind::coerce; a.cty = int_n(s) }; return a }
+            a.kind = AbiKind::by_val
+            a.align = 4
+            return a
+        }
+        if c.tg.arch == "aarch64" || c.tg.arch == "arm" {
+            if is_ret && method_call && win { return a }
+            h := c.abi_hfa(t)
+            if h.len > 0 { a.kind = AbiKind::coerce; a.cty = h; return a }
+            if c.tg.arch == "aarch64" {
+                if s <= 16 { a.kind = AbiKind::coerce; a.cty = if s <= 8 then "i64" else if l.align == 16 then "i128" else "[2 x i64]" }
+                return a
+            }
+            if is_ret { if s <= 4 { a.kind = AbiKind::coerce; a.cty = "i32" }; return a }
+            w: i64 = if l.align >= 8 then 8 else 4
+            a.kind = AbiKind::coerce
+            a.cty = "[$((s + w - 1) / w) x i$(w * 8)]"
+            return a
+        }
+        if c.tg.arch == "wasm32" {                           // a struct with one value in it is that value, others are in memory
+            mut one: Vector[Leaf]
+            c.abi_leaves(t, 0, &one)
+            if one.len() == 1 && c.lay(one.as_slice()[0].t).size == s { a.kind = AbiKind::coerce; a.cty = c.ll(one.as_slice()[0].t); return a }
+            if !is_ret { a.kind = AbiKind::by_val }
+            return a
+        }
+        // x86-64 System V
+        mut ls: Vector[Leaf]
+        mis := c.abi_leaves(t, 0, &ls)
+        mut in_memory := s > 16 || s == 0 || mis
+        mut cls: [2]i32 := [0, 0]                            // 1 = integer, 2 = SSE
+        if !in_memory {
+            for x in ls {
+                e: usize = if x.off / 8 >= 1 then 1 else 0
+                y := c.y(x.t)
+                if y.kind == Kind::float && y.bits == 128 { in_memory = true; break }
+                if y.kind == Kind::float { if cls[e] == 0 { cls[e] = 2 } } else { cls[e] = 1 }
+            }
+        }
+        if in_memory { if !is_ret { a.kind = AbiKind::by_val; a.align = larger(8, l.align) }; return a }
+        mut parts: Vector[Text]
+        for e in 0..(if s > 8 then 2 else 1) {
+            if cls[e as usize] != 2 { parts.push_back(int_n(smaller(8, s - 8 * e as i64))); continue }
+            mut floats := 0
+            mut doubles := 0
+            for x in ls { if x.off / 8 == e as i64 { if c.y(x.t).bits == 32 { floats += 1 } else { doubles += 1 } } }
+            parts.push_back(if doubles > 0 then "double" else if floats >= 2 then "<2 x float>" else "float")
+        }
+        a.kind = AbiKind::coerce
+        a.cty = if parts.len() == 1 then parts.as_slice()[0] else "{ $(parts.as_slice()[0]), $(parts.as_slice()[1]) }"
+        return a
+    }
+    func abi_sig(ret: usize, ps: &Vector[usize], cc: Text) -> AbiSig {
+        mut s: AbiSig
+        method_call := cc == "comcall" && c.tg.os == "Windows"
+        if ret != 0 && ret != c.t_void && ret != c.t_never {
+            s.ret = c.abi_classify(ret, true, method_call)
+            if s.ret.kind == AbiKind::indirect { s.sret = true; s.sret_after_this = method_call && ps.len() > 0 }
+            if s.ret.kind != AbiKind::direct { s.lowered = true }
+        }
+        for p in ps { a := c.abi_classify(p, false, method_call); if a.kind != AbiKind::direct { s.lowered = true }; s.ps.push_back(a) }
+        return s
+    }
+    // does a function use the C convention (rather than Gawin's own) for its parameters and result?
+    func uses_c_abi(id: usize) -> bool {
+        f := c.ast.fun(id)
+        if f.name.starts_with("__") { return false }        // the runtime's; its helpers keep LLVM's own lowering
+        if f.has_receiver || f.generics.len() > 0 || f.name == "main" { return f.is_extern }
+        return f.is_extern || f.is_abi || f.cc.len > 0       // `stdcall func wndproc(...)`: written for C
+    }
+    func abi_param_text(a: &AbiArg, t: usize) -> Text {
+        return match a.kind {
+            .direct then c.ll(t)
+            .coerce then a.cty
+            .indirect then "ptr"
+            .by_val then "ptr byval($(c.ll(t))) align $(a.align)"
+        }
+    }
+    func abi_ret_text(s: &AbiSig, ret: usize) -> Text {
+        if ret == 0 || ret == c.t_void || ret == c.t_never || s.sret { return "void" }
+        return if s.ret.kind == AbiKind::coerce then s.ret.cty else c.ll(ret)
+    }
+    // Windows ARM64 member functions take the result pointer after `this` as an ordinary argument (x1): `inreg`
+    func sret_text(ret: usize, a: &AbiArg, after_this: bool) -> Text {
+        return "ptr $(if after_this && c.tg.arch == "aarch64" then "inreg " else "")sret($(c.ll(ret))) align $(larger(a.align, 1))"
+    }
+    // the parameter list of a C-convention declaration or definition
+    func abi_param_list(s: &AbiSig, ret: usize, ps: &Vector[usize], names: &Vector[Text], named: bool) -> Text {
+        mut r: Text = ""
+        sret: Text = if s.sret then "$(c.sret_text(ret, &s.ret, s.sret_after_this))$(if named then " %sret" else "")" else ""
+        if s.sret && !s.sret_after_this { r = sret }
+        for i, p in ps {
+            r = "$(r)$(comma(r))$(c.abi_param_text(&s.ps.as_slice()[i], p))$(if named then " $(names.as_slice()[i])" else "")"
+            if i == 0 && s.sret && s.sret_after_this { r = "$(r), $(sret)" }
+        }
+        return r
+    }
+    // memory that can be read and written both as the type and as what it is coerced to
+    func abi_slot(a: &AbiArg) -> Text {
+        f := c.f()
+        p: Text = "%abi$(f.tmp)"
+        *mut f.tmp += 1
+        f.allocas.add("  $(p) = alloca [$(larger(a.size, 16)) x i8], align $(larger(a.align, 8))\n")
+        return p
+    }
+    func abi_arg_value(v: Val, a: &AbiArg) -> Text {
+        match a.kind {
+            .direct then return "$(c.ll(v.t)) $(v.v)"
+            .coerce then {
+                slot := c.abi_slot(a)
+                c.store(v, slot)
+                r := c.new_tmp()
+                c.emit("$(r) = load $(a.cty), ptr $(slot), align $(smaller(a.align, 8))")
+                return "$(a.cty) $(r)"
+            }
+            .indirect then return "ptr $(c.spill(v))"
+            .by_val then { t := c.abi_param_text(a, v.t); return "$(t) $(c.spill(v))" }
+        }
+        return ""
+    }
+    // a call with the C convention; `callee` is a symbol or a function pointer value
+    func abi_call(cc: Text, callee: Text, ret: usize, ps: &Vector[usize], vals: &Vector[Val], conv_name: Text) -> Val {
+        s := c.abi_sig(ret, ps, conv_name)
+        mut args: Vector[Text]
+        for i, v in vals { args.push_back(c.abi_arg_value(v, &s.ps.as_slice()[i])) }
+        mut slot: Text = ""
+        mut a: Text = ""
+        mut sret: Text = ""
+        if s.sret { slot = c.alloca_(ret, "sret"); sret = "$(c.sret_text(ret, &s.ret, s.sret_after_this)) $(slot)" }
+        if s.sret && !s.sret_after_this { a = sret }
+        for i, x in args { a = "$(a)$(comma(a))$(x)"; if i == 0 && s.sret && s.sret_after_this { a = "$(a), $(sret)" } }
+        rt := c.abi_ret_text(&s, ret)
+        if rt == "void" {
+            c.emit("call $(cc)void $(callee)($(a))")
+            if ret == c.t_never { c.term("unreachable"); return val("undef", c.t_never) }
+            if s.sret { r := c.new_tmp(); c.emit("$(r) = load $(c.ll(ret)), ptr $(slot)"); return val(r, ret) }
+            return val("", c.t_void)
+        }
+        r := c.new_tmp()
+        c.emit("$(r) = call $(cc)$(rt) $(callee)($(a))")
+        if s.ret.kind == AbiKind::coerce {
+            m := c.abi_slot(&s.ret)
+            c.emit("store $(s.ret.cty) $(r), ptr $(m)")
+            o := c.new_tmp()
+            c.emit("$(o) = load $(c.ll(ret)), ptr $(m)")
+            return val(o, ret)
+        }
+        return val(r, ret)
+    }
+    // in a C-convention definition: the Gawin value of the parameter
+    func abi_param_in(name: Text, t: usize, a: &AbiArg) -> Val {
+        if a.kind == AbiKind::direct { return val(name, t) }
+        mut from := name
+        if a.kind == AbiKind::coerce { from = c.abi_slot(a); c.emit("store $(a.cty) $(name), ptr $(from)") }
+        r := c.new_tmp()
+        c.emit("$(r) = load $(c.ll(t)), ptr $(from)")
+        return val(r, t)
+    }
+    // `return v`: C-convention results are coerced or stored through the hidden pointer
+    func term_ret(v: Val) {
+        f := c.f()
+        if f.c_abi && f.abi.lowered && v.t != c.t_void {
+            if f.abi.sret { c.store(v, "%sret"); c.term("ret void"); return }
+            if f.abi.ret.kind == AbiKind::coerce {
+                slot := c.abi_slot(&f.abi.ret)
+                c.store(v, slot)
+                r := c.new_tmp()
+                c.emit("$(r) = load $(f.abi.ret.cty), ptr $(slot)")
+                c.term("ret $(f.abi.ret.cty) $(r)")
+                return
+            }
+        }
+        c.term("ret $(c.ll(v.t)) $(v.v)")
+    }
+    // a C-callable wrapper around a Gawin function whose signature needs lowering (used as a function pointer)
+    func abi_thunk(name: Text, ft: usize) -> Text {
+        y := c.y(ft)
+        s := c.abi_sig(y.elem, &y.items, y.name)
+        if !s.lowered { return sym(name) }
+        known := c.thunks.get(name)
+        if known { return *known }
+        th := sym("$(name).cabi")
+        c.thunks.insert(name, th)
+        saved := c.cur
+        saved_module := c.cur_module
+        saved_file := c.cur_file
+        c.cur = c.fns.push(FnState { c_abi: true, .. })
+        c.cur_module = ""
+        c.cur_file = ""
+        mut names: Vector[Text]
+        mut a: Text = ""
+        for i, t in y.items { names.push_back("%a$(i)") }
+        for i, t in y.items { v := c.abi_param_in(names.as_slice()[i], t, &s.ps.as_slice()[i]); a = "$(a)$(comma(a))$(c.ll(t)) $(v.v)" }
+        cc := c.cc_name(y.name)
+        ret_text := c.abi_ret_text(&s, y.elem)
+        params := c.abi_param_list(&s, y.elem, &y.items, &names, true)
+        *mut c.f().abi = s
+        if y.elem == c.t_void || y.elem == c.t_never { c.emit("call $(cc)void $(sym(name))($(a))"); c.term("ret void") }
+        else { r := c.new_tmp(); c.emit("$(r) = call $(cc)$(c.ll(y.elem)) $(sym(name))($(a))"); c.term_ret(val(r, y.elem)) }
+        c.thunks_out.add("define internal $(cc)$(ret_text) $(th)($(params)) #1 {\nentry:\n")
+        c.thunks_out.add_buf(&c.f().allocas)
+        c.thunks_out.add_buf(&c.f().body)
+        c.thunks_out.add("}\n")
+        c.cur = saved
+        c.cur_module = saved_module
+        c.cur_file = saved_file
+        return th
+    }
+    func cc_name(cc: Text) -> Text {
+        if cc == "stdcall" || cc == "fastcall" { return if c.tg.arch == "x86" then "x86_$(cc)cc " else "" }
+        if cc == "comcall" { return if c.tg.arch == "x86" && c.tg.os == "Windows" then "x86_stdcallcc " else "" }        // COM: stdcall on Windows; C++ methods elsewhere are cdecl
+        if cc == "aapcs" { return if c.tg.arch == "arm" then "arm_aapcscc " else "" }
+        return ""
+    }
+}

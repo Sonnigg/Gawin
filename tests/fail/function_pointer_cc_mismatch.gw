@@ -1,0 +1,5 @@
+// error: type mismatch
+func plain(x: u32) -> u32 { return x }
+func main() {
+    f: stdcall func(u32) -> u32 = plain
+}

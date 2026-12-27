@@ -1,0 +1,28 @@
+// a value moved in a branch that ends with continue or break is still there after the branch
+import core::vector
+struct S { v: core::vector::Vector[i32]  k: i32 }
+func make(k: i32) -> S { mut v: core::vector::Vector[i32]; v.push_back(k); return S { v: v, k: k } }
+struct Doc { s: str }
+for d: Doc => { func text() -> str { return d.s } }
+struct Pen { s: str }
+for *mut p: Pen => { func text() -> str { p.s = "changed"; return p.s } }          // the same name, but of another type
+func read(d: &Doc) -> str { return d.text() }
+
+func main() {
+    mut r: core::vector::Vector[S]
+    for i in 0..5 {
+        s := make(i)
+        if s.k == 0 { r.push_back(s); continue }
+        if r.len() > 0 { if s.k == 1 { r.push_back(s); continue } else if s.k == 2 { println("two ", s.v.len()) } }
+        match s.k {
+            3 then { r.push_back(s); break }
+            default then { }
+        }
+        println("kept ", s.k, " ", s.v.len())
+    }
+    println(r.len(), " ", grt::live_allocations() > 0)
+    fixed := Doc { s: "read only" }
+    println(read(&fixed))
+    mut p := Pen { s: "a" }
+    println(p.text())
+}

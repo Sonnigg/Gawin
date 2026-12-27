@@ -1,0 +1,623 @@
+// gwpm: the context of one run - git repositories, registries, the lock file
+module gwpm
+import plconf
+import semver
+import sha256
+
+// ================================================================ git
+pub struct GitRepo {
+    pub:
+    url: str
+    db: str
+    fetched: bool
+}
+pub struct Checkout {
+    pub:
+    dir: str
+    checksum: str
+}
+pub struct TagVersion {
+    pub:
+    version: semver::Version
+    sha: str
+}
+
+// the folder name of a URL in the download cache (the same as the C++ gwpm 0.2, so both share ~/.gawin)
+func url_key(url: str) -> str {
+    mut k := ""
+    units := url.units()
+    for i in 0..units.len {
+        x := units[i] as u32
+        ok := (x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x == 46 || x == 45
+        k = if ok then "$(k)$(url.substr(i, (i + 1) as isize))" else "$(k)_"
+    }
+    if k.len > 80 { k = k.substr(k.len - 80, -1) }
+    mut h: u64 = 5381
+    for b in url.to_utf8().units() { h = h *% 33 +% (b as u64) }
+    return "$(k)-$(#hex8(h & 4294967295))"
+}
+func #hex8(v: u64) -> str {
+    digits := "0123456789abcdef"
+    mut out := ""
+    mut sh: i32 := 28
+    for sh >= 0 { d := ((v >> sh as u64) & 15) as usize; out = "$(out)$(digits.substr(d, (d + 1) as isize))"; sh -= 4 }
+    return out
+}
+func is_local_url(url: str) -> bool { return exists(url) }
+func canon_git_url(u: str) -> str { return if is_local_url(u) then generic(absolute(u)) else u }
+// two spellings of the same remote (".git", trailing "/", case of the host) compare equal
+func same_repo_key(url: str) -> str {
+    mut u := canon_git_url(url)
+    for u.len > 0 && u.ends_with("/") { u = u.substr(0, (u.len - 1) as isize) }
+    if u.len > 4 && u.ends_with(".git") { u = u.substr(0, (u.len - 4) as isize) }
+    p := u.find("://")
+    if p != none {
+        rest := u.substr(p + 3, -1)
+        e := rest.find("/") else rest.len
+        u = "$(u.substr(0, (p + 3) as isize))$(lower(rest.substr(0, e as isize)))$(rest.substr(e, -1))"
+    }
+    return u
+}
+
+// ================================================================ registry entries
+pub struct RegVersion {
+    pub:
+    version: semver::Version
+    rev: str
+    checksum: str
+    published: str
+    yanked: bool
+    has_deps: bool
+    deps: core::vector::Vector[Dep]
+}
+pub struct RegEntry {
+    pub:
+    name: str
+    git: str
+    description: str
+    license: str
+    homepage: str
+    keywords: core::vector::Vector[str]
+    versions: core::vector::Vector[RegVersion]     // newest first
+    legacy: bool                                   // no "versions": the repository's tags are the versions
+    file: str
+}
+func new_entry(name: str) -> RegEntry {
+    return RegEntry { name: name, git: "", description: "", license: "", homepage: "", keywords: strs(),
+                      versions: core::vector::Vector[RegVersion]::new(4) else { panic("out of memory") }, legacy: false, file: "" }
+}
+for e: RegEntry => {
+    pub func clone() -> RegEntry {
+        mut c := new_entry(e.name)
+        c.git = e.git
+        c.description = e.description
+        c.license = e.license
+        c.homepage = e.homepage
+        for k in e.keywords.as_slice() { c.keywords.push_back(k) }
+        for v in e.versions.as_slice() { c.versions.push_back(v.clone()) }
+        c.legacy = e.legacy
+        c.file = e.file
+        return c
+    }
+}
+for v: RegVersion => {
+    pub func clone() -> RegVersion {
+        mut d := deps_vec()
+        for x in v.deps.as_slice() { d.push_back(x) }
+        return RegVersion { version: v.version, rev: v.rev, checksum: v.checksum, published: v.published, yanked: v.yanked, has_deps: v.has_deps, deps: d }
+    }
+}
+
+// newest first (the lists are short: insertion sort)
+func sort_versions(vs: &core::vector::Vector[RegVersion]) -> core::vector::Vector[RegVersion] {
+    mut out := core::vector::Vector[RegVersion]::new(vs.len() + 1) else { panic("out of memory") }
+    mut taken: core::vector::Vector[bool] = core::vector::Vector[bool]::new(vs.len() + 1) else { panic("out of memory") }
+    items := vs.as_slice()
+    for _i in 0..items.len { taken.push_back(false) }
+    for _n in 0..items.len {
+        mut best: usize := items.len
+        for i in 0..items.len {
+            if taken.as_slice()[i] { continue }
+            if best == items.len || semver::less(&items[best].version, &items[i].version) { best = i }
+        }
+        taken.as_slice()[best] = true
+        out.push_back(items[best].clone())
+    }
+    return out
+}
+
+func parse_reg_entry(v: &plconf::Value, file: str, name: str) -> RegEntry, !!Fail {
+    mut e := new_entry(name)
+    e.file = file
+    if v.kind != plconf::Kind::hash { return !!Error(fail("$(at_line(file, v)): the registry entry of \"$(name)\" must be a hash")) }
+    mut have_versions := false
+    ks := v.keys.as_slice()
+    vs := v.vals.as_slice()
+    for i in 0..ks.len {
+        k := ks[i]
+        x := &vs[i]
+        if k == "name" {
+            n := want_str(file, x, "\"name\"") else { return !!Error(err) }
+            if n != name { return !!Error(fail("$(at_line(file, x)): the entry is for \"$(n)\" but is filed as \"$(name)\"")) }
+        }
+        else if k == "git" { e.git = want_str(file, x, "\"git\"") else { return !!Error(err) } }
+        else if k == "description" { e.description = want_str(file, x, "\"description\"") else { return !!Error(err) } }
+        else if k == "license" { e.license = want_str(file, x, "\"license\"") else { return !!Error(err) } }
+        else if k == "homepage" { e.homepage = want_str(file, x, "\"homepage\"") else { return !!Error(err) } }
+        else if k == "keywords" { e.keywords = want_str_list(file, x, "\"keywords\"") else { return !!Error(err) } }
+        else if k == "versions" {
+            have_versions = true
+            if x.kind != plconf::Kind::list { return !!Error(fail("$(at_line(file, x)): \"versions\" must be a list")) }
+            for vv in x.list.as_slice() {
+                if vv.kind != plconf::Kind::hash { return !!Error(fail("$(at_line(file, &vv)): a version must be a hash")) }
+                mut rv := RegVersion { version: semver::zero(), rev: "", checksum: "", published: "", yanked: false, has_deps: false, deps: deps_vec() }
+                mut hv := false
+                vk := vv.keys.as_slice()
+                vx := vv.vals.as_slice()
+                for j in 0..vk.len {
+                    key := vk[j]
+                    val := &vx[j]
+                    if key == "version" {
+                        t := want_str(file, val, "\"version\"") else { return !!Error(err) }
+                        p := semver::parse(t) else { return !!Error(fail("$(at_line(file, val)): \"$(t)\" is not a version")) }
+                        rv.version = p.version
+                        hv = true
+                    } else if key == "rev" {
+                        rv.rev = want_str(file, val, "\"rev\"") else { return !!Error(err) }
+                        if !is_sha(rv.rev) || rv.rev.len < 40 { return !!Error(fail("$(at_line(file, val)): \"rev\" must be a full commit id")) }
+                    } else if key == "checksum" {
+                        rv.checksum = want_str(file, val, "\"checksum\"") else { return !!Error(err) }
+                        if !is_checksum(rv.checksum) { return !!Error(fail("$(at_line(file, val)): \"checksum\" must be sha256- and 64 hex digits")) }
+                    } else if key == "yanked" { rv.yanked = !val.is_no() }
+                    else if key == "published" { rv.published = want_str(file, val, "\"published\"") else { return !!Error(err) } }
+                    else if key == "dependencies" {
+                        rv.has_deps = true
+                        if val.is_no() { continue }
+                        if val.kind != plconf::Kind::list { return !!Error(fail("$(at_line(file, val)): \"dependencies\" must be a list")) }
+                        for dv in val.list.as_slice() {
+                            dep := parse_dep(file, &dv) else { return !!Error(err) }
+                            if dep.path.len > 0 { return !!Error(fail("$(at_line(file, &dv)): a registry entry cannot have a path dependency")) }
+                            rv.deps.push_back(dep)
+                        }
+                    } else { return !!Error(fail("$(at_line(file, val)): unknown key \"$(key)\" in a version", "known keys: version, rev, checksum, dependencies, yanked, published")) }
+                }
+                if !hv || rv.rev.len == 0 || rv.checksum.len == 0 { return !!Error(fail("$(at_line(file, &vv)): a version needs \"version\", \"rev\" and \"checksum\"")) }
+                for o in e.versions.as_slice() { if semver::same(&o.version, &rv.version) { return !!Error(fail("$(at_line(file, &vv)): version $(rv.version.as_str()) of \"$(name)\" is listed twice")) } }
+                e.versions.push_back(rv)
+            }
+        }
+        else if k == "owners" || k == "repository" || k == "metadata" { }
+        else { return !!Error(fail("$(at_line(file, x)): unknown key \"$(k)\" in the registry entry of \"$(name)\"")) }
+    }
+    if e.git.len == 0 { return !!Error(fail("$(file): the registry entry of \"$(name)\" has no \"git\" URL")) }
+    check_url(e.git, "$(file): the git URL of \"$(name)\"") else { return !!Error(err) }
+    e.legacy = !have_versions
+    e.versions = sort_versions(&e.versions)
+    return e
+}
+
+func reg_entry_value(e: &RegEntry, this_registry: str) -> plconf::Value {
+    mut h := plconf::new_hash()
+    h.set("name", plconf::text(e.name))
+    h.set("git", plconf::text(e.git))
+    if e.description.len > 0 { h.set("description", plconf::text(e.description)) }
+    if e.license.len > 0 { h.set("license", plconf::text(e.license)) }
+    if e.homepage.len > 0 { h.set("homepage", plconf::text(e.homepage)) }
+    if e.keywords.len() > 0 {
+        mut k := plconf::new_list()
+        for s in e.keywords.as_slice() { k.push(plconf::text(s)) }
+        h.set("keywords", k)
+    }
+    mut vs := plconf::new_list()
+    for v in e.versions.as_slice() {
+        mut x := plconf::new_hash()
+        x.set("version", plconf::text(v.version.as_str()))
+        x.set("rev", plconf::text(v.rev))
+        x.set("checksum", plconf::text(v.checksum))
+        mut ds := plconf::new_list()
+        for d in v.deps.as_slice() {
+            if d.kind() == "registry" && (d.registry.len == 0 || d.registry == this_registry) {
+                ds.push(plconf::text(if d.req.len == 0 then d.name else "$(d.name)@$(d.req)"))
+            } else { ds.push(dep_to_value(&d)) }
+        }
+        if ds.list.len() == 0 { x.set("dependencies", plconf::boolean(false)) } else { x.set("dependencies", ds) }
+        if v.published.len > 0 { x.set("published", plconf::text(v.published)) }
+        if v.yanked { x.set("yanked", plconf::boolean(true)) }
+        vs.push(x)
+    }
+    h.set("versions", vs)
+    return h
+}
+func reg_entry_text(e: &RegEntry, this_registry: str) -> str {
+    v := reg_entry_value(e, this_registry)
+    return "# packages/$(e.name).pl - the registry entry of $(e.name), written by `gwpm publish`\n$(plconf::statement("package", &v))"
+}
+
+pub struct Registry {
+    pub:
+    loc: str
+    root: str                               // the folder holding index.pl
+    format: i64
+    title: str
+    legacy_names: core::vector::Vector[str]
+    legacy_entries: core::vector::Vector[usize]  // indices into Gwpm.entries
+    cache_names: core::vector::Vector[str]
+    cache_entries: core::vector::Vector[i64]     // -1: not in the registry
+    loaded: bool
+    refreshed: bool
+}
+
+// ================================================================ the lock file
+pub struct Locked {
+    pub:
+    name: str
+    version: str
+    source: str
+    rev: str
+    checksum: str
+    deps: core::vector::Vector[str]
+}
+for l: Locked => {
+    pub func clone() -> Locked {
+        mut d := strs()
+        for x in l.deps.as_slice() { d.push_back(x) }
+        return Locked { name: l.name, version: l.version, source: l.source, rev: l.rev, checksum: l.checksum, deps: d }
+    }
+}
+func locks_vec() -> core::vector::Vector[Locked] { return core::vector::Vector[Locked]::new(8) else { panic("out of memory") } }
+
+func read_lock(dir: str) -> core::vector::Vector[Locked], !!Fail {
+    mut out := locks_vec()
+    p := join(dir, LOCK)
+    if !os::is_file(p) { return out }
+    text := read_file(p) else { return !!Error(err) }
+    sts := plconf::parse(text, p) else { return !!Error(fail("$(err.where()): $(err.msg) (in the lock file)", "delete gawin.lock and run `gwpm install` to recreate it")) }
+    for st in sts.as_slice() {
+        v := st.value.get("version")
+        if v != none { if to_int(v.s) > 2 { return !!Error(fail("$(p) was written by a newer gwpm", "update gwpm, or delete gawin.lock and run `gwpm install`")) } }
+        pk := st.value.get("packages") else { continue }
+        if pk.kind != plconf::Kind::list { continue }
+        for e in pk.list.as_slice() {
+            mut l := Locked { name: e.str_at("name"), version: e.str_at("version"), source: e.str_at("source"), rev: e.str_at("rev"), checksum: e.str_at("checksum"), deps: strs() }
+            d := e.get("dependencies")
+            if d != none { if d.kind == plconf::Kind::list { for x in d.list.as_slice() { if x.kind == plconf::Kind::text { l.deps.push_back(x.s) } } } }
+            if l.name.len > 0 { out.push_back(l) }
+        }
+    }
+    return out
+}
+func find_lock(lk: &core::vector::Vector[Locked], name: str) -> ?usize {
+    items := lk.as_slice()
+    for i in 0..items.len { if items[i].name == name { return i } }
+    return none
+}
+// path sources made absolute (the lock stores them relative to the project)
+func normalize_lock(lk: &core::vector::Vector[Locked], root_dir: str) -> core::vector::Vector[Locked] {
+    mut out := locks_vec()
+    for l in lk.as_slice() {
+        mut c := l.clone()
+        if c.source.starts_with("path+") {
+            p := c.source.substr(5, -1)
+            full := if is_absolute(p) then p else join(root_dir, p)
+            c.source = "path+$(generic(absolute(full)))"
+        }
+        out.push_back(c)
+    }
+    return out
+}
+
+// ================================================================ the context
+pub struct Gwpm {
+    pub:
+    config: Config
+    repos: core::vector::Vector[GitRepo]
+    registries: core::vector::Vector[Registry]
+    entries: core::vector::Vector[RegEntry]
+    res: Resolver
+}
+
+func new_gwpm() -> Gwpm, !!Fail {
+    cfg := load_config() else { return !!Error(err) }
+    return Gwpm {
+        config: cfg,
+        repos: core::vector::Vector[GitRepo]::new(8) else { panic("out of memory") },
+        registries: core::vector::Vector[Registry]::new(2) else { panic("out of memory") },
+        entries: core::vector::Vector[RegEntry]::new(8) else { panic("out of memory") },
+        res: new_resolver(),
+    }
+}
+
+func reg_canon(loc: str) -> str {
+    if os::is_dir(loc) { return generic(absolute(loc)) }
+    mut s := loc
+    for s.len > 1 && s.ends_with("/") { s = s.substr(0, (s.len - 1) as isize) }
+    return s
+}
+
+for g: Gwpm => {
+    // "" = no registry
+    func default_registry() -> str {
+        r := os::getenv("GAWIN_REGISTRY") else ""
+        if r == "none" { return "" }
+        if r.len > 0 { return reg_canon(r) }
+        if g.config.registry_set {
+            if g.config.registry.len == 0 { return "" }
+            n := g.config.named(g.config.registry) else g.config.registry
+            return reg_canon(n)
+        }
+        return DEFAULT_REGISTRY
+    }
+    func registry_location(name_or_url: str) -> str, !!Fail {
+        if name_or_url.len == 0 { return g.default_registry() }
+        loc := g.config.named(name_or_url) else name_or_url
+        check_url(loc, "the registry") else { return !!Error(err) }
+        return reg_canon(loc)
+    }
+}
+
+func need_registry(loc: str, for_what: str) -> str, !!Fail {
+    if loc.len > 0 { return loc }
+    return !!Error(fail("$(for_what) needs a registry, and none is configured",
+        "set GAWIN_REGISTRY or \"registry\" in $(join(gawin_home(), "config.pl")), or pass --registry <url or folder>"))
+}
+
+for mut g: Gwpm => {
+    // ---------------------------------------------------------------- git repositories
+    func repo(url: str) -> usize, !!Fail {
+        key := canon_git_url(url)
+        items := g.repos.as_slice()
+        for i in 0..items.len { if items[i].url == key { return i } }
+        check_url(url, "the git URL") else { return !!Error(err) }
+        g.repos.push_back(GitRepo { url: key, db: join(join(join(gawin_home(), "git"), "db"), url_key(key)), fetched: false })
+        return g.repos.len() - 1
+    }
+    func repo_url(r: usize) -> str { return g.repos.as_slice()[r].url }
+    func repo_gd(r: usize) -> str { return "--git-dir=$(g.repos.as_slice()[r].db)" }
+    func repo_cached(r: usize) -> bool { return os::is_file(join(g.repos.as_slice()[r].db, "HEAD")) }
+
+    // clone (if missing) or fetch (if refresh); network operations are retried
+    func ensure(r: usize, refresh: bool) -> !!Fail {
+        url := g.repo_url(r)
+        db := g.repos.as_slice()[r].db
+        have := g.repo_cached(r)
+        if have && (!refresh || g.repos.as_slice()[r].fetched) { return }
+        if offline {
+            if have { return }
+            return !!Error(fail("$(url) is not in the download cache and gwpm is offline", "run once without --offline (or GWPM_OFFLINE / \"offline\" in config.pl) to download it"))
+        }
+        attempts := if is_local_url(url) then 1 else 3
+        mut why := ""
+        for a in 1..(attempts + 1) {
+            if a > 1 { status("Retrying", "$(url) (attempt $(a) of $(attempts))"); sleep_ms(if a == 2 then 1000 else 3000) }
+            if !have {
+                if a == 1 { status("Fetching", url) }
+                make_dirs(parent(db)) else { return !!Error(err) }
+                tmp := "$(db).part"
+                remove_all(tmp)
+                res := git(["clone", "--mirror", "--quiet", "--", url, tmp], os::Output::capture_all) else { return !!Error(err) }
+                if res.code == 0 { remove_all(db); rename(tmp, db) else { return !!Error(err) }; g.repos.as_slice()[r].fetched = true; return }
+                remove_all(tmp)
+                why = res.out.trim()
+            } else {
+                if a == 1 { status("Updating", url) }
+                res := git([g.repo_gd(r), "remote", "update", "--prune"], os::Output::capture_all) else { return !!Error(err) }
+                if res.code == 0 { g.repos.as_slice()[r].fetched = true; return }
+                why = res.out.trim()
+            }
+        }
+        what := if have then "update " else "download "
+        hint := if url == DEFAULT_REGISTRY then "this is the default registry; set GAWIN_REGISTRY or \"registry\" in $(join(gawin_home(), "config.pl")) to use another one" else "check the URL, your network connection and your git credentials"
+        return !!Error(fail(if why.len == 0 then "could not $(what)$(url)" else "could not $(what)$(url)\n$(why)", hint))
+    }
+    // version tags (v1.2.3 or 1.2.3) and their commits, newest first
+    func versions(r: usize) -> core::vector::Vector[TagVersion], !!Fail {
+        res := git([g.repo_gd(r), "show-ref", "--tags", "-d"]) else { return !!Error(err) }
+        mut tags := strs()
+        mut shas := strs()
+        for l in lines(res.out).as_slice() {
+            sp := l.find(" ") else { continue }
+            sha := l.substr(0, sp as isize)
+            mut rf := l.substr(sp + 1, -1)
+            if !rf.starts_with("refs/tags/") { continue }
+            rf = rf.substr(10, -1)
+            peeled := rf.len > 3 && rf.ends_with("^{}")
+            if peeled { rf = rf.substr(0, (rf.len - 3) as isize) }
+            mut at: usize := tags.len()
+            for i in 0..tags.len() { if tags.as_slice()[i] == rf { at = i } }
+            if at == tags.len() { tags.push_back(rf); shas.push_back(sha) }
+            else if peeled { shas.as_slice()[at] = sha }
+        }
+        mut out := core::vector::Vector[TagVersion]::new(8) else { panic("out of memory") }
+        for i in 0..tags.len() {
+            p := semver::parse(tags.as_slice()[i]) else { continue }
+            if p.parts != 3 { continue }
+            mut dup := false
+            for o in out.as_slice() { if semver::same(&o.version, &p.version) { dup = true } }
+            if !dup { out.push_back(TagVersion { version: p.version, sha: shas.as_slice()[i] }) }
+        }
+        // newest first
+        items := out.as_slice()
+        for i in 1..items.len {
+            mut j := i
+            for j > 0 && semver::less(&items[j - 1].version, &items[j].version) {
+                t := items[j - 1]
+                items[j - 1] = items[j]
+                items[j] = t
+                j -= 1
+            }
+        }
+        return out
+    }
+    func resolve_ref(r: usize, rf: str) -> str, !!Fail {
+        if rf != "HEAD" { check_ref(rf, "the ref") else { return !!Error(err) } }
+        for cand in [rf, "refs/tags/$(rf)", "refs/heads/$(rf)"] {
+            res := git([g.repo_gd(r), "rev-parse", "--verify", "--quiet", "$(cand)^{commit}"]) else { return !!Error(err) }
+            if res.code == 0 && res.out.trim().len > 0 { return res.out.trim() }
+        }
+        return ""
+    }
+    func has_commit(r: usize, sha: str) -> bool {
+        if !is_sha(sha) { return false }
+        res := git([g.repo_gd(r), "cat-file", "-e", "$(sha)^{commit}"]) else { return false }
+        return res.code == 0
+    }
+    func file_at(r: usize, sha: str, path: str) -> ?str {
+        res := git([g.repo_gd(r), "cat-file", "blob", "$(sha):$(path)"]) else { return none }
+        if res.code != 0 { return none }
+        return res.out
+    }
+    // a plain copy of the files at `sha` (no .git), the same bytes on every machine
+    func checkout(r: usize, sha: str) -> Checkout, !!Fail {
+        url := g.repo_url(r)
+        if !is_sha(sha) { return !!Error(fail("\"$(sha)\" is not a commit id")) }
+        dir := join(join(join(join(gawin_home(), "git"), "checkouts"), url_key(url)), sha.substr(0, 16))
+        ok := join(dir, ".gwpm-ok")
+        if os::is_file(ok) {
+            text := read_file(ok) else { return !!Error(err) }
+            ls := lines(text)
+            if ls.len() >= 2 && is_checksum(ls.as_slice()[1]) { return Checkout { dir: dir, checksum: ls.as_slice()[1] } }
+            sum := sha256::tree(dir) else { return !!Error(fail(err)) }
+            write_file(ok, "$(sha)\n$(sum)\n") else { return !!Error(err) }
+            return Checkout { dir: dir, checksum: sum }
+        }
+        if !g.has_commit(r, sha) { g.ensure(r, true) else { return !!Error(err) } }
+        if !g.has_commit(r, sha) { return !!Error(fail("$(url) has no commit $(sha)", "it may have been removed upstream (force-pushed); run `gwpm update` to choose another version")) }
+        tmp := "$(dir).part"
+        remove_all(tmp)
+        remove_all(dir)
+        make_dirs(parent(tmp)) else { return !!Error(err) }
+        mut res := git(["clone", "--quiet", "--no-checkout", "--", g.repos.as_slice()[r].db, tmp], os::Output::capture_all) else { return !!Error(err) }
+        if res.code == 0 {
+            res = git(["-C", tmp, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.symlinks=false", "-c", "advice.detachedHead=false", "checkout", "--quiet", sha], os::Output::capture_all) else { return !!Error(err) }
+        }
+        if res.code != 0 { remove_all(tmp); return !!Error(fail("could not check out $(sha.substr(0, 12)) of $(url)\n$(res.out.trim())")) }
+        remove_all(join(tmp, ".git"))
+        sum := sha256::tree(tmp) else { return !!Error(fail(err)) }
+        write_file(join(tmp, ".gwpm-ok"), "$(sha)\n$(sum)\n") else { return !!Error(err) }
+        rename(tmp, dir) else { return !!Error(err) }
+        return Checkout { dir: dir, checksum: sum }
+    }
+
+    // ---------------------------------------------------------------- registries
+    func registry(loc: str) -> usize {
+        items := g.registries.as_slice()
+        for i in 0..items.len { if items[i].loc == loc { return i } }
+        g.registries.push_back(Registry { loc: loc, root: "", format: 1, title: "", legacy_names: strs(),
+            legacy_entries: core::vector::Vector[usize]::new(2) else { panic("out of memory") },
+            cache_names: strs(), cache_entries: core::vector::Vector[i64]::new(4) else { panic("out of memory") }, loaded: false, refreshed: false })
+        return g.registries.len() - 1
+    }
+    func reg_is_dir(ri: usize) -> bool {
+        loc := g.registries.as_slice()[ri].loc
+        return os::is_dir(loc) && !os::is_file(join(loc, "HEAD"))
+    }
+    func reg_load(ri: usize, refresh: bool) -> !!Fail {
+        loc := g.registries.as_slice()[ri].loc
+        g.registries.as_slice()[ri].cache_names = strs()
+        g.registries.as_slice()[ri].cache_entries = core::vector::Vector[i64]::new(4) else { panic("out of memory") }
+        g.registries.as_slice()[ri].legacy_names = strs()
+        g.registries.as_slice()[ri].legacy_entries = core::vector::Vector[usize]::new(2) else { panic("out of memory") }
+        mut root := loc
+        if !g.reg_is_dir(ri) {
+            r := g.repo(loc) else { return !!Error(err) }
+            g.ensure(r, refresh) else { return !!Error(err) }
+            head := g.resolve_ref(r, "HEAD") else { return !!Error(err) }
+            if head.len == 0 { return !!Error(fail("the registry $(loc) has no commits")) }
+            co := g.checkout(r, head) else { return !!Error(err) }
+            root = co.dir
+        }
+        g.registries.as_slice()[ri].root = root
+        idx := join(root, "index.pl")
+        if !os::is_file(idx) { return !!Error(fail("the registry $(loc) has no index.pl", "create a registry with `gwpm registry init <folder>`")) }
+        text := read_file(idx) else { return !!Error(err) }
+        sts := plconf::parse(text, idx) else { return !!Error(from_pl(err)) }
+        for st in sts.as_slice() {
+            if st.value.kind != plconf::Kind::hash { continue }
+            f := st.value.get("format")
+            if f != none && (f.kind == plconf::Kind::num || f.kind == plconf::Kind::text) {
+                fmt := to_int(f.s)
+                g.registries.as_slice()[ri].format = fmt
+                if fmt > 2 { return !!Error(fail("the registry $(loc) uses format $(f.s), which this gwpm ($(VERSION)) does not know", "update gwpm")) }
+                n := st.value.get("name")
+                if n != none { if n.kind == plconf::Kind::text { g.registries.as_slice()[ri].title = n.s } }
+            } else {
+                g.registries.as_slice()[ri].format = 1
+                ks := st.value.keys.as_slice()
+                vs := st.value.vals.as_slice()
+                for i in 0..ks.len {
+                    if !valid_name(ks[i]) { continue }
+                    e := parse_reg_entry(&vs[i], idx, ks[i]) else { return !!Error(err) }
+                    g.entries.push_back(e)
+                    g.registries.as_slice()[ri].legacy_names.push_back(ks[i])
+                    g.registries.as_slice()[ri].legacy_entries.push_back(g.entries.len() - 1)
+                }
+            }
+            break
+        }
+        g.registries.as_slice()[ri].loaded = true
+        if refresh { g.registries.as_slice()[ri].refreshed = true }
+    }
+    func reg_ensure_loaded(ri: usize) -> !!Fail {
+        if !g.registries.as_slice()[ri].loaded { g.reg_load(ri, false) else { return !!Error(err) } }
+    }
+    func reg_refresh(ri: usize) -> !!Fail {
+        if g.registries.as_slice()[ri].refreshed || offline { return }
+        g.reg_load(ri, true) else { return !!Error(err) }
+        g.registries.as_slice()[ri].refreshed = true
+    }
+    // the entry of `name` (an index into g.entries)
+    func reg_find(ri: usize, name: str) -> ?usize, !!Fail {
+        g.reg_ensure_loaded(ri) else { return !!Error(err) }
+        if !valid_name(name) { return none }
+        reg := &g.registries.as_slice()[ri]
+        if reg.format < 2 {
+            ln := reg.legacy_names.as_slice()
+            for i in 0..ln.len { if ln[i] == name { return reg.legacy_entries.as_slice()[i] } }
+            return none
+        }
+        cn := reg.cache_names.as_slice()
+        for i in 0..cn.len {
+            if cn[i] == name {
+                ce := reg.cache_entries.as_slice()[i]
+                if ce < 0 { return none }
+                return ce as usize
+            }
+        }
+        f := join(join(reg.root, "packages"), "$(name).pl")
+        mut found: i64 = -1
+        if os::is_file(f) {
+            text := read_file(f) else { return !!Error(err) }
+            sts := plconf::parse(text, f) else { return !!Error(from_pl(err)) }
+            for st in sts.as_slice() {
+                if found < 0 && st.value.kind == plconf::Kind::hash {
+                    e := parse_reg_entry(&st.value, f, name) else { return !!Error(err) }
+                    g.entries.push_back(e)
+                    found = (g.entries.len() - 1) as i64
+                }
+            }
+            if found < 0 { return !!Error(fail("$(f): expected `my $package = { ... };`")) }
+        }
+        g.registries.as_slice()[ri].cache_names.push_back(name)
+        g.registries.as_slice()[ri].cache_entries.push_back(found)
+        if found < 0 { return none }
+        return found as usize
+    }
+    func reg_names(ri: usize) -> core::vector::Vector[str], !!Fail {
+        g.reg_ensure_loaded(ri) else { return !!Error(err) }
+        mut v := strs()
+        reg := &g.registries.as_slice()[ri]
+        if reg.format < 2 {
+            for n in reg.legacy_names.as_slice() { v.push_back(n) }
+            core::sort::sort(v.as_slice())
+            return v
+        }
+        entries := os::list_dir(join(reg.root, "packages")) else { return v }
+        for e in entries.as_slice() {
+            if extension(e.name) != ".pl" { continue }
+            n := stem(e.name)
+            if valid_name(n) { v.push_back(n) }
+        }
+        core::sort::sort(v.as_slice())
+        return v
+    }
+}

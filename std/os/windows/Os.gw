@@ -1,0 +1,534 @@
+module os
+//@GRT-GW
+// Windows implementation of std::os: kernel32 only, wide-character API (UTF-8 <-> UTF-16 at the boundary).
+// Same code for x64, x86, ARM64 and ARM32.
+
+extern "kernel32" stdcall func CreateFileW(name: ptr[u16], access: u32, share: u32, sec: ptr[void], disp: u32, flags: u32, tmpl: ptr[void]) -> ptr[void]
+extern "kernel32" stdcall func CloseHandle(h: ptr[void]) -> i32
+extern "bcrypt" stdcall func BCryptGenRandom(alg: ptr[void], buf: ptr[u8], len: u32, flags: u32) -> i32
+extern "kernel32" stdcall func SetFilePointerEx(h: ptr[void], dist: i64, newpos: ptr[i64], method: u32) -> i32
+extern "kernel32" stdcall func GetFileSizeEx(h: ptr[void], size: ptr[i64]) -> i32
+extern "kernel32" stdcall func DeleteFileW(name: ptr[u16]) -> i32
+extern "kernel32" stdcall func CreateDirectoryW(name: ptr[u16], sec: ptr[void]) -> i32
+extern "kernel32" stdcall func GetFileAttributesW(name: ptr[u16]) -> u32
+extern "kernel32" stdcall func QueryPerformanceCounter(v: ptr[i64]) -> i32
+extern "kernel32" stdcall func QueryPerformanceFrequency(v: ptr[i64]) -> i32
+extern "kernel32" stdcall func GetSystemTimeAsFileTime(v: ptr[u64]) -> void
+extern "kernel32" stdcall func Sleep(ms: u32) -> void
+extern "kernel32" stdcall func GetEnvironmentVariableW(name: ptr[u16], buf: ptr[u16], size: u32) -> u32
+extern "kernel32" stdcall func GetCurrentDirectoryW(size: u32, buf: ptr[u16]) -> u32
+extern "kernel32" stdcall func GetLastError() -> u32
+
+func os_null16() -> ptr[u16] {
+    return 0 as ptr[u16]
+}
+
+// `str` is UTF-16 on Windows: the API only needs a NUL-terminated copy
+func os_wstr(s: str) -> ptr[u16] {
+    w := alloc((s.len + 1) * 2) as ptr[u16]
+    memcpy(w as ptr[u8], s.ptr as ptr[u8], s.len * 2)
+    w[s.len] = 0
+    return w
+}
+
+func os_from_wide(w: ptr[u16], n: i32) -> str {
+    out := alloc((n as usize + 1) * 2) as ptr[u16]
+    memcpy(out as ptr[u8], w as ptr[u8], (n as usize) * 2)
+    return ([]u16 { data: out, len: n as usize }) as str
+}
+
+func os_errmsg() -> str {
+    return match GetLastError() {
+        2, 3 then "no such file or directory"
+        5 then "permission denied"
+        32 then "file is in use by another process"
+        80, 183 then "file already exists"
+        112 then "no space left on device"
+        123, 206 then "invalid or too long file name"
+        267 then "not a directory"
+        default then "i/o error"
+    }
+}
+
+pub func open(path: str, mode: OpenMode) -> File, !!str {
+    w := os_wstr(path)
+    access: u32 = match mode {
+        .Read then 2147483648            // GENERIC_READ
+        .Write then 1073741824           // GENERIC_WRITE
+        .Append then 4                   // FILE_APPEND_DATA
+        .ReadWrite then 3221225472       // GENERIC_READ | GENERIC_WRITE
+    }
+    disp: u32 = match mode {
+        .Read then 3                     // OPEN_EXISTING
+        .Write then 2                    // CREATE_ALWAYS
+        .Append then 4                   // OPEN_ALWAYS
+        .ReadWrite then 4
+    }
+    h := CreateFileW(w, access, 3, 0 as ptr[void], disp, 128, 0 as ptr[void])
+    free(w as ptr[u8])
+    if h as isize == -1 { return !!Error(os_errmsg()) }
+    return File { handle: h as isize }
+}
+
+for f: File => {
+    pub func close() {
+        CloseHandle(f.handle as ptr[void])
+    }
+
+    pub func read_into(buf: ptr[u8], n: usize) -> usize, !!str {
+        mut done: u32 := 0
+        chunk := if n > 1073741824 then 1073741824 else n
+        ok := ReadFile(f.handle as ptr[void], buf as ptr[void], chunk as u32, &done as ptr[u32], 0 as ptr[void])
+        if ok == 0 { return !!Error(os_errmsg()) }
+        return done as usize
+    }
+
+    pub func write_all_bytes(p: ptr[u8], n: usize) -> !!str {
+        mut written: usize := 0
+        for written < n {
+            left := n - written
+            chunk := if left > 1073741824 then 1073741824 else left
+            mut done: u32 := 0
+            ok := WriteFile(f.handle as ptr[void], (p + written) as ptr[void], chunk as u32, &done as ptr[u32], 0 as ptr[void])
+            if ok == 0 { return !!Error(os_errmsg()) }
+            written += done as usize
+        }
+    }
+
+    pub func seek(offset: isize, whence: i32) -> usize, !!str {
+        mut pos: i64 := 0
+        ok := SetFilePointerEx(f.handle as ptr[void], offset as i64, &pos as ptr[i64], whence as u32)
+        if ok == 0 { return !!Error(os_errmsg()) }
+        return pos as usize
+    }
+
+    pub func size() -> usize, !!str {
+        mut sz: i64 := 0
+        ok := GetFileSizeEx(f.handle as ptr[void], &sz as ptr[i64])
+        if ok == 0 { return !!Error(os_errmsg()) }
+        return sz as usize
+    }
+}
+
+pub func file_exists(path: str) -> bool {
+    w := os_wstr(path)
+    a := GetFileAttributesW(w)
+    free(w as ptr[u8])
+    return a != 4294967295
+}
+
+pub func remove_file(path: str) -> !!str {
+    w := os_wstr(path)
+    ok := DeleteFileW(w)
+    free(w as ptr[u8])
+    if ok == 0 { return !!Error(os_errmsg()) }
+}
+
+pub func make_dir(path: str) -> !!str {
+    w := os_wstr(path)
+    ok := CreateDirectoryW(w, 0 as ptr[void])
+    free(w as ptr[u8])
+    if ok == 0 { return !!Error(os_errmsg()) }
+}
+
+// ---- time
+pub func monotonic_ns() -> u64 {
+    mut c: i64 := 0
+    mut fq: i64 := 0
+    QueryPerformanceCounter(&c as ptr[i64])
+    QueryPerformanceFrequency(&fq as ptr[i64])
+    ticks := c as u64
+    freq := fq as u64
+    return (ticks / freq) * 1000000000 + ((ticks % freq) * 1000000000) / freq
+}
+
+pub func unix_time_ns() -> u64 {
+    mut ft: u64 := 0
+    GetSystemTimeAsFileTime(&ft as ptr[u64])
+    return (ft - 116444736000000000) * 100            // 100 ns ticks since 1601 -> ns since 1970
+}
+
+pub func sleep_ms(ms: u64) {
+    mut left: u64 := ms
+    for left > 0 {
+        step := if left > 1000000 then 1000000 else left
+        Sleep(step as u32)
+        left -= step
+    }
+}
+
+// waits up to `ms` milliseconds for something to read on standard input (or its end): true when readln() would not wait
+pub func input_ready(ms: u64) -> bool {
+    h := GetStdHandle((0 -% 10) as u32)
+    mut left := ms
+    for {
+        mut avail: [1]u32
+        if PeekNamedPipe(h, 0 as ptr[void], 0, 0 as ptr[u32], &avail[0] as ptr[u32], 0 as ptr[u32]) == 0 || avail[0] > 0 { return true }      // the end, or no pipe
+        if left == 0 { return false }
+        step := if left > 10 then 10 else left
+        Sleep(step as u32)
+        left -= step
+    }
+}
+
+// ---- environment
+pub func getenv(name: str) -> ?str {
+    w := os_wstr(name)
+    need := GetEnvironmentVariableW(w, os_null16(), 0)
+    if need == 0 { free(w as ptr[u8]); return none }
+    buf := alloc((need as usize) * 2) as ptr[u16]
+    n := GetEnvironmentVariableW(w, buf, need)
+    free(w as ptr[u8])
+    result := os_from_wide(buf, n as i32)
+    free(buf as ptr[u8])
+    return result
+}
+
+pub func cwd() -> str, !!str {
+    need := GetCurrentDirectoryW(0, os_null16())
+    if need == 0 { return !!Error(os_errmsg()) }
+    buf := alloc((need as usize) * 2) as ptr[u16]
+    n := GetCurrentDirectoryW(need, buf)
+    result := os_from_wide(buf, n as i32)
+    free(buf as ptr[u8])
+    return result
+}
+
+// ================================================================ folders, file information, processes, locks
+extern "kernel32" stdcall func GetFileAttributesExW(name: ptr[u16], level: u32, info: ptr[void]) -> i32
+extern "kernel32" stdcall func FindFirstFileW(pattern: ptr[u16], data: ptr[void]) -> ptr[void]
+extern "kernel32" stdcall func FindNextFileW(h: ptr[void], data: ptr[void]) -> i32
+extern "kernel32" stdcall func FindClose(h: ptr[void]) -> i32
+extern "kernel32" stdcall func RemoveDirectoryW(name: ptr[u16]) -> i32
+extern "kernel32" stdcall func MoveFileExW(from: ptr[u16], to: ptr[u16], flags: u32) -> i32
+extern "kernel32" stdcall func GetModuleFileNameW(module: ptr[void], buf: ptr[u16], size: u32) -> u32
+extern "kernel32" stdcall func SetEnvironmentVariableW(name: ptr[u16], value: ptr[u16]) -> i32
+extern "kernel32" stdcall func CreatePipe(read: ptr[ptr[void]], write: ptr[ptr[void]], sec: ptr[void], size: u32) -> i32
+extern "kernel32" stdcall func SetHandleInformation(h: ptr[void], mask: u32, flags: u32) -> i32
+extern "kernel32" stdcall func CreateProcessW(app: ptr[u16], cmdline: ptr[u16], psec: ptr[void], tsec: ptr[void], inherit: i32, flags: u32, env: ptr[void], dir: ptr[u16], si: ptr[void], pi: ptr[void]) -> i32
+extern "kernel32" stdcall func PeekNamedPipe(h: ptr[void], buf: ptr[void], size: u32, read: ptr[u32], avail: ptr[u32], left: ptr[u32]) -> i32
+extern "kernel32" stdcall func WaitForSingleObject(h: ptr[void], ms: u32) -> u32
+extern "kernel32" stdcall func GetExitCodeProcess(h: ptr[void], code: ptr[u32]) -> i32
+extern "kernel32" stdcall func LockFileEx(h: ptr[void], flags: u32, reserved: u32, low: u32, high: u32, ov: ptr[void]) -> i32
+extern "kernel32" stdcall func UnlockFileEx(h: ptr[void], reserved: u32, low: u32, high: u32, ov: ptr[void]) -> i32
+extern "kernel32" stdcall func GetConsoleMode(h: ptr[void], mode: ptr[u32]) -> i32
+extern "kernel32" stdcall func MultiByteToWideChar(cp: u32, flags: u32, s: ptr[u8], n: i32, w: ptr[u16], wn: i32) -> i32
+
+// the Win32 structures (Gawin structs have the C layout)
+struct OsStartupInfo {
+    cb: u32, reserved: ptr[u16], desktop: ptr[u16], title: ptr[u16],
+    x: u32, y: u32, xsize: u32, ysize: u32, xchars: u32, ychars: u32, fill: u32, flags: u32,
+    show: u16, cb2: u16, reserved2: ptr[u8], std_in: ptr[void], std_out: ptr[void], std_err: ptr[void]
+}
+mut os_start_lock: u32
+struct OsProcessInfo { process: ptr[void], thread: ptr[void], pid: u32, tid: u32 }
+struct OsSecurity { len: u32, desc: ptr[void], inherit: i32 }
+struct OsOverlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: ptr[void] }
+
+// a counted str (freed with its last owner) holding a copy of n UTF-16 units
+func os_text16(w: ptr[u16], n: usize) -> str {
+    buf := str_alloc((n + 1) * 2) as ptr[u16]
+    memcpy(buf as ptr[u8], w as ptr[u8], n * 2)
+    buf[n] = 0
+    return str_owned16(buf, n)
+}
+// program output (UTF-8 bytes) as a str
+func os_text_utf8(p: ptr[u8], n: usize) -> str {
+    if n == 0 { return "" }
+    wn := MultiByteToWideChar(65001, 0, p, n as i32, os_null16(), 0)
+    w := alloc((wn as usize + 1) * 2) as ptr[u16]
+    MultiByteToWideChar(65001, 0, p, n as i32, w, wn)
+    out := os_text16(w, wn as usize)
+    free(w as ptr[u8])
+    return out
+}
+
+func os_filetime_ns(lo: u32, hi: u32) -> u64 {
+    t := ((hi as u64) << 32) | (lo as u64)                      // 100 ns since 1601-01-01
+    if t < 116444736000000000 { return 0 }
+    return (t - 116444736000000000) *% 100
+}
+
+pub func file_info(path: str) -> FileInfo, !!str {
+    w := os_wstr(path)
+    mut data: [9]u32                     // WIN32_FILE_ATTRIBUTE_DATA
+    ok := GetFileAttributesExW(w, 0, &data[0] as ptr[void])
+    free(w as ptr[u8])
+    if ok == 0 { return !!Error(os_errmsg()) }
+    dir := (data[0] & 16) != 0            // FILE_ATTRIBUTE_DIRECTORY
+    return FileInfo {
+        size: ((data[7] as u64) << 32) | (data[8] as u64),
+        mtime_ns: os_filetime_ns(data[5], data[6]),
+        is_dir: dir,
+        is_file: !dir,
+        executable: false,
+    }
+}
+
+pub func list_dir(path: str) -> core::vector::Vector[DirEntry], !!str {
+    w := os_wstr(path_join(path, "*"))
+    data := alloc(600)                    // WIN32_FIND_DATAW (592 bytes)
+    h := FindFirstFileW(w, data as ptr[void])
+    free(w as ptr[u8])
+    mut out := core::vector::Vector[DirEntry]::new() else { free(data); return !!Error(err) }
+    if (h as usize) == (0 -% 1) as usize {
+        e := GetLastError()
+        free(data)
+        if e == 2 || e == 18 { return out }           // no files
+        return !!Error(os_errmsg())
+    }
+    mut more := true
+    for more {
+        name := (data + 44) as ptr[u16]
+        mut len: usize := 0
+        for name[len] != 0 { len += 1 }
+        skip := (len == 1 && name[0] == 46) || (len == 2 && name[0] == 46 && name[1] == 46)
+        if !skip {
+            attrs := *(data as ptr[u32])
+            out.push_back(DirEntry { name: os_text16(name, len), is_dir: (attrs & 16) != 0 })
+        }
+        more = FindNextFileW(h, data as ptr[void]) != 0
+    }
+    FindClose(h)
+    free(data)
+    return out
+}
+
+pub func remove_dir(path: str) -> !!str {
+    w := os_wstr(path)
+    ok := RemoveDirectoryW(w)
+    free(w as ptr[u8])
+    if ok == 0 { return !!Error(os_errmsg()) }
+}
+
+// replaces `to` if it exists
+pub func rename(from: str, to: str) -> !!str {
+    a := os_wstr(from)
+    b := os_wstr(to)
+    ok := MoveFileExW(a, b, 3)            // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
+    free(a as ptr[u8])
+    free(b as ptr[u8])
+    if ok == 0 { return !!Error(os_errmsg()) }
+}
+
+pub func exe_path() -> str, !!str {
+    buf := alloc(65536) as ptr[u16]
+    n := GetModuleFileNameW(0 as ptr[void], buf, 32768)
+    if n == 0 { free(buf as ptr[u8]); return !!Error(os_errmsg()) }
+    out := os_text16(buf, n as usize)
+    free(buf as ptr[u8])
+    return out
+}
+
+pub func exit(code: i32) -> never {
+    flush()
+    ExitProcess(code as u32)
+    for true { }
+}
+
+// seen by getenv and inherited by every program started with run()
+pub func set_env(name: str, value: str) {
+    a := os_wstr(name)
+    b := os_wstr(value)
+    SetEnvironmentVariableW(a, b)
+    free(a as ptr[u8])
+    free(b as ptr[u8])
+}
+
+// ---- processes
+// one argument quoted the way the MSVC runtime (and git for Windows) splits a command line
+func os_quote_arg(a: str, mut out: ptr[OsWide]) {
+    mut plain := a.len > 0
+    for u in a.units() { if u == 32 || u == 9 || u == 10 || u == 11 || u == 34 { plain = false } }
+    if plain { os_wide_add(out, a.ptr, a.len); return }
+    os_wide_unit(out, 34)
+    mut i: usize := 0
+    units := a.units()
+    for i < units.len {
+        mut slashes: usize := 0
+        for i < units.len && units[i] == 92 { slashes += 1; i += 1 }
+        if i == units.len { mut k: usize := 0; for k < slashes * 2 { os_wide_unit(out, 92); k += 1 }; break }
+        if units[i] == 34 { mut k: usize := 0; for k < slashes * 2 + 1 { os_wide_unit(out, 92); k += 1 } }
+        else { mut k: usize := 0; for k < slashes { os_wide_unit(out, 92); k += 1 } }
+        os_wide_unit(out, units[i])
+        i += 1
+    }
+    os_wide_unit(out, 34)
+}
+struct OsWide { data: ptr[u16], len: usize, cap: usize }
+func os_wide_unit(b: ptr[OsWide], u: u16) {
+    if (*b).len + 1 >= (*b).cap {
+        nc := if (*b).cap == 0 then 256 else (*b).cap * 2
+        nd := alloc(nc * 2) as ptr[u16]
+        if (*b).len > 0 { memcpy(nd as ptr[u8], (*b).data as ptr[u8], (*b).len * 2) }
+        if (*b).cap > 0 { free((*b).data as ptr[u8]) }
+        (*b).data = nd
+        (*b).cap = nc
+    }
+    (*b).data[(*b).len] = u
+    (*b).len += 1
+}
+func os_wide_add(b: ptr[OsWide], p: ptr[u16], n: usize) {
+    mut i: usize := 0
+    for i < n { os_wide_unit(b, p[i]); i += 1 }
+}
+struct OsBuf { data: ptr[u8], len: usize, cap: usize }
+func os_buf_add(b: ptr[OsBuf], p: ptr[u8], n: usize) {
+    if (*b).len + n > (*b).cap {
+        mut nc := if (*b).cap == 0 then 4096 else (*b).cap * 2
+        for nc < (*b).len + n { nc *= 2 }
+        nd := alloc(nc)
+        if (*b).len > 0 { memcpy(nd, (*b).data, (*b).len) }
+        if (*b).cap > 0 { free((*b).data) }
+        (*b).data = nd
+        (*b).cap = nc
+    }
+    memcpy((*b).data + (*b).len, p, n)
+    (*b).len += n
+}
+// reads what the pipe holds right now; false once the writer is gone and the pipe is empty
+func os_drain(h: ptr[void], sink: ptr[OsBuf], mut progressed: ptr[bool]) -> bool {
+    mut avail: [1]u32
+    if PeekNamedPipe(h, 0 as ptr[void], 0, 0 as ptr[u32], &avail[0] as ptr[u32], 0 as ptr[u32]) == 0 { return false }
+    if avail[0] == 0 { return true }
+    mut chunk: [4096]u8
+    mut got: [1]u32
+    want := if avail[0] > 4096 then 4096 else avail[0]
+    if ReadFile(h, &chunk[0] as ptr[void], want, &got[0] as ptr[u32], 0 as ptr[void]) == 0 { return false }
+    os_buf_add(sink, &chunk[0] as ptr[u8], got[0] as usize)
+    *progressed = true
+    return true
+}
+
+// Starts argv[0] (looked up in PATH, .exe added) with the arguments argv[1..], without a shell, in the folder `dir`
+// ("" = the current one), and waits for it. Output::capture collects its standard output (standard error is
+// discarded), capture_all collects both, inherit lets it write to the console, discard throws both away.
+pub func run(argv: []str, mode: Output, dir: str = "") -> Ran, !!str {
+    if argv.len == 0 { return !!Error("no program to run") }
+    flush()                                    // our buffered standard output comes before the program's
+    mut cmd := OsWide { data: 0 as ptr[u16], len: 0, cap: 0 }
+    mut i: usize := 0
+    for i < argv.len {
+        if i > 0 { os_wide_unit((&cmd) as ptr[OsWide], 32) }
+        os_quote_arg(argv[i], (&cmd) as ptr[OsWide])
+        i += 1
+    }
+    os_wide_unit((&cmd) as ptr[OsWide], 0)
+    mut sa := OsSecurity { len: sizeof(OsSecurity) as u32, desc: 0 as ptr[void], inherit: 1 }
+    mut out_r: [1]ptr[void]
+    mut out_w: [1]ptr[void]
+    mut err_r: [1]ptr[void]
+    mut err_w: [1]ptr[void]
+    capture := mode == Output::capture || mode == Output::capture_all
+    null := 0 as ptr[void]
+    mut nul := null
+    // A new program inherits every handle that is open for it: when two threads start programs at the same time, one could get
+    // the pipe of the other, and hold it open. So one after the other
+    grt::lock(&os_start_lock as ptr[u32])
+    if mode == Output::capture || mode == Output::discard {
+        nw := os_wstr("NUL")
+        nul = CreateFileW(nw, 1073741824, 3, (&sa) as ptr[void], 3, 0, null)
+        free(nw as ptr[u8])
+    }
+    if capture { CreatePipe(&out_r[0] as ptr[ptr[void]], &out_w[0] as ptr[ptr[void]], (&sa) as ptr[void], 0); SetHandleInformation(out_r[0], 1, 0) }
+    if mode == Output::capture_all { CreatePipe(&err_r[0] as ptr[ptr[void]], &err_w[0] as ptr[ptr[void]], (&sa) as ptr[void], 0); SetHandleInformation(err_r[0], 1, 0) }
+    mut si := OsStartupInfo { cb: sizeof(OsStartupInfo) as u32, reserved: 0 as ptr[u16], desktop: 0 as ptr[u16], title: 0 as ptr[u16],
+        x: 0, y: 0, xsize: 0, ysize: 0, xchars: 0, ychars: 0, fill: 0, flags: 0, show: 0, cb2: 0, reserved2: 0 as ptr[u8],
+        std_in: null, std_out: null, std_err: null }
+    if mode != Output::inherit {
+        si.flags = 256                                      // STARTF_USESTDHANDLES
+        si.std_in = GetStdHandle((0 -% 10) as u32)          // STD_INPUT_HANDLE
+        si.std_out = if capture then out_w[0] else nul
+        si.std_err = if mode == Output::capture_all then err_w[0] else nul
+    }
+    mut pi := OsProcessInfo { process: null, thread: null, pid: 0, tid: 0 }
+    wdir := if dir.len > 0 then os_wstr(dir) else os_null16()
+    ok := CreateProcessW(os_null16(), cmd.data, null, null, 1, 0, null, wdir, (&si) as ptr[void], (&pi) as ptr[void])
+    e := GetLastError()
+    if dir.len > 0 { free(wdir as ptr[u8]) }
+    free(cmd.data as ptr[u8])
+    if capture { CloseHandle(out_w[0]) }
+    if mode == Output::capture_all { CloseHandle(err_w[0]) }
+    if (nul as usize) != 0 { CloseHandle(nul) }
+    grt::unlock(&os_start_lock as ptr[u32])
+    if ok == 0 {
+        if capture { CloseHandle(out_r[0]) }
+        if mode == Output::capture_all { CloseHandle(err_r[0]) }
+        if e == 2 || e == 3 {
+            if dir.len > 0 && !is_dir(dir) { return !!Error("cannot run '$(argv[0])' in $(dir): no such folder") }
+            return !!Error("cannot find the program '$(argv[0])' (not in PATH)")
+        }
+        return !!Error("cannot start '$(argv[0])': $(os_errmsg())")
+    }
+    mut buf := OsBuf { data: 0 as ptr[u8], len: 0, cap: 0 }
+    if capture {
+        mut open_out := true
+        mut open_err := mode == Output::capture_all
+        for open_out || open_err {
+            mut progressed: [1]bool
+            if open_out { open_out = os_drain(out_r[0], (&buf) as ptr[OsBuf], &progressed[0] as ptr[bool]) }
+            if open_err { open_err = os_drain(err_r[0], (&buf) as ptr[OsBuf], &progressed[0] as ptr[bool]) }
+            if !progressed[0] && (open_out || open_err) { WaitForSingleObject(pi.process, 5) }
+        }
+        CloseHandle(out_r[0])
+        if mode == Output::capture_all { CloseHandle(err_r[0]) }
+    }
+    WaitForSingleObject(pi.process, 4294967295)            // INFINITE
+    mut code: [1]u32
+    GetExitCodeProcess(pi.process, &code[0] as ptr[u32])
+    CloseHandle(pi.process)
+    CloseHandle(pi.thread)
+    text := os_text_utf8(buf.data, buf.len)
+    if buf.cap > 0 { free(buf.data) }
+    return Ran { code: code[0] as i32, out: text }
+}
+
+// ---- a lock shared by every process on the machine (released by unlock() or when the process ends)
+pub func lock_file(path: str) -> Lock, !!str {
+    f := open(path, OpenMode::ReadWrite) else { return !!Error(err) }
+    mut ov := OsOverlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 as ptr[void] }
+    if LockFileEx(f.handle as ptr[void], 2, 0, 4294967295, 4294967295, (&ov) as ptr[void]) == 0 {    // LOCKFILE_EXCLUSIVE_LOCK
+        f.close()
+        return !!Error(os_errmsg())
+    }
+    return Lock { file: f }
+}
+// like lock_file, but fails at once with "busy" when another process holds the lock
+pub func try_lock_file(path: str) -> Lock, !!str {
+    f := open(path, OpenMode::ReadWrite) else { return !!Error(err) }
+    mut ov := OsOverlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 as ptr[void] }
+    if LockFileEx(f.handle as ptr[void], 3, 0, 4294967295, 4294967295, (&ov) as ptr[void]) == 0 {    // EXCLUSIVE | FAIL_IMMEDIATELY
+        e := GetLastError()
+        f.close()
+        if e == 33 { return !!Error("busy") }                                  // ERROR_LOCK_VIOLATION
+        return !!Error(os_errmsg())
+    }
+    return Lock { file: f }
+}
+for l: Lock => {
+    pub func unlock() {
+        mut ov := OsOverlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 as ptr[void] }
+        UnlockFileEx(l.file.handle as ptr[void], 0, 4294967295, 4294967295, (&ov) as ptr[void])
+        l.file.close()
+    }
+}
+
+// is the file descriptor (0 standard input, 1 output, 2 error) a console?
+pub func is_terminal(fd: i32) -> bool {
+    h := GetStdHandle(if fd == 0 then (0 -% 10) as u32 else if fd == 1 then (0 -% 11) as u32 else (0 -% 12) as u32)
+    mut mode: [1]u32
+    return GetConsoleMode(h, &mode[0] as ptr[u32]) != 0
+}
+
+// Fills `buf` with random bytes from the operating system (BCryptGenRandom, the system's preferred RNG):
+// unpredictable, for keys, tokens and seeds.
+pub func random_bytes(buf: []u8) -> !!str {
+    mut done: usize = 0
+    for done < buf.len {
+        mut n := buf.len - done
+        if n > 1073741824 { n = 1073741824 }
+        st := BCryptGenRandom(0 as ptr[void], buf.data + done, n as u32, 2)    // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        if st != 0 { return !!Error("BCryptGenRandom failed (NTSTATUS $(st as u32))") }
+        done += n
+    }
+}

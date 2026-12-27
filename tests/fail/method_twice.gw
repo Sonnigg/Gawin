@@ -1,0 +1,5 @@
+// error: method 'first_or' is defined twice
+struct Pair[A, B] { a: A  b: B }
+for p: Pair[type A, type B] => { func first_or() -> A { return p.a } }
+for mut q: Pair[type X, type Y] => { func first_or() -> X { return q.a } }
+func main() { p := Pair[i32, i32] { a: 1, b: 2 }; println(p.first_or()) }

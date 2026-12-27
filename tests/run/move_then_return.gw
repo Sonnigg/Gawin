@@ -1,0 +1,31 @@
+// moving a value in a branch that returns leaves it usable on the other paths, also inside loops
+struct Tok { id: i32 }
+for static Tok => {
+    func drop(t: Tok) { println("drop $(t.id)") }
+}
+func keep(t: Tok) -> i32 { return t.id }
+func pick(v: Tok, wanted: i32) -> i32 {
+    mut i := 0
+    for i < 10 {
+        if i == wanted {
+            return keep(v) * 100 + i
+        }
+        i += 1
+    }
+    println("not found, v still owned: $(v.id)")
+    return -1
+}
+func choose(v: Tok, early: bool) -> i32 {
+    if early {
+        return keep(v)
+    } else {
+        println("late")
+    }
+    return v.id + 1
+}
+func main() {
+    println(pick(Tok { id: 7 }, 3))
+    println(pick(Tok { id: 8 }, 20))
+    println(choose(Tok { id: 1 }, true))
+    println(choose(Tok { id: 2 }, false))
+}

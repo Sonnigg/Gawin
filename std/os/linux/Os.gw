@@ -1,0 +1,635 @@
+module os
+//@GRT-GW
+// Linux implementation of std::os (raw system calls, no libc). Same code for x86-64, x86, ARM64 and ARM32.
+
+const if __ARCH == "x86_64" {
+    const NR_OPENAT := 257
+    const NR_CLOSE := 3
+    const NR_LSEEK := 8
+    const NR_UNLINKAT := 263
+    const NR_MKDIRAT := 258
+    const NR_CLOCK_GETTIME := 228
+    const NR_NANOSLEEP := 35
+    const NR_GETCWD := 79
+}
+const if __ARCH == "x86" {
+    const NR_OPENAT := 295
+    const NR_CLOSE := 6
+    const NR_LSEEK := 19
+    const NR_UNLINKAT := 301
+    const NR_MKDIRAT := 296
+    const NR_CLOCK_GETTIME := 265
+    const NR_NANOSLEEP := 162
+    const NR_GETCWD := 183
+}
+const if __ARCH == "aarch64" {
+    const NR_OPENAT := 56
+    const NR_CLOSE := 57
+    const NR_LSEEK := 62
+    const NR_UNLINKAT := 35
+    const NR_MKDIRAT := 34
+    const NR_CLOCK_GETTIME := 113
+    const NR_NANOSLEEP := 101
+    const NR_GETCWD := 17
+}
+const if __ARCH == "arm" {
+    const NR_OPENAT := 322
+    const NR_CLOSE := 6
+    const NR_LSEEK := 19
+    const NR_UNLINKAT := 328
+    const NR_MKDIRAT := 323
+    const NR_CLOCK_GETTIME := 263
+    const NR_NANOSLEEP := 162
+    const NR_GETCWD := 183
+}
+
+const AT_FDCWD: i32 = -100
+
+func os_cstr(s: str) -> ptr[u8] {
+    p := alloc(s.len + 1)
+    memcpy(p, s.ptr, s.len)
+    p[s.len] = 0
+    return p
+}
+
+func os_is_err(r: usize) -> bool {
+    return r > ((0 -% 4096) as usize)
+}
+
+func os_errmsg(r: usize) -> str {
+    code := (0 -% r) as i32
+    return match code {
+        2 then "no such file or directory"
+        13 then "permission denied"
+        17 then "file already exists"
+        20 then "not a directory"
+        21 then "is a directory"
+        24 then "too many open files"
+        28 then "no space left on device"
+        30 then "read-only file system"
+        36 then "file name too long"
+        default then "i/o error"
+    }
+}
+
+pub func open(path: str, mode: OpenMode) -> File, !!str {
+    cpath := os_cstr(path)
+    flags: usize = match mode {
+        .Read then 0
+        .Write then 577          // O_WRONLY | O_CREAT | O_TRUNC
+        .Append then 1089        // O_WRONLY | O_CREAT | O_APPEND
+        .ReadWrite then 66       // O_RDWR | O_CREAT
+    }
+    r := __gw_sys6(NR_OPENAT as usize, AT_FDCWD as usize, cpath as usize, flags, 420, 0, 0)    // 0644
+    free(cpath)
+    if os_is_err(r) { return !!Error(os_errmsg(r)) }
+    return File { handle: r as isize }
+}
+
+for f: File => {
+    pub func close() {
+        __gw_sys6(NR_CLOSE as usize, f.handle as usize, 0, 0, 0, 0, 0)
+    }
+
+    pub func read_into(buf: ptr[u8], n: usize) -> usize, !!str {
+        r := sys_read(f.handle as i32, buf, n)
+        if r < 0 { return !!Error("i/o error") }
+        return r as usize
+    }
+
+    pub func write_all_bytes(p: ptr[u8], n: usize) -> !!str {
+        mut done: usize := 0
+        for done < n {
+            r := sys_write(f.handle as i32, p + done, n - done)
+            if r <= 0 { return !!Error("i/o error") }
+            done += r as usize
+        }
+    }
+
+    pub func seek(offset: isize, whence: i32) -> usize, !!str {
+        r := __gw_sys6(NR_LSEEK as usize, f.handle as usize, offset as usize, whence as usize, 0, 0, 0)
+        if os_is_err(r) { return !!Error(os_errmsg(r)) }
+        return r
+    }
+
+    pub func size() -> usize, !!str {
+        cur := f.seek(0, 1) else { return !!Error(err) }
+        end := f.seek(0, 2) else { return !!Error(err) }
+        f.seek(cur as isize, 0) else { return !!Error(err) }
+        return end
+    }
+}
+
+pub func file_exists(path: str) -> bool {
+    f := open(path, OpenMode::Read) else { return false }
+    f.close()
+    return true
+}
+
+pub func remove_file(path: str) -> !!str {
+    cpath := os_cstr(path)
+    r := __gw_sys6(NR_UNLINKAT as usize, AT_FDCWD as usize, cpath as usize, 0, 0, 0, 0)
+    free(cpath)
+    if os_is_err(r) { return !!Error(os_errmsg(r)) }
+}
+
+pub func make_dir(path: str) -> !!str {
+    cpath := os_cstr(path)
+    r := __gw_sys6(NR_MKDIRAT as usize, AT_FDCWD as usize, cpath as usize, 493, 0, 0, 0)    // 0755
+    free(cpath)
+    if os_is_err(r) { return !!Error(os_errmsg(r)) }
+}
+
+// ---- time
+func os_clock(id: usize) -> u64 {
+    mut ts: [2]usize
+    __gw_sys6(NR_CLOCK_GETTIME as usize, id, &ts[0] as usize, 0, 0, 0, 0)
+    return (ts[0] as u64) *% 1000000000 +% (ts[1] as u64)
+}
+
+// nanoseconds on a clock that never goes backwards (only differences are meaningful)
+pub func monotonic_ns() -> u64 {
+    return os_clock(1)
+}
+
+// nanoseconds since 1970-01-01 UTC
+pub func unix_time_ns() -> u64 {
+    return os_clock(0)
+}
+
+pub func sleep_ms(ms: u64) {
+    mut ts: [2]usize
+    ts[0] = (ms / 1000) as usize
+    ts[1] = ((ms % 1000) * 1000000) as usize
+    __gw_sys6(NR_NANOSLEEP as usize, &ts[0] as usize, 0, 0, 0, 0, 0)
+}
+
+// waits up to `ms` milliseconds for something to read on standard input (or its end): true when readln() would not wait
+pub func input_ready(ms: u64) -> bool {
+    mut ts: [2]usize
+    ts[0] = (ms / 1000) as usize
+    ts[1] = ((ms % 1000) * 1000000) as usize
+    mut fds: [2]i32                                        // struct pollfd { fd: 0, events: POLLIN, revents }
+    fds[0] = 0
+    fds[1] = 1
+    r := __gw_sys6(NR_PPOLL as usize, &fds[0] as usize, 1, &ts[0] as usize, 0, 0, 0)
+    return os_is_err(r) || r != 0
+}
+
+// ---- environment
+pub func getenv(name: str) -> ?str {
+    if os_env_count > 0 {
+        os_lock_all()
+        set := os_env_lookup(os_env_set, name)
+        os_unlock_all()
+        if set != none { return set }
+    }
+    mut envp: ptr[ptr[u8]] := grt_envp
+    if envp as usize == 0 { return none }
+    mut i: usize := 0
+    for envp[i] as usize != 0 {
+        entry := envp[i]
+        mut k: usize := 0
+        for k < name.len && entry[k] == name.ptr[k] { k += 1 }
+        if k == name.len && entry[k] == 61 {       // '='
+            rest := entry + (k + 1)
+            return str_from(rest, cstr_len(rest))
+        }
+        i += 1
+    }
+    return none
+}
+
+pub func cwd() -> str, !!str {
+    buf := alloc(4096)
+    r := __gw_sys6(NR_GETCWD as usize, buf as usize, 4096, 0, 0, 0, 0)
+    if os_is_err(r) { free(buf); return !!Error(os_errmsg(r)) }
+    result := "$(str_from(buf, cstr_len(buf)))"          // its own text, so that the buffer can go
+    free(buf)
+    return result
+}
+
+// ================================================================ folders, file information, processes, locks
+// (system call numbers of the four architectures; everything else is the same code)
+const if __ARCH == "x86_64" {
+    const NR_IOCTL := 16
+    const NR_STATX := 332
+    const NR_RENAMEAT2 := 316
+    const NR_GETDENTS64 := 217
+    const NR_READLINKAT := 267
+    const NR_PIPE2 := 293
+    const NR_DUP3 := 292
+    const NR_CLONE := 56
+    const NR_EXECVE := 59
+    const NR_WAIT4 := 61
+    const NR_EXIT_GROUP := 231
+    const NR_CHDIR := 80
+    const NR_PPOLL := 271
+    const NR_FLOCK := 73
+    const NR_READ := 0
+    const NR_WRITE := 1
+    const O_DIRECTORY: usize = 65536
+    const NR_GETRANDOM := 318
+}
+const if __ARCH == "x86" {
+    const NR_IOCTL := 54
+    const NR_STATX := 383
+    const NR_RENAMEAT2 := 353
+    const NR_GETDENTS64 := 220
+    const NR_READLINKAT := 305
+    const NR_PIPE2 := 331
+    const NR_DUP3 := 330
+    const NR_CLONE := 120
+    const NR_EXECVE := 11
+    const NR_WAIT4 := 114
+    const NR_EXIT_GROUP := 252
+    const NR_CHDIR := 12
+    const NR_PPOLL := 309
+    const NR_FLOCK := 143
+    const NR_READ := 3
+    const NR_WRITE := 4
+    const O_DIRECTORY: usize = 65536
+    const NR_GETRANDOM := 355
+}
+const if __ARCH == "aarch64" {
+    const NR_IOCTL := 29
+    const NR_STATX := 291
+    const NR_RENAMEAT2 := 276
+    const NR_GETDENTS64 := 61
+    const NR_READLINKAT := 78
+    const NR_PIPE2 := 59
+    const NR_DUP3 := 24
+    const NR_CLONE := 220
+    const NR_EXECVE := 221
+    const NR_WAIT4 := 260
+    const NR_EXIT_GROUP := 94
+    const NR_CHDIR := 49
+    const NR_PPOLL := 73
+    const NR_FLOCK := 32
+    const NR_READ := 63
+    const NR_WRITE := 64
+    const O_DIRECTORY: usize = 16384
+    const NR_GETRANDOM := 278
+}
+const if __ARCH == "arm" {
+    const NR_IOCTL := 54
+    const NR_STATX := 397
+    const NR_RENAMEAT2 := 382
+    const NR_GETDENTS64 := 217
+    const NR_READLINKAT := 332
+    const NR_PIPE2 := 359
+    const NR_DUP3 := 358
+    const NR_CLONE := 120
+    const NR_EXECVE := 11
+    const NR_WAIT4 := 114
+    const NR_EXIT_GROUP := 248
+    const NR_CHDIR := 12
+    const NR_PPOLL := 336
+    const NR_FLOCK := 143
+    const NR_READ := 3
+    const NR_WRITE := 4
+    const O_DIRECTORY: usize = 16384
+    const NR_GETRANDOM := 384
+}
+
+const AT_REMOVEDIR: usize = 512
+const O_CLOEXEC: usize = 524288
+
+// a counted str (freed with its last owner) holding a copy of n bytes
+func os_text(p: ptr[u8], n: usize) -> str {
+    buf := str_alloc(n + 1)
+    memcpy(buf, p, n)
+    buf[n] = 0
+    return str_owned(buf, n)
+}
+
+pub func file_info(path: str) -> FileInfo, !!str {
+    cpath := os_cstr(path)
+    mut st: [256]u8
+    r := __gw_sys6(NR_STATX as usize, AT_FDCWD as usize, cpath as usize, 0, 2047, &st[0] as usize, 0)
+    free(cpath)
+    if os_is_err(r) { return !!Error(os_errmsg(r)) }
+    base := &st[0] as ptr[u8]
+    mode := *((base + 28) as ptr[u16]) as u32
+    size := *((base + 40) as ptr[u64])
+    sec := *((base + 112) as ptr[i64])
+    nsec := *((base + 120) as ptr[u32])
+    kind := mode & 61440                                   // S_IFMT
+    return FileInfo {
+        size: size,
+        mtime_ns: (sec as u64) *% 1000000000 +% (nsec as u64),
+        is_dir: kind == 16384,                             // S_IFDIR
+        is_file: kind == 32768,                            // S_IFREG
+        executable: (mode & 73) != 0,                      // 0o111
+    }
+}
+
+pub func list_dir(path: str) -> core::vector::Vector[DirEntry], !!str {
+    cpath := os_cstr(path)
+    fd := __gw_sys6(NR_OPENAT as usize, AT_FDCWD as usize, cpath as usize, O_DIRECTORY | O_CLOEXEC, 0, 0, 0)
+    free(cpath)
+    if os_is_err(fd) { return !!Error(os_errmsg(fd)) }
+    mut out := core::vector::Vector[DirEntry]::new() else { __gw_sys6(NR_CLOSE as usize, fd, 0, 0, 0, 0, 0); return !!Error(err) }
+    buf := alloc(32768)
+    mut done := false
+    for !done {
+        n := __gw_sys6(NR_GETDENTS64 as usize, fd, buf as usize, 32768, 0, 0, 0)
+        if os_is_err(n) { free(buf); __gw_sys6(NR_CLOSE as usize, fd, 0, 0, 0, 0, 0); return !!Error(os_errmsg(n)) }
+        if n == 0 { done = true }
+        mut off: usize := 0
+        for off < n {
+            rec := buf + off
+            reclen := *((rec + 16) as ptr[u16]) as usize
+            kind := rec[18]
+            name := rec + 19
+            len := cstr_len(name)
+            skip := (len == 1 && name[0] == 46) || (len == 2 && name[0] == 46 && name[1] == 46)    // "." and ".."
+            if !skip {
+                entry := os_text(name, len)
+                mut dir := kind == 4                                                                 // DT_DIR
+                if kind == 0 || kind == 10 {                                                         // unknown or a link: ask
+                    info := file_info(path_join(path, entry)) else { FileInfo { size: 0, mtime_ns: 0, is_dir: false, is_file: false, executable: false } }
+                    dir = info.is_dir
+                }
+                out.push_back(DirEntry { name: entry, is_dir: dir })
+            }
+            off += reclen
+        }
+    }
+    free(buf)
+    __gw_sys6(NR_CLOSE as usize, fd, 0, 0, 0, 0, 0)
+    return out
+}
+
+pub func remove_dir(path: str) -> !!str {
+    cpath := os_cstr(path)
+    r := __gw_sys6(NR_UNLINKAT as usize, AT_FDCWD as usize, cpath as usize, AT_REMOVEDIR, 0, 0, 0)
+    free(cpath)
+    if os_is_err(r) { return !!Error(os_errmsg(r)) }
+}
+
+// replaces `to` if it exists (atomically, on the same file system)
+pub func rename(from: str, to: str) -> !!str {
+    a := os_cstr(from)
+    b := os_cstr(to)
+    r := __gw_sys6(NR_RENAMEAT2 as usize, AT_FDCWD as usize, a as usize, AT_FDCWD as usize, b as usize, 0, 0)
+    free(a)
+    free(b)
+    if os_is_err(r) { return !!Error(os_errmsg(r)) }
+}
+
+pub func exe_path() -> str, !!str {
+    link := os_cstr("/proc/self/exe")
+    buf := alloc(4096)
+    r := __gw_sys6(NR_READLINKAT as usize, AT_FDCWD as usize, link as usize, buf as usize, 4096, 0, 0)
+    free(link)
+    if os_is_err(r) { free(buf); return !!Error(os_errmsg(r)) }
+    out := os_text(buf, r)
+    free(buf)
+    return out
+}
+
+pub func exit(code: i32) -> never {
+    flush()
+    __gw_sys6(NR_EXIT_GROUP as usize, code as usize, 0, 0, 0, 0, 0)
+    for true { }
+}
+
+mut os_lock: u32
+func os_lock_all() { grt::lock(&os_lock as ptr[u32]) }
+func os_unlock_all() { grt::unlock(&os_lock as ptr[u32]) }
+
+// ---- environment changes: seen by getenv and by every program started with run()
+mut os_env_set: ptr[ptr[u8]]          // "NAME=value" C strings, null-terminated list (allocated on first use)
+mut os_env_count: usize
+
+pub func set_env(name: str, value: str) {
+    entry := os_cstr("$(name)=$(value)")
+    os_lock_all()
+    if os_env_set as usize == 0 { os_env_set = alloc(64 * sizeof(ptr[u8])) as ptr[ptr[u8]] }
+    mut i: usize := 0
+    for i < os_env_count {
+        if os_env_has_name(os_env_set[i], name) { free(os_env_set[i]); os_env_set[i] = entry; os_unlock_all(); return }
+        i += 1
+    }
+    if os_env_count < 63 { os_env_set[os_env_count] = entry; os_env_count += 1; os_env_set[os_env_count] = 0 as ptr[u8] }
+    os_unlock_all()
+}
+func os_env_has_name(entry: ptr[u8], name: str) -> bool {
+    mut k: usize := 0
+    for k < name.len && entry[k] == name.ptr[k] { k += 1 }
+    return k == name.len && entry[k] == 61
+}
+func os_env_lookup(list: ptr[ptr[u8]], name: str) -> ?str {
+    if list as usize == 0 { return none }
+    mut i: usize := 0
+    for list[i] as usize != 0 {
+        if os_env_has_name(list[i], name) { rest := list[i] + (name.len + 1); return os_text(rest, cstr_len(rest)) }
+        i += 1
+    }
+    return none
+}
+
+// ---- processes
+// the program to start: a name without a slash is looked up in PATH
+func os_find_program(name: str) -> ?str {
+    if name.find("/") != none { return name }
+    path := getenv("PATH") else "/usr/local/bin:/usr/bin:/bin"
+    for dir in path.split(58) {                                       // ':'
+        if dir.len == 0 { continue }
+        cand := path_join(dir, name)
+        info := file_info(cand) else { continue }
+        if info.is_file && info.executable { return cand }
+    }
+    return none
+}
+
+func os_read_some(fd: usize, mut sink: ptr[OsBuf]) -> bool {
+    mut chunk: [4096]u8
+    n := __gw_sys6(NR_READ as usize, fd, &chunk[0] as usize, 4096, 0, 0, 0)
+    if os_is_err(n) || n == 0 { return false }
+    os_buf_add(sink, &chunk[0] as ptr[u8], n)
+    return true
+}
+
+struct OsBuf { data: ptr[u8], len: usize, cap: usize }
+func os_buf_add(b: ptr[OsBuf], p: ptr[u8], n: usize) {
+    if (*b).len + n > (*b).cap {
+        mut nc := if (*b).cap == 0 then 4096 else (*b).cap * 2
+        for nc < (*b).len + n { nc *= 2 }
+        nd := alloc(nc)
+        if (*b).len > 0 { memcpy(nd, (*b).data, (*b).len) }
+        if (*b).cap > 0 { free((*b).data) }
+        (*b).data = nd
+        (*b).cap = nc
+    }
+    memcpy((*b).data + (*b).len, p, n)
+    (*b).len += n
+}
+
+// Starts argv[0] (looked up in PATH) with the arguments argv[1..], without a shell, in the folder `dir` ("" = the
+// current one), and waits for it. Output::capture collects its standard output (standard error is discarded),
+// capture_all collects both, inherit lets it write to the terminal, discard throws both away.
+pub func run(argv: []str, mode: Output, dir: str = "") -> Ran, !!str {
+    if argv.len == 0 { return !!Error("no program to run") }
+    flush()                                    // our buffered standard output comes before the program's
+    prog := os_find_program(argv[0]) else { return !!Error("cannot find the program '$(argv[0])' (not in PATH)") }
+    cprog := os_cstr(prog)
+    cargv := alloc((argv.len + 1) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+    mut i: usize := 0
+    for i < argv.len { cargv[i] = os_cstr(argv[i]); i += 1 }
+    cargv[argv.len] = 0 as ptr[u8]
+    // the environment: the program's own, with set_env's changes (which no other thread may change until the program is started)
+    os_lock_all()
+    mut nenv: usize := 0
+    if grt_envp as usize != 0 { for grt_envp[nenv] as usize != 0 { nenv += 1 } }
+    cenv := alloc((nenv + os_env_count + 1) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+    mut ne: usize := 0
+    i = 0
+    for i < nenv {
+        mut overridden := false
+        mut k: usize := 0
+        for k < os_env_count {
+            e := os_env_set[k]
+            mut j: usize := 0
+            for e[j] != 61 && e[j] == grt_envp[i][j] { j += 1 }
+            if e[j] == 61 && grt_envp[i][j] == 61 { overridden = true }
+            k += 1
+        }
+        if !overridden { cenv[ne] = grt_envp[i]; ne += 1 }
+        i += 1
+    }
+    i = 0
+    for i < os_env_count { cenv[ne] = os_env_set[i]; ne += 1; i += 1 }
+    cenv[ne] = 0 as ptr[u8]
+    cdir := if dir.len > 0 then os_cstr(dir) else 0 as ptr[u8]
+
+    mut outp: [2]i32
+    mut errp: [2]i32
+    mut statp: [2]i32                     // the child writes its errno here when exec fails (closed by a successful exec)
+    capture := mode == Output::capture || mode == Output::capture_all
+    if capture { __gw_sys6(NR_PIPE2 as usize, &outp[0] as usize, O_CLOEXEC, 0, 0, 0, 0) }
+    if mode == Output::capture_all { __gw_sys6(NR_PIPE2 as usize, &errp[0] as usize, O_CLOEXEC, 0, 0, 0, 0) }
+    __gw_sys6(NR_PIPE2 as usize, &statp[0] as usize, O_CLOEXEC, 0, 0, 0, 0)
+    null := os_cstr("/dev/null")
+
+    pid := __gw_sys6(NR_CLONE as usize, 17, 0, 0, 0, 0, 0)            // fork: SIGCHLD, no new stack
+    if pid == 0 {
+        // ---- the child: wire up the output, change folder, replace itself with the program
+        if mode == Output::discard || mode == Output::capture {
+            dn := __gw_sys6(NR_OPENAT as usize, AT_FDCWD as usize, null as usize, 2, 0, 0, 0)
+            if mode == Output::discard { __gw_sys6(NR_DUP3 as usize, dn, 1, 0, 0, 0, 0) }
+            __gw_sys6(NR_DUP3 as usize, dn, 2, 0, 0, 0, 0)
+        }
+        if capture { __gw_sys6(NR_DUP3 as usize, outp[1] as usize, 1, 0, 0, 0, 0) }
+        if mode == Output::capture_all { __gw_sys6(NR_DUP3 as usize, errp[1] as usize, 2, 0, 0, 0, 0) }
+        mut e: usize := 0
+        if cdir as usize != 0 {
+            r := __gw_sys6(NR_CHDIR as usize, cdir as usize, 0, 0, 0, 0, 0)
+            if os_is_err(r) { e = r }
+        }
+        if e == 0 { e = __gw_sys6(NR_EXECVE as usize, cprog as usize, cargv as usize, cenv as usize, 0, 0, 0) }
+        mut code: [1]u32
+        code[0] = (0 -% e) as u32
+        __gw_sys6(NR_WRITE as usize, statp[1] as usize, &code[0] as usize, 4, 0, 0, 0)
+        __gw_sys6(NR_EXIT_GROUP as usize, 127, 0, 0, 0, 0, 0)
+    }
+    // ---- the parent
+    os_unlock_all()
+    __gw_sys6(NR_CLOSE as usize, statp[1] as usize, 0, 0, 0, 0, 0)
+    if capture { __gw_sys6(NR_CLOSE as usize, outp[1] as usize, 0, 0, 0, 0, 0) }
+    if mode == Output::capture_all { __gw_sys6(NR_CLOSE as usize, errp[1] as usize, 0, 0, 0, 0, 0) }
+    free(null)
+    if os_is_err(pid) {
+        __gw_sys6(NR_CLOSE as usize, statp[0] as usize, 0, 0, 0, 0, 0)
+        return !!Error("cannot start '$(argv[0])': $(os_errmsg(pid))")
+    }
+    mut buf := OsBuf { data: 0 as ptr[u8], len: 0, cap: 0 }
+    if capture {
+        // read both pipes until both are closed (poll, so a full stderr pipe cannot block a child that writes stdout)
+        mut open_out := true
+        mut open_err := mode == Output::capture_all
+        for open_out || open_err {
+            mut fds: [4]i32                 // struct pollfd { int fd; short events; short revents; } x 2
+            fds[0] = if open_out then outp[0] else -1
+            fds[1] = 1                      // POLLIN (events), revents = 0
+            fds[2] = if open_err then errp[0] else -1
+            fds[3] = 1
+            r := __gw_sys6(NR_PPOLL as usize, &fds[0] as usize, 2, 0, 0, 0, 0)
+            if os_is_err(r) { continue }
+            ev_out := (fds[1] as u32) >> 16
+            ev_err := (fds[3] as u32) >> 16
+            if open_out && ev_out != 0 { if !os_read_some(outp[0] as usize, (&buf) as ptr[OsBuf]) { open_out = false } }
+            if open_err && ev_err != 0 { if !os_read_some(errp[0] as usize, (&buf) as ptr[OsBuf]) { open_err = false } }
+        }
+        __gw_sys6(NR_CLOSE as usize, outp[0] as usize, 0, 0, 0, 0, 0)
+        if mode == Output::capture_all { __gw_sys6(NR_CLOSE as usize, errp[0] as usize, 0, 0, 0, 0, 0) }
+    }
+    mut status: [1]i32
+    __gw_sys6(NR_WAIT4 as usize, pid, &status[0] as usize, 0, 0, 0, 0)
+    mut failed: [1]u32
+    nfail := __gw_sys6(NR_READ as usize, statp[0] as usize, &failed[0] as usize, 4, 0, 0, 0)
+    __gw_sys6(NR_CLOSE as usize, statp[0] as usize, 0, 0, 0, 0, 0)
+    // free the C copies
+    i = 0
+    for i < argv.len { free(cargv[i]); i += 1 }
+    free(cargv as ptr[u8])
+    free(cenv as ptr[u8])
+    free(cprog)
+    if cdir as usize != 0 { free(cdir) }
+    if !os_is_err(nfail) && nfail == 4 {
+        if buf.cap > 0 { free(buf.data) }
+        what := if dir.len > 0 then " in $(dir)" else ""
+        return !!Error("cannot run '$(prog)'$(what): $(os_errmsg((0 -% (failed[0] as usize))))")
+    }
+    st := status[0]
+    code := if (st & 127) == 0 then (st >> 8) & 255 else 128 + (st & 127)
+    text := if buf.len > 0 then os_text(buf.data, buf.len) else ""
+    if buf.cap > 0 { free(buf.data) }
+    return Ran { code: code, out: text }
+}
+
+// ---- a lock shared by every process on the machine (released by unlock() or when the process ends)
+pub func lock_file(path: str) -> Lock, !!str {
+    f := open(path, OpenMode::ReadWrite) else { return !!Error(err) }
+    r := __gw_sys6(NR_FLOCK as usize, f.handle as usize, 2, 0, 0, 0, 0)        // LOCK_EX
+    if os_is_err(r) { f.close(); return !!Error(os_errmsg(r)) }
+    return Lock { file: f }
+}
+// like lock_file, but fails at once with "busy" when another process holds the lock
+pub func try_lock_file(path: str) -> Lock, !!str {
+    f := open(path, OpenMode::ReadWrite) else { return !!Error(err) }
+    r := __gw_sys6(NR_FLOCK as usize, f.handle as usize, 6, 0, 0, 0, 0)        // LOCK_EX | LOCK_NB
+    if os_is_err(r) {
+        f.close()
+        if r as isize == -11 { return !!Error("busy") }                        // EWOULDBLOCK
+        return !!Error(os_errmsg(r))
+    }
+    return Lock { file: f }
+}
+for l: Lock => {
+    pub func unlock() {
+        __gw_sys6(NR_FLOCK as usize, l.file.handle as usize, 8, 0, 0, 0, 0)    // LOCK_UN
+        l.file.close()
+    }
+}
+
+// is the file descriptor (0 standard input, 1 output, 2 error) a terminal?
+pub func is_terminal(fd: i32) -> bool {
+    mut termios: [64]u8
+    r := __gw_sys6(NR_IOCTL as usize, fd as usize, 21505, &termios[0] as usize, 0, 0, 0)      // TCGETS
+    return !os_is_err(r)
+}
+
+// Fills `buf` with random bytes from the operating system (getrandom): unpredictable, for keys, tokens and seeds.
+pub func random_bytes(buf: []u8) -> !!str {
+    mut done: usize = 0
+    for done < buf.len {
+        r := __gw_sys6(NR_GETRANDOM as usize, (buf.data + done) as usize, buf.len - done, 0, 0, 0, 0)
+        if os_is_err(r) {
+            if r as isize == -4 { continue }                    // EINTR: try again
+            return !!Error(os_errmsg(r))
+        }
+        done += r
+    }
+}

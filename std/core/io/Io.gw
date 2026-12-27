@@ -1,0 +1,193 @@
+module std::core::io, core::io, io
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+//
+// Console output and input, and stopping the program. These are ordinary Gawin functions: every program can call
+// them without an import, and a module that declares its own `print` (or any other of these names) uses its own.
+//
+//     print("x = $(x), ")             // standard output, no newline
+//     println("done")                 // standard output, then a newline
+//     println("a", 1, true)           // several values: written one after another ("a1true")
+//     eprintln("warning: $(msg)")     // standard error
+//     panic("bad state")              // message and line on standard error, exit code 101
+//     assert(n > 0, "n must be positive")
+//     exit(2)
+//     name := readln("Your name: ")
+//
+// `__FORMAT` makes a function borrow its arguments (a String passed to println is still yours afterwards) and hands
+// it an interpolated string in pieces: println("x = $(x)") receives "x = " and x and writes them directly, so printing
+// never builds (or leaks) a temporary string.
+//
+// Standard output is buffered (flushed when the program ends, before reading input and before anything goes to
+// standard error); standard error is not.
+
+// ------------------------------------------------------------------ writing
+
+// print: writes every value to standard output
+__FORMAT pub func print[type... Ts](parts: Ts...) {
+    grt::print_begin()                  // what several threads print is not mixed up
+    const for i := 0; i < sizeof(Ts) {
+        write(1, parts[i])
+    }
+    grt::print_end()
+}
+
+// println: writes every value to standard output, then a newline
+__FORMAT pub func println[type... Ts](parts: Ts...) {
+    grt::print_begin()                  // what several threads print is not mixed up
+    const for i := 0; i < sizeof(Ts) {
+        write(1, parts[i])
+    }
+    write_utf8(1, "\n")
+    grt::print_end()
+}
+
+// eprint: writes every value to standard error
+__FORMAT pub func eprint[type... Ts](parts: Ts...) {
+    grt::print_begin()                  // what several threads print is not mixed up
+    const for i := 0; i < sizeof(Ts) {
+        write(2, parts[i])
+    }
+    grt::print_end()
+}
+
+// eprintln: writes every value to standard error, then a newline
+__FORMAT pub func eprintln[type... Ts](parts: Ts...) {
+    grt::print_begin()                  // what several threads print is not mixed up
+    const for i := 0; i < sizeof(Ts) {
+        write(2, parts[i])
+    }
+    write_utf8(2, "\n")
+    grt::print_end()
+}
+
+// write: writes one value as text to a file descriptor (1 = standard output, 2 = standard error)
+//   strings as they are (UTF-16 strings are converted to UTF-8), characters as UTF-8, bool as true / false,
+//   integers in decimal, floats with up to six decimals, pointers and function pointers in hex (0x...);
+//   references write what they refer to; a value whose type has an `as_str()` method (String, or a type of yours)
+//   writes that string; other structs, enums, variants and optionals use the built-in formatting.
+__FORMAT pub func write[type T](fd: i32, value: T) {
+    const if __KIND(T) == "str" {
+        const if __BITS(T) == 16 { write_utf16(fd, value) } else { write_utf8(fd, value) }
+    } else if __KIND(T) == "char" {
+        mut buf: [4]u8
+        unsafe {
+            n := grt::encode_utf8(value as u32, &buf[0] as ptr[u8])
+            grt::write_fd(fd, &buf[0] as ptr[u8], n)
+        }
+    } else if __KIND(T) == "bool" {
+        if value { write_utf8(fd, "true") } else { write_utf8(fd, "false") }
+    } else if __KIND(T) == "int" {
+        const if __BITS(T) > 64 {
+            write(fd, "$(value)")
+        } else {
+            mut buf: [24]u8
+            unsafe {
+                n := if __SIGNED(T) then grt::fmt_i64(value as i64, &buf[0] as ptr[u8]) else grt::fmt_u64(value as u64, &buf[0] as ptr[u8])
+                grt::write_fd(fd, &buf[0] as ptr[u8], n)
+            }
+        }
+    } else if __KIND(T) == "float" {
+        mut buf: [64]u8
+        unsafe {
+            n := grt::fmt_f64(value as f64, &buf[0] as ptr[u8])
+            grt::write_fd(fd, &buf[0] as ptr[u8], n)
+        }
+    } else if __KIND(T) == "ptr" || __KIND(T) == "func" {
+        unsafe { write_hex(fd, value as usize) }
+    } else if __KIND(T) == "ref" {
+        write(fd, *value)
+    } else if T: Display {
+        write(fd, value.as_str())            // String, and any type of yours with `as_str() -> str`
+    } else if __HAS(T, "as_str") {
+        write(fd, value.as_str())            // as_str() returning the other string width (String[u8] on Windows)
+    } else {
+        write(fd, "$(value)")
+    }
+}
+
+// writes UTF-8 text as it is
+pub func write_utf8(fd: i32, s: str[u8]) {
+    unsafe { grt::write_fd(fd, s.ptr, s.len) }
+}
+
+// writes UTF-16 text as UTF-8, through a small buffer on the stack (nothing is allocated)
+pub func write_utf16(fd: i32, s: str[u16]) {
+    mut buf: [256]u8
+    mut n: usize := 0
+    mut i: usize := 0
+    unsafe {
+        for i < s.len {
+            mut used: usize := 1
+            cp := grt::utf16_decode(s.ptr, i, s.len, &used as ptr[usize])
+            if n + 4 > 256 {
+                grt::write_fd(fd, &buf[0] as ptr[u8], n)
+                n = 0
+            }
+            n += grt::encode_utf8(cp, (&buf[0] as ptr[u8]) + n)
+            i += used
+        }
+        if n > 0 { grt::write_fd(fd, &buf[0] as ptr[u8], n) }
+    }
+}
+
+// writes 0x followed by the lowercase hex digits of v
+pub func write_hex(fd: i32, v: usize) {
+    mut buf: [24]u8
+    mut digits: [20]u8
+    mut n: usize := 0
+    mut x: usize := v
+    for {
+        d := (x & 15) as u8
+        digits[n] = if d < 10 then 48 + d else 87 + d
+        n += 1
+        x = x >> 4
+        if x == 0 { break }
+    }
+    buf[0] = 48
+    buf[1] = 120
+    mut k: usize := 0
+    for k < n {
+        buf[2 + k] = digits[n - 1 - k]
+        k += 1
+    }
+    unsafe { grt::write_fd(fd, &buf[0] as ptr[u8], n + 2) }
+}
+
+// ------------------------------------------------------------------ stopping the program
+
+// panic: writes "panic: <message> (line N)" to standard error and ends the program with exit code 101.
+// `line` is the caller's line unless given.
+pub func panic(message: str, line: i32 = __LINE) -> never {
+    const if __BITS(str) == 16 {
+        grt::panic(grt::narrow(message), line)
+    } else {
+        grt::panic(message, line)
+    }
+}
+
+// assert: panics with the message (and the caller's line) when the condition is false
+pub func assert(condition: bool, message: str = "assertion failed", line: i32 = __LINE) {
+    if !condition { panic(message, line) }
+}
+
+// exit: flushes standard output and ends the program with the exit code
+pub func exit(code: i32) -> never {
+    grt::exit(code)
+}
+
+// ------------------------------------------------------------------ reading
+
+// readln: writes the prompt (if any), then reads one line from standard input, without its line ending
+pub func readln(prompt: str = "") -> str {
+    const if __BITS(str) == 16 {
+        return grt::widen(grt::preadln(grt::narrow(prompt)))
+    } else {
+        return grt::preadln(prompt)
+    }
+}
+
+// preadln: readln with a prompt (the older name)
+pub func preadln(prompt: str) -> str {
+    return readln(prompt)
+}

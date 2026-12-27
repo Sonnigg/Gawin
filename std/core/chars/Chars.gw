@@ -1,40 +1,86 @@
-module std::core::chars
-module core::chars
+module std::core::chars, core::chars, chars
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+
+// also replaced by the newer (introduced in gawinc 0.2.0 and onwards) `char` builtin
+pub type Char = u32
+
+//
+// ASCII helpers for UTF code units
+//
 
 for c: u8, u16 => {
-    pub func is_digit() -> bool {
-        return c in r"0123456789"
-    }
-
-    pub func is_operator() -> bool {
-        return c in r"+-/*%^<>"
-    }
-
-    pub func is_alpha() -> bool {
-        return c in r"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    }
-
-    pub func is_alnum() -> bool {
-        return c.is_digit() || c.is_alpha()
-    }
 
     pub func is_ascii() -> bool {
-        return const if typeof(c) == u8 {
-            true
-        } const else {
-            false
-        }
+        return c <= 0x7F
     }
 
-    pub func is_unic() -> bool {
-        return const if typeof(c) == u16 {
-            true
-        } const else {
-            false
-        }
+    pub func is_ascii_digit() -> bool {
+        return c >= '0' && c <= '9'
+    }
+
+    pub func is_ascii_alpha() -> bool {
+        return (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+    }
+
+    pub func is_ascii_alnum() -> bool {
+        return c.is_ascii_alpha()
+            || c.is_ascii_digit()
+    }
+
+    pub func to_char() -> Char {
+        return c as Char
     }
 
     pub func to_str() -> str {
-        return "$(c)"
+        return core::strings::str::from_char(c as Char)
+    }
+}
+
+//
+// Unicode scalar value helpers
+//
+
+for c: Char => {
+
+    pub func is_ascii() -> bool {
+        return c <= 0x7F
+    }
+
+    pub func is_digit() -> bool {
+        return core::unicode::is_digit(c)
+    }
+
+    pub func is_alpha() -> bool {
+        return core::unicode::is_alpha(c)
+    }
+
+    pub func is_alnum() -> bool {
+        return core::unicode::is_alnum(c)
+    }
+
+    pub func is_whitespace() -> bool {
+        return core::unicode::is_whitespace(c)
+    }
+
+    pub func is_upper() -> bool {
+        return core::unicode::is_upper(c)
+    }
+
+    pub func is_lower() -> bool {
+        return core::unicode::is_lower(c)
+    }
+
+    pub func to_upper() -> Char {
+        return core::unicode::to_upper(c)
+    }
+
+    pub func to_lower() -> Char {
+        return core::unicode::to_lower(c)
+    }
+
+    pub func to_str() -> str {
+        return core::strings::str::from_char(c)
     }
 }

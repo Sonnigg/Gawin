@@ -1,0 +1,280 @@
+module std::core::strings, core::strings, strings
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+
+pub unsafe {
+
+    __ABI pub __STD_TYPE struct str[type CodeUnit: u8, u16 = __OS_DEFAULT] {
+
+    exposed mut:
+
+        data: []CodeUnit        // the units
+        __owner: ptr[void]      // the counted block holding them (null: literals and borrowed text; see std/grt/Grt.gw)
+    }
+
+    pub __STD_TYPE type nwstr = str[u8]
+    pub __STD_TYPE type wstr  = str[u16]
+
+    for string: str[type CodeUnit] => {
+
+        //
+        // Information
+        //
+
+        __ABI pub func len() -> usize {
+            return string.data.len
+        }
+
+        __ABI pub func is_empty() -> bool {
+            return string.data.len == 0
+        }
+
+        // how many owners share this text: 0 for literals and borrowed text (they are never freed)
+        __ABI pub func ref_count() -> usize {
+            o := string.__owner as ptr[usize]
+            if (o as ptr[u8]) == (0 as ptr[u8]) { return 0 }
+            return *o
+        }
+
+        //
+        // Raw access
+        //
+
+        __ABI pub func () -> []CodeUnit {
+            return string.data
+        }
+
+        __ABI pub func units() -> []CodeUnit {
+            return string.data
+        }
+
+        //
+        // Unicode
+        //
+
+        __ABI pub func chars() -> __iterator[Char] {
+            return core::unicode::decode(string)
+        }
+
+        __ABI pub func graphemes() -> __iterator[str[CodeUnit]] {
+            return core::unicode::graphemes(string)
+        }
+    }
+
+    //
+    // Constructors
+    //
+
+    for static str[type CodeUnit] => {
+
+        __ABI pub func from_units(
+            units: []CodeUnit
+        ) -> str[CodeUnit] {
+
+            return str[CodeUnit] {
+                data = units
+            }
+        }
+
+        __ABI pub func from_char(
+            c: Char
+        ) -> str[CodeUnit] {
+
+            return core::unicode::encode(c)
+        }
+    }
+
+    //
+    // Searching, slicing and conversion (additions). Results that need new memory are new counted strings;
+    // slices (`substr`, `trim`, `split`) are views into the original string that share its owner, so the text stays
+    // alive as long as any view of it does.
+    //
+
+    for string: str[type CodeUnit] => {
+
+        // units [start, end); a negative end counts from the end (-1 = up to the end)
+        pub func substr(start: usize, end: isize) -> str[CodeUnit] {
+            n := string.data.len
+            mut e: usize := n
+            if end >= 0 { e = end as usize } else { back := (0 - (end + 1)) as usize; e = if back > n then 0 else n - back }
+            if e > n { e = n }
+            s := if start > e then e else start
+            mut view := string                 // a copy shares the owner (one more reference)
+            view.data = []CodeUnit { data: unsafe { string.data.ptr + s }, len: e - s }
+            return view
+        }
+
+        pub func find(needle: str[CodeUnit]) -> ?usize {
+            n := string.data.len
+            m := needle.data.len
+            if m == 0 { return 0 as usize }
+            if m > n { return none }
+            mut i: usize := 0
+            for i + m <= n {
+                mut k: usize := 0
+                for k < m && string.data[i + k] == needle.data[k] { k += 1 }
+                if k == m { return i }
+                i += 1
+            }
+            return none
+        }
+
+        // the first occurrence of `needle` at or after unit `start`
+        pub func find_from(needle: str[CodeUnit], start: usize) -> ?usize {
+            n := string.data.len
+            m := needle.data.len
+            if start > n { return none }
+            if m == 0 { return start }
+            mut i := start
+            for i + m <= n {
+                mut k: usize := 0
+                for k < m && string.data[i + k] == needle.data[k] { k += 1 }
+                if k == m { return i }
+                i += 1
+            }
+            return none
+        }
+
+        // the last occurrence of `needle`
+        pub func rfind(needle: str[CodeUnit]) -> ?usize {
+            n := string.data.len
+            m := needle.data.len
+            if m > n { return none }
+            mut i := n - m + 1
+            for i > 0 {
+                i -= 1
+                mut k: usize := 0
+                for k < m && string.data[i + k] == needle.data[k] { k += 1 }
+                if k == m { return i }
+            }
+            return none
+        }
+
+        // every occurrence of `from` replaced by `to` (a new string; the original is unchanged)
+        pub func replace(from: str[CodeUnit], to: str[CodeUnit]) -> str[CodeUnit] {
+            if from.data.len == 0 { return string }
+            mut out := string.substr(0, 0)
+            mut done := false
+            mut at: usize := 0
+            mut first := true
+            for !done {
+                hit := string.find_from(from, at) else { done = true; 0 as usize }
+                if done { break }
+                piece := string.substr(at, hit as isize)
+                out = if first then "$(piece)$(to)" else "$(out)$(piece)$(to)"
+                first = false
+                at = hit + from.data.len
+            }
+            if first { return string }
+            rest := string.substr(at, -1)
+            return "$(out)$(rest)"
+        }
+
+        pub func contains(needle: str[CodeUnit]) -> bool {
+            return string.find(needle).not_none()
+        }
+
+        pub func starts_with(prefix: str[CodeUnit]) -> bool {
+            if prefix.data.len > string.data.len { return false }
+            mut i: usize := 0
+            for i < prefix.data.len { if string.data[i] != prefix.data[i] { return false }; i += 1 }
+            return true
+        }
+
+        pub func ends_with(suffix: str[CodeUnit]) -> bool {
+            n := string.data.len
+            m := suffix.data.len
+            if m > n { return false }
+            mut i: usize := 0
+            for i < m { if string.data[n - m + i] != suffix.data[i] { return false }; i += 1 }
+            return true
+        }
+
+        pub func trim() -> str[CodeUnit] {
+            mut a: usize := 0
+            mut b: usize := string.data.len
+            for a < b && (string.data[a] == 32 || (string.data[a] >= 9 && string.data[a] <= 13)) { a += 1 }
+            for b > a && (string.data[b - 1] == 32 || (string.data[b - 1] >= 9 && string.data[b - 1] <= 13)) { b -= 1 }
+            mut view := string
+            view.data = []CodeUnit { data: unsafe { string.data.ptr + a }, len: b - a }
+            return view
+        }
+
+        // pieces between occurrences of `sep` (empty pieces are kept); they share the text of `string`
+        pub func split(sep: CodeUnit) -> core::vector::Vector[str[CodeUnit]] {
+            n := string.data.len
+            mut count: usize := 1
+            for u in string.data { if u == sep { count += 1 } }
+            mut items := core::vector::Vector[str[CodeUnit]]::new(count) else { panic("out of memory") }
+            mut start: usize := 0
+            for i in 0..=n {
+                if i == n || string.data[i] == sep {
+                    mut piece := string
+                    piece.data = []CodeUnit { data: unsafe { string.data.ptr + start }, len: i - start }
+                    items.push_back(piece)
+                    start = i + 1
+                }
+            }
+            return items
+        }
+
+        // a text with memory of its own, which does not depend on where this one looks into
+        pub func to_own() -> str[CodeUnit] {
+            n := string.data.len
+            out := unsafe { grt::str_alloc((n + 1) * sizeof(CodeUnit)) as ptr[CodeUnit] }
+            for i: usize := 0; i < n; i += 1 { unsafe { out[i] = string.data[i] } }
+            // a counted str: grt::str_alloc keeps the count in the 16 bytes before the units
+            return str[CodeUnit] { data: []CodeUnit { data: out, len: n }, __owner: unsafe { ((out as ptr[u8]) - 16) as ptr[void] } }
+        }
+
+        // ASCII-only case mapping of every unit; other characters are copied unchanged
+        pub func to_lower() -> str[CodeUnit] {
+            n := string.data.len
+            out := unsafe { grt::str_alloc((n + 1) * sizeof(CodeUnit)) as ptr[CodeUnit] }
+            mut i: usize := 0
+            for i < n {
+                u := string.data[i]
+                unsafe { out[i] = if u >= 65 && u <= 90 then u + 32 else u }
+                i += 1
+            }
+            // a counted str: grt::str_alloc keeps the count in the 16 bytes before the units
+            return str[CodeUnit] { data: []CodeUnit { data: out, len: n }, __owner: unsafe { ((out as ptr[u8]) - 16) as ptr[void] } }
+        }
+
+        pub func to_upper() -> str[CodeUnit] {
+            n := string.data.len
+            out := unsafe { grt::str_alloc((n + 1) * sizeof(CodeUnit)) as ptr[CodeUnit] }
+            mut i: usize := 0
+            for i < n {
+                u := string.data[i]
+                unsafe { out[i] = if u >= 97 && u <= 122 then u - 32 else u }
+                i += 1
+            }
+            // a counted str: grt::str_alloc keeps the count in the 16 bytes before the units
+            return str[CodeUnit] { data: []CodeUnit { data: out, len: n }, __owner: unsafe { ((out as ptr[u8]) - 16) as ptr[void] } }
+        }
+
+        // decimal integer with optional sign and surrounding whitespace
+        pub func to_int() -> i64, !!str {
+            t := string.trim()
+            n := t.data.len
+            if n == 0 { return !!Error("empty string is not a number") }
+            mut i: usize := 0
+            neg := t.data[0] == 45
+            if t.data[0] == 45 || t.data[0] == 43 { i = 1 }
+            if i == n { return !!Error("missing digits") }
+            mut v: u64 := 0
+            for i < n {
+                d := t.data[i]
+                if d < 48 || d > 57 { return !!Error("invalid digit in number") }
+                digit := (d - 48) as u64
+                if v > (9223372036854775808 - digit) / 10 { return !!Error("number does not fit in i64") }
+                v = v * 10 + digit
+                i += 1
+            }
+            if neg { return (0 -% v) as i64 }
+            if v > 9223372036854775807 { return !!Error("number does not fit in i64") }
+            return v as i64
+        }
+    }
+}

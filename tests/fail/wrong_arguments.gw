@@ -1,0 +1,4 @@
+// error: too many arguments in call to 'add' (it takes 2)
+// error: missing argument 'b' in call to 'add'
+func add(a: i32, b: i32) -> i32 { return a + b }
+func main() { println(add(1, 2, 3)); println(add(1)) }

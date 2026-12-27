@@ -1,0 +1,174 @@
+module grt
+//@GRT-GW
+// Compiler support routines for 32-bit targets (64-bit division and 64-bit <-> float conversion).
+// LLVM emits calls to these when an operation has no instruction on a 32-bit CPU; the runtime provides them itself.
+
+const if __PTR_SIZE == 32 {
+
+    struct DivMod64 {
+        q: u64
+        r: u64
+    }
+
+    struct DivMod32 {
+        q: u32
+        r: u32
+    }
+
+    // shift-subtract long division, uses no '/' or '%' so it can't call itself
+    func udivmod64(n: u64, d: u64) -> DivMod64 {
+        if d == 0 { return DivMod64 { q: 0, r: n } }
+        if n < d { return DivMod64 { q: 0, r: n } }
+        mut q: u64 := 0
+        mut r: u64 := 0
+        mut i: i32 := 63
+        for i >= 0 {
+            sh := i as u64
+            r = (r << 1) | ((n >> sh) & 1)
+            if r >= d {
+                r = r - d
+                q = q | (1 << sh)
+            }
+            i -= 1
+        }
+        return DivMod64 { q: q, r: r }
+    }
+
+    func udivmod32(n: u32, d: u32) -> DivMod32 {
+        if d == 0 { return DivMod32 { q: 0, r: n } }
+        mut q: u32 := 0
+        mut r: u32 := 0
+        mut i: i32 := 31
+        for i >= 0 {
+            sh := i as u32
+            r = (r << 1) | ((n >> sh) & 1)
+            if r >= d {
+                r = r - d
+                q = q | (1 << sh)
+            }
+            i -= 1
+        }
+        return DivMod32 { q: q, r: r }
+    }
+
+    func neg64(v: i64) -> u64 { return (0 - (v + 1)) as u64 + 1 }
+
+    func sdivmod64(n: i64, d: i64) -> DivMod64 {
+        nn := if n < 0 then neg64(n) else n as u64
+        dd := if d < 0 then neg64(d) else d as u64
+        res := udivmod64(nn, dd)
+        mut q := res.q
+        mut r := res.r
+        if (n < 0) != (d < 0) { q = 0 - q }
+        if n < 0 { r = 0 - r }
+        return DivMod64 { q: q, r: r }
+    }
+
+    // ---- float <-> 64-bit integer conversions implemented on the bit patterns (no libcalls inside)
+    func f64_bits(x: f64) -> u64 {
+        mut t: f64 := x
+        return *(&t as ptr[u64])
+    }
+
+    func f64_to_u64_sat(x: f64) -> u64 {
+        bits := f64_bits(x)
+        e := ((bits >> 52) & 0x7FF) as i32 - 1023
+        if e < 0 { return 0 }
+        if e >= 64 { return 0xFFFFFFFFFFFFFFFF }
+        mant := (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+        if e >= 52 { return mant << ((e - 52) as u64) }
+        return mant >> ((52 - e) as u64)
+    }
+
+    func f64_to_i64_sat(x: f64) -> i64 {
+        neg := (f64_bits(x) >> 63) != 0
+        mag := f64_to_u64_sat(if neg then 0.0 - x else x)
+        if neg {
+            if mag > 0x8000000000000000 { return 0 - 0x7FFFFFFFFFFFFFFF - 1 }
+            return (0 - (mag as i64))
+        }
+        if mag > 0x7FFFFFFFFFFFFFFF { return 0x7FFFFFFFFFFFFFFF }
+        return mag as i64
+    }
+
+    func u64_to_f64_(v: u64) -> f64 {
+        hi := (v >> 32) as u32
+        lo := (v & 0xFFFFFFFF) as u32
+        return (hi as f64) * 4294967296.0 + (lo as f64)
+    }
+
+    func i64_to_f64_(v: i64) -> f64 {
+        if v < 0 { return 0.0 - u64_to_f64_(neg64(v)) }
+        return u64_to_f64_(v as u64)
+    }
+}
+
+// ------------------------------------------------------------------ generic (GNU) names: x86 Linux
+
+const if __PTR_SIZE == 32 {
+    const if __ARCH == "x86" {
+        __ABI func __udivdi3(a: u64, b: u64) -> u64 { return udivmod64(a, b).q }
+        __ABI func __umoddi3(a: u64, b: u64) -> u64 { return udivmod64(a, b).r }
+        __ABI func __divdi3(a: i64, b: i64) -> i64 { return sdivmod64(a, b).q as i64 }
+        __ABI func __moddi3(a: i64, b: i64) -> i64 { return sdivmod64(a, b).r as i64 }
+        __ABI func __fixunsdfdi(x: f64) -> u64 { return f64_to_u64_sat(x) }
+        __ABI func __fixdfdi(x: f64) -> i64 { return f64_to_i64_sat(x) }
+        __ABI func __floatundidf(v: u64) -> f64 { return u64_to_f64_(v) }
+        __ABI func __floatdidf(v: i64) -> f64 { return i64_to_f64_(v) }
+    }
+}
+
+// ------------------------------------------------------------------ ARM EABI run-time ABI
+const if __PTR_SIZE == 32 {
+    const if __ARCH == "arm" {
+        __ABI aapcs func __aeabi_uldivmod(a: u64, b: u64) -> DivMod64 { return udivmod64(a, b) }
+        __ABI aapcs func __aeabi_ldivmod(a: i64, b: i64) -> DivMod64 { return sdivmod64(a, b) }
+        __ABI aapcs func __aeabi_uidivmod(a: u32, b: u32) -> DivMod32 { return udivmod32(a, b) }
+        __ABI aapcs func __aeabi_idivmod(a: i32, b: i32) -> DivMod32 {
+            an := if a < 0 then (0 - a) as u32 else a as u32
+            bn := if b < 0 then (0 - b) as u32 else b as u32
+            r := udivmod32(an, bn)
+            mut q := r.q
+            mut m := r.r
+            if (a < 0) != (b < 0) { q = 0 - q }
+            if a < 0 { m = 0 - m }
+            return DivMod32 { q: q, r: m }
+        }
+        __ABI aapcs func __aeabi_uidiv(a: u32, b: u32) -> u32 { return udivmod32(a, b).q }
+        __ABI aapcs func __aeabi_idiv(a: i32, b: i32) -> i32 { return __aeabi_idivmod(a, b).q as i32 }
+        __ABI aapcs func __aeabi_d2ulz(x: f64) -> u64 { return f64_to_u64_sat(x) }
+        __ABI aapcs func __aeabi_d2lz(x: f64) -> i64 { return f64_to_i64_sat(x) }
+        __ABI aapcs func __aeabi_f2ulz(x: f32) -> u64 { return f64_to_u64_sat(x as f64) }
+        __ABI aapcs func __aeabi_f2lz(x: f32) -> i64 { return f64_to_i64_sat(x as f64) }
+        __ABI aapcs func __aeabi_ul2d(v: u64) -> f64 { return u64_to_f64_(v) }
+        __ABI aapcs func __aeabi_l2d(v: i64) -> f64 { return i64_to_f64_(v) }
+        __ABI aapcs func __aeabi_ul2f(v: u64) -> f32 { return u64_to_f64_(v) as f32 }
+        __ABI aapcs func __aeabi_l2f(v: i64) -> f32 { return i64_to_f64_(v) as f32 }
+    }
+}
+
+// ------------------------------------------------------------------ Windows x86: MSVC long-long helpers (stdcall, callee pops)
+const if __MYOS == "Windows" {
+    const if __ARCH == "x86" {
+        __ABI stdcall func _alldiv(a: i64, b: i64) -> i64 { return sdivmod64(a, b).q as i64 }
+        __ABI stdcall func _allrem(a: i64, b: i64) -> i64 { return sdivmod64(a, b).r as i64 }
+        __ABI stdcall func _aulldiv(a: u64, b: u64) -> u64 { return udivmod64(a, b).q }
+        __ABI stdcall func _aullrem(a: u64, b: u64) -> u64 { return udivmod64(a, b).r }
+    }
+    // Windows on ARM: __rt_* helpers take (divisor, dividend) and return the quotient in r0 (r0:r1) and the
+    // remainder in r1 (r2:r3): LLVM reads the remainder from there for `%`
+    const if __ARCH == "arm" {
+        __ABI aapcs func __rt_udiv(divisor: u32, dividend: u32) -> DivMod32 { return udivmod32(dividend, divisor) }
+        __ABI aapcs func __rt_sdiv(divisor: i32, dividend: i32) -> DivMod32 { return __aeabi_idivmod(dividend, divisor) }
+        __ABI aapcs func __rt_udiv64(divisor: u64, dividend: u64) -> DivMod64 { return udivmod64(dividend, divisor) }
+        __ABI aapcs func __rt_sdiv64(divisor: i64, dividend: i64) -> DivMod64 { return sdivmod64(dividend, divisor) }
+        __ABI func __dtoi64(x: f64) -> i64 { return f64_to_i64_sat(x) }
+        __ABI func __dtou64(x: f64) -> u64 { return f64_to_u64_sat(x) }
+        __ABI func __stoi64(x: f32) -> i64 { return f64_to_i64_sat(x as f64) }
+        __ABI func __stou64(x: f32) -> u64 { return f64_to_u64_sat(x as f64) }
+        __ABI func __i64tod(v: i64) -> f64 { return i64_to_f64_(v) }
+        __ABI func __u64tod(v: u64) -> f64 { return u64_to_f64_(v) }
+        __ABI func __i64tos(v: i64) -> f32 { return i64_to_f64_(v) as f32 }
+        __ABI func __u64tos(v: u64) -> f32 { return u64_to_f64_(v) as f32 }
+    }
+}

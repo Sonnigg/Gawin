@@ -1,5 +1,4 @@
-module std::math
-module math
+module std::math, math
 
 pub enum SmaxMode {
   lambda_offset,
@@ -9,13 +8,13 @@ pub const _SQRT2: f128 := 1.4142135623730950488016887242096981
 
 func ilog2(l: f128) -> i32 {
 
-    x: f128 := l as f128
+    mut x: f128 := l as f128
 
     if x <= 0.0 {
         panic("[ERROR] ilog2 requires a positive number.")
     }
 
-    exp: i32 := 0
+    mut exp: i32 := 0
 
     if x >= 1.0 {
 
@@ -37,14 +36,14 @@ func ilog2(l: f128) -> i32 {
 
 pub func pow2(e: f128) -> f128 {
 
-    exponent: i32 := e as i32
+    mut exponent: i32 := e as i32
 
     if exponent == 0 {
         return 1.0
     }
 
-    result: f128 := 1.0
-    base: f128 := 2.0
+    mut result: f128 := 1.0
+    mut base: f128 := 2.0
 
     neg: bool := exponent < 0
 
@@ -84,16 +83,16 @@ pub func sqrt(arg: f128) -> f128 {
 
     exponent: i32 := ilog2(x)
 
-    guess: f128 := if exponent % 2 == 0 {
+    mut guess: f128 := if exponent % 2 == 0 {
 
-        pow2(exponent / 2)
+        pow2((exponent / 2) as f128)
 
     } else {
 
-        _SQRT2 * pow2((exponent - 1) / 2)
+        _SQRT2 * pow2(((exponent - 1) / 2) as f128)
     }
 
-    prev: f128 := 0.0
+    mut prev: f128 := 0.0
 
     for guess != prev {
 
@@ -110,9 +109,9 @@ pub func sqrt(arg: f128) -> f128 {
 func ipow(base: f128, exp: i32) -> f128 {
     if exp == 0 { return 1.0 }
     
-    result: f128 := 1.0
-    b: f128 := base
-    e: i32 := exp
+    mut result: f128 := 1.0
+    mut b: f128 := base
+    mut e: i32 := exp
     
     if e < 0 {
         b = 1.0 / b
@@ -160,13 +159,13 @@ pub func root[const n: i32 = 2](arg: f128) -> f128 {
     // 1. Initial Guess Approximation
     // We scale down the ilog2 approximation to distribute the guess across the nth-power domain.
     exponent: i32 := ilog2(x)
-    guess: f128 := pow2((exponent / n_f128) as f128)
+    mut guess: f128 := pow2(exponent as f128 / n_f128)
 
-    prev: f128 := 0.0
+    mut prev: f128 := 0.0
     
     // To handle potential float-accuracy alternating micro-oscillations, 
     // we also track an ultra-fine epsilon or a iteration limiter loop.
-    max_iter: i32 := 128
+    mut max_iter: i32 := 128
 
     // 2. Newton-Raphson Iteration Core
     for (guess != prev) && (max_iter > 0) {

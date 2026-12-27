@@ -1,6 +1,6 @@
-module std::core::optionals
-module core::optionals
+module std::core::optionals, core::optionals, optionals
 //@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
 
 for opt: ?type T => {
     pub func is_none() -> bool {
@@ -11,7 +11,7 @@ for opt: ?type T => {
         return opt != none
     }
 
-    pub func unpack() -> T, Definitely(!!str) {
-        return if opt.not_none() { opt } else { !!Error("Unpacking is impossible! Value is none.") }
+    pub func unpack() -> T, !!str {
+        return if opt.not_none() { opt } else { core::errors::!!Error("Unpacking is impossible! Value is none.") }
     }
 }

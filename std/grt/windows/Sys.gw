@@ -1,0 +1,134 @@
+module grt
+//@GRT-GW
+// Windows platform layer of the Gawin runtime: kernel32 only, no C runtime.
+// The same file serves x64, x86, ARM64 and ARM32 (Thumb-2); `stdcall` only has an effect on x86.
+
+extern "kernel32" stdcall func GetStdHandle(n: u32) -> ptr[void]
+extern "kernel32" stdcall func WriteFile(h: ptr[void], buf: ptr[void], n: u32, written: ptr[u32], overlapped: ptr[void]) -> i32
+extern "kernel32" stdcall func ReadFile(h: ptr[void], buf: ptr[void], n: u32, read: ptr[u32], overlapped: ptr[void]) -> i32
+extern "kernel32" stdcall func ExitProcess(code: u32) -> void
+extern "kernel32" stdcall func VirtualAlloc(addr: ptr[void], size: usize, kind: u32, protect: u32) -> ptr[void]
+extern "kernel32" stdcall func VirtualFree(addr: ptr[void], size: usize, kind: u32) -> i32
+extern "kernel32" stdcall func GetCommandLineW() -> ptr[u16]
+extern "kernel32" stdcall func SetConsoleCP(cp: u32) -> i32
+extern "kernel32" stdcall func SetConsoleOutputCP(cp: u32) -> i32
+
+const STD_INPUT_HANDLE: u32 = 4294967286     // (DWORD)-10
+const STD_OUTPUT_HANDLE: u32 = 4294967285    // (DWORD)-11
+const STD_ERROR_HANDLE: u32 = 4294967284     // (DWORD)-12
+
+mut h_in: ptr[void]
+mut h_out: ptr[void]
+mut h_err: ptr[void]
+
+func handle_for(fd: i32) -> ptr[void] {
+    if fd == 0 { return h_in }
+    if fd == 2 { return h_err }
+    return h_out
+}
+
+func sys_write(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    mut done: u32 := 0
+    chunk := if n > 1073741824 then 1073741824 else n
+    ok := WriteFile(handle_for(fd), buf as ptr[void], chunk as u32, &done as ptr[u32], 0 as ptr[void])
+    if ok == 0 { return -1 }
+    return done as isize
+}
+
+func sys_read(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    mut done: u32 := 0
+    chunk := if n > 1073741824 then 1073741824 else n
+    ok := ReadFile(handle_for(fd), buf as ptr[void], chunk as u32, &done as ptr[u32], 0 as ptr[void])
+    if ok == 0 { return 0 }
+    return done as isize
+}
+
+func sys_exit(code: i32) {
+    ExitProcess(code as u32)
+    for { }
+}
+
+func sys_alloc(n: usize) -> ptr[u8] {
+    return VirtualAlloc(0 as ptr[void], n, 12288, 4) as ptr[u8]      // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+}
+
+func sys_free(p: ptr[u8], n: usize) {
+    VirtualFree(p as ptr[void], 0, 32768)                            // MEM_RELEASE
+}
+
+// ---- command line -> argv, following the CommandLineToArgvW rules (backslashes before quotes, "" inside quotes)
+func build_argv(argc_out: ptr[i32]) -> ptr[str[u16]] {
+    cmd := GetCommandLineW()
+    mut len: usize := 0
+    for cmd[len] != 0 { len += 1 }
+    argv := alloc((len / 2 + 2) * sizeof(str[u16])) as ptr[str[u16]]
+    mut count: i32 := 0
+    mut i: usize := 0
+    // argv[0]: the program name ends at the next space, or is quoted (no escape processing)
+    for {
+        for cmd[i] == 32 || cmd[i] == 9 { i += 1 }
+        if cmd[i] == 0 { break }
+        arg := alloc((len + 1) * 2) as ptr[u16]
+        mut n: usize := 0
+        mut quoted: bool := false
+        if count == 0 {
+            for cmd[i] != 0 {
+                ch := cmd[i]
+                if ch == 34 { quoted = !quoted; i += 1; continue }
+                if !quoted && (ch == 32 || ch == 9) { break }
+                arg[n] = ch
+                n += 1
+                i += 1
+            }
+        } else {
+            for cmd[i] != 0 {
+                ch := cmd[i]
+                if ch == 92 {                       // backslashes
+                    mut bs: usize := 0
+                    for cmd[i] == 92 { bs += 1; i += 1 }
+                    if cmd[i] == 34 {
+                        mut k: usize := 0
+                        for k < bs / 2 { arg[n] = 92; n += 1; k += 1 }
+                        if bs % 2 == 1 { arg[n] = 34; n += 1; i += 1 }
+                    } else {
+                        mut k: usize := 0
+                        for k < bs { arg[n] = 92; n += 1; k += 1 }
+                    }
+                    continue
+                }
+                if ch == 34 {
+                    if quoted && cmd[i + 1] == 34 { arg[n] = 34; n += 1; i += 2; continue }
+                    quoted = !quoted
+                    i += 1
+                    continue
+                }
+                if !quoted && (ch == 32 || ch == 9) { break }
+                arg[n] = ch
+                n += 1
+                i += 1
+            }
+        }
+        argv[count as usize] = ([]u16 { data: arg, len: n }) as str[u16]
+        count += 1
+    }
+    *argc_out = count
+    return argv
+}
+
+func make_args(argc: i32, argv: ptr[str[u16]]) -> []str[u16] {
+    return []str[u16] { data: argv, len: argc as usize }
+}
+
+extern func __gw_user_main(argc: i32, argv: ptr[void]) -> i32
+
+__ABI func __gw_start() -> void {
+    SetConsoleOutputCP(65001)
+    SetConsoleCP(65001)
+    h_in = GetStdHandle(STD_INPUT_HANDLE)
+    h_out = GetStdHandle(STD_OUTPUT_HANDLE)
+    h_err = GetStdHandle(STD_ERROR_HANDLE)
+    mut argc: i32 := 0
+    argv := build_argv(&argc as ptr[i32])
+    code := __gw_user_main(argc, argv as ptr[void])
+    exit(code)
+}

@@ -1,0 +1,9 @@
+for Shape => {
+    func area() -> f64
+}
+struct Box { w: i32 }
+for b: Box => { func area() -> i32 { return b.w * b.w } }
+func total[type T: Shape](s: T) -> f64 { return s.area() }
+func main() {
+    println(total(Box { w: 2 }))     // error: 'Box' does not have the trait 'Shape' that 'total' needs for 'T': its area returns 'i32'; the trait wants func area() -> f64
+}

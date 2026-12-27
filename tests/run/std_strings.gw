@@ -1,0 +1,23 @@
+func main() {
+    mut s := core::strings::String[u8]::new(4) else { println("alloc: $(err)"); return }
+    s.push(104)
+    s.push(105)
+    println("len=$(s.len()) empty=$(s.is_empty())")
+    u := s.units()
+    println(u)
+    v := s.as_str()
+    println(v)
+    t := core::strings::String[u8]::from_str("héllo")
+    println("t=$(t.as_str()) len=$(t.len())")
+    w := core::strings::String::from_str("wide?")
+    println(w.as_str())
+    c := t.clone() else { return }
+    println(c.as_str())
+    x: str = "abc"
+    println("$(x.len()) $(x.is_empty()) $(x.units())")
+    for ch in "aé€😀".chars() { print("$(ch) ") }
+    println("")
+    a8: u8 := 'A'
+    println(a8.is_ascii_alpha())
+    println((0x41 as u8).is_ascii_digit())
+}

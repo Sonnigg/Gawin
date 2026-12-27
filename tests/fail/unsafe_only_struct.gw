@@ -1,0 +1,10 @@
+// error: 'Raw' can only be used in unsafe code
+__UNSAFE struct Raw { n: i32 }
+struct Hold { raw: Raw }
+func literal() { r := Raw { n: 1 }; println(1) }
+func leak() { r := unsafe { Raw { n: 1 } }; println(1) }
+func field(h: Hold) -> i32 { return h.raw.n }
+func parameter(r: &Raw) { }
+func result() -> ?Raw { return none }
+func size() -> usize { return sizeof(Raw) }
+func main() { }

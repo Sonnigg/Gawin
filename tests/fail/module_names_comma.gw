@@ -1,0 +1,3 @@
+// error: expected another name of the module after ','
+module a,
+func main() {}

@@ -1,0 +1,5 @@
+// cycle_a and cycle_b import each other
+module cycle_a
+import cycle_b
+
+pub func ping(n: i32) -> i32 { if n == 0 { return 0 }; return cycle_b::pong(n - 1) + 1 }

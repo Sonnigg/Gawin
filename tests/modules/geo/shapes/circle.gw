@@ -1,0 +1,8 @@
+// found as geo/shapes/circle.gw for `import geo::shapes::circle`
+module geo::shapes::circle
+
+pub func area(r: i64) -> i64 { return 3 * r * r }
+pub struct Circle {
+    pub:
+    r: i64
+}

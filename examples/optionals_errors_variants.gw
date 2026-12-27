@@ -1,0 +1,78 @@
+enum Color { red, green, blue }
+
+func find(xs: []i32, want: i32) -> ?i32 {
+    for i, x in xs {
+        if x == want { return i as i32 }
+    }
+    return none
+}
+
+func half(n: i32) -> i32, !!str {
+    if n % 2 != 0 { return !!Error("odd number") }
+    return n / 2
+}
+
+func quarter(n: i32) -> i32, !!str {
+    h := half(n) else { return !!Error(err) }
+    q := half(h) else { return !!Error(err) }
+    return q
+}
+
+variant Shape {
+    Circle (i32)
+    Rect (i32, i32)
+    Empty
+}
+
+func area(s: Shape) -> i32 {
+    return match s {
+        Shape::Circle(r) then 3 * r * r
+        Shape::Rect(w, h) then w * h
+        Shape::Empty then 0
+    }
+}
+
+func name(c: Color) -> str {
+    return match c {
+        .red then "red"
+        .green then "green"
+        .blue then "blue"
+    }
+}
+
+func main() {
+    xs := [10, 20, 30]
+    a := find(xs, 20)
+    b := find(xs, 99)
+    println("a is none: $(a == none), b is none: $(b == none)")
+    if a { println("found") }
+    v := a else 0
+    println("v = $(v)")
+    w := b else -1
+    println("w = $(w)")
+    println("unwrap_or: $(b.unwrap_or(7))")
+    r := half(10)
+    match r {
+        !!err then println("error: $(err)")
+        n then println("half = $(n)")
+    }
+    match half(7) {
+        !!err then println("error: $(err)")
+        n then println("half = $(n)")
+    }
+    match quarter(12) {
+        !!err then println("quarter error: $(err)")
+        n then println("quarter = $(n)")
+    }
+    match quarter(20) {
+        !!err then println("quarter error: $(err)")
+        n then println("quarter = $(n)")
+    }
+    println("areas: $(area(Shape::Circle(2))) $(area(Shape::Rect(3, 4))) $(area(Shape::Empty))")
+    println(name(Color::green))
+    m: ?i32 = 5
+    match m {
+        none then println("m none")
+        x then println("m = $(x)")
+    }
+}

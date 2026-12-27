@@ -1,0 +1,55 @@
+// targets: none
+// A tiny kernel: serial output, heap, floats, strings, volatile access and the `metal` module.
+import metal
+
+struct Counter { n: i32 }
+
+func main() -> i32 {
+    println("hello from a Gawin kernel")
+    mut total: i64 := 0
+    for i in 0..100 { total += i as i64 }
+    println("sum = $(total)")
+    x: f64 := 1.25
+    println(x * 4.0)
+    println("kernel".to_upper())
+    mut parts := 0
+    for p in "a,b,c".split(',') { parts += 1 }
+    println("parts = $(parts)")
+    mut cell: u32 := 1
+    unsafe {
+        a := &cell as usize
+        metal::mmio_write32(a, 1234)
+        println(metal::mmio_read32(a))
+        q := &cell as ptr[u32]
+        q.volatile_write(q.volatile_read() + 1)
+        const if __ARCH == "x86_64" { println("multiboot: $(metal::multiboot_magic() == 0x2BADB002)") }
+        const if __ARCH == "aarch64" { println("multiboot: true") }
+    }
+    println(cell)
+    c := Counter { n: 41 }
+    println(c.n + 1)
+    return 0
+}
+
+// never called: makes the compiler type-check every function of the metal module for this architecture
+func check_all_metal_functions() {
+    unsafe {
+        const if __ARCH == "x86_64" {
+            metal::outb(0x80, 0)  metal::outw(0x80, 0)  metal::outl(0x80, 0)
+            println(metal::inb(0x60) as u32 + metal::inw(0x60) as u32 + metal::inl(0x60))
+            metal::io_wait()  metal::cli()  metal::sti()  metal::hlt()  metal::pause()  metal::breakpoint()
+            println(metal::rdtsc() + metal::rdmsr(0x1B) + metal::read_cr0() + metal::read_cr2() + metal::read_cr3() + metal::read_cr4())
+            metal::wrmsr(0x1B, 0)  metal::write_cr0(0)  metal::write_cr3(0)  metal::write_cr4(0)  metal::invlpg(0)
+            metal::lgdt(0)  metal::lidt(0)
+            println(metal::multiboot_info())
+        }
+        const if __ARCH == "aarch64" {
+            metal::wfi()  metal::wfe()  metal::isb()  metal::dsb()  metal::irq_disable()  metal::irq_enable()  metal::breakpoint()
+            println(metal::counter() + metal::counter_frequency() + metal::current_el() + metal::read_vbar())
+            metal::write_vbar(0)
+        }
+        println(metal::mmio_read8(0) as u64 + metal::mmio_read16(0) as u64 + metal::mmio_read64(0))
+        metal::mmio_write8(0, 0)  metal::mmio_write16(0, 0)  metal::mmio_write64(0, 0)
+        metal::idle_forever()
+    }
+}

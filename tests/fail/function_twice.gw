@@ -1,0 +1,4 @@
+// error: function 'area' is defined twice
+func area(w: i32, h: i32) -> i32 { return w * h }
+func area(r: f64) -> f64 { return r * r * 3.14 }
+func main() { println(area(2, 3)) }

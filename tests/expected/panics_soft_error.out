@@ -1,0 +1,3 @@
+42
+panic: unhandled error: negative input (line 9)
+[exit 101]

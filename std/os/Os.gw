@@ -1,0 +1,174 @@
+module os
+//@GRT-GW
+// Portable operating-system interface of the Gawin standard library.
+//
+// The functions below are implemented per operating system (see linux/Os.gw and windows/Os.gw) with the
+// same names and signatures; only the implementation that matches the target is compiled.
+// Fallible calls return `T, !!str`: the error is a short human-readable message.
+//
+//   data := os::read_file("notes.txt") else { println("cannot read: $(err)"); return }
+//   os::write_file("copy.txt", data) else { println(err) }
+//   t0 := os::monotonic_ns()
+//   os::sleep_ms(50)
+//   home := os::getenv("HOME") else "(unset)"
+
+pub enum OpenMode { Read, Write, Append, ReadWrite }
+
+pub struct File {
+    handle: isize
+}
+
+pub const SEEK_START: i32 = 0
+pub const SEEK_CURRENT: i32 = 1
+pub const SEEK_END: i32 = 2
+
+// ---- name of the platform the program was compiled for
+pub func os_name() -> str {
+    return __MYOS
+}
+
+pub func arch_name() -> str {
+    return __ARCH
+}
+
+// ---- whole-file convenience API (built on File)
+pub func read_file(path: str) -> []u8, !!str {
+    f := open(path, OpenMode::Read) else { return !!Error(err) }
+    size := f.size() else { f.close(); return !!Error(err) }
+    buf := alloc(size + 1)
+    mut got: usize := 0
+    for got < size {
+        n := f.read_into(buf + got, size - got) else { free(buf); f.close(); return !!Error(err) }
+        if n == 0 { break }
+        got += n
+    }
+    f.close()
+    return []u8 { data: buf, len: got }
+}
+
+// the file is decoded as UTF-8 (on Windows the result is converted to the native UTF-16 `str`)
+pub func read_text(path: str) -> str, !!str {
+    data := read_file(path) else { return !!Error(err) }
+    return (str_from(data.ptr, data.len)).to_str()
+}
+
+pub func write_file(path: str, data: []u8) -> !!str {
+    f := open(path, OpenMode::Write) else { return !!Error(err) }
+    f.write_all_bytes(data.ptr, data.len) else { f.close(); return !!Error(err) }
+    f.close()
+}
+
+// text is written as UTF-8 on every platform
+pub func write_text(path: str, text: str) -> !!str {
+    bytes := text.to_utf8()
+    f := open(path, OpenMode::Write) else { return !!Error(err) }
+    f.write_all_bytes(bytes.ptr, bytes.len) else { f.close(); return !!Error(err) }
+    f.close()
+}
+
+pub func append_text(path: str, text: str) -> !!str {
+    bytes := text.to_utf8()
+    f := open(path, OpenMode::Append) else { return !!Error(err) }
+    f.write_all_bytes(bytes.ptr, bytes.len) else { f.close(); return !!Error(err) }
+    f.close()
+}
+
+// ================================================================ folders, processes, locks (portable part)
+//   for e in os::list_dir(".") else { return }.as_slice() { println(e.name, if e.is_dir then "/" else "") }
+//   r := os::run(["git", "--version"], os::Output::capture) else { println(err); return }
+//   println(r.code, " ", r.out)
+
+pub struct DirEntry {
+    pub:
+    name: str          // the name in the folder, not a path
+    is_dir: bool
+}
+
+pub struct FileInfo {
+    pub:
+    size: u64
+    mtime_ns: u64      // last change, nanoseconds since 1970-01-01 UTC
+    is_dir: bool
+    is_file: bool
+    executable: bool   // Linux: any x bit; Windows: always false
+}
+
+pub enum Output { inherit, capture, capture_all, discard }
+
+pub struct Ran {
+    pub:
+    code: i32          // the exit code (Linux: 128 + signal number when it was killed)
+    out: str           // what it wrote (Output::capture / capture_all), else ""
+}
+
+pub struct Lock {
+    file: File
+}
+
+// the folder separator of the target
+pub func sep() -> str {
+    const if __MYOS == "Windows" { return "\\" }
+    return "/"
+}
+func os_is_sep(c: u32) -> bool {
+    const if __MYOS == "Windows" { return c == 47 || c == 92 }
+    return c == 47
+}
+
+// a/b: joins two parts of a path with exactly one separator
+pub func path_join(a: str, b: str) -> str {
+    if a.len == 0 { return b }
+    if b.len == 0 { return a }
+    if os_is_sep(a.units()[a.len - 1] as u32) { return "$(a)$(b)" }
+    return "$(a)$(sep())$(b)"
+}
+
+// the folder part of a path ("" when there is none)
+pub func dir_name(path: str) -> str {
+    mut i := path.len
+    for i > 0 && !os_is_sep(path.units()[i - 1] as u32) { i -= 1 }
+    if i == 0 { return "" }
+    if i == 1 { return path.substr(0, 1) }
+    return path.substr(0, (i - 1) as isize)
+}
+
+// the last part of a path
+pub func base_name(path: str) -> str {
+    mut i := path.len
+    for i > 0 && !os_is_sep(path.units()[i - 1] as u32) { i -= 1 }
+    return path.substr(i, path.len as isize)
+}
+
+pub func is_dir(path: str) -> bool {
+    info := file_info(path) else { return false }
+    return info.is_dir
+}
+
+pub func is_file(path: str) -> bool {
+    info := file_info(path) else { return false }
+    return info.is_file
+}
+
+// creates a folder and every missing folder above it
+pub func make_dirs(path: str) -> !!str {
+    if path.len == 0 || is_dir(path) { return }
+    parent := dir_name(path)
+    if parent.len > 0 && parent.len < path.len { make_dirs(parent) else { return !!Error(err) } }
+    make_dir(path) else { if !is_dir(path) { return !!Error("cannot create $(path): $(err)") } }
+}
+
+// removes a file, or a folder with everything in it
+pub func remove_all(path: str) -> !!str {
+    info := file_info(path) else { return }            // already gone
+    if !info.is_dir { remove_file(path) else { return !!Error("cannot remove $(path): $(err)") }; return }
+    entries := list_dir(path) else { return !!Error("cannot read $(path): $(err)") }
+    for e in entries.as_slice() {
+        remove_all(path_join(path, e.name)) else { return !!Error(err) }
+    }
+    remove_dir(path) else { return !!Error("cannot remove $(path): $(err)") }
+}
+
+pub func copy_file(from: str, to: str) -> !!str {
+    data := read_file(from) else { return !!Error("cannot read $(from): $(err)") }
+    write_file(to, data) else { return !!Error("cannot write $(to): $(err)") }
+}

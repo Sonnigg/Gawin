@@ -1,0 +1,448 @@
+// gwpm: writing to a registry (publish, yank) and registry maintenance (init, check, upgrade)
+module gwpm
+import plconf
+import semver
+
+// A working copy of the registry: the folder itself, or a clone in ~/.gawin/registry-work/ that is pushed afterwards.
+pub struct RegistryWork {
+    pub:
+    loc: str
+    dir: str
+    plain_dir: bool
+    git_work_tree: bool
+    remote: bool
+    branch: str
+}
+
+func registry_work(loc: str) -> RegistryWork, !!Fail {
+    mut w := RegistryWork { loc: loc, dir: "", plain_dir: false, git_work_tree: false, remote: false, branch: "" }
+    if os::is_dir(loc) && !os::is_file(join(loc, "HEAD")) {
+        w.dir = loc
+        w.git_work_tree = exists(join(loc, ".git"))
+        w.plain_dir = !w.git_work_tree
+        return w
+    }
+    if offline { return !!Error(fail("cannot publish to $(loc) while offline")) }
+    w.remote = true
+    w.dir = join(join(gawin_home(), "registry-work"), url_key(loc))
+    d := w.dir
+    if !exists(join(d, ".git")) {
+        remove_all(d)
+        make_dirs(parent(d)) else { return !!Error(err) }
+        status("Fetching", loc)
+        r := git(["clone", "--quiet", "--", loc, d], os::Output::capture_all) else { return !!Error(err) }
+        if r.code != 0 { return !!Error(fail("could not clone the registry $(loc)\n$(r.out.trim())")) }
+    } else {
+        status("Updating", loc)
+        r := git(["-C", d, "fetch", "--quiet", "origin"], os::Output::capture_all) else { return !!Error(err) }
+        if r.code != 0 { return !!Error(fail("could not update the registry $(loc)\n$(r.out.trim())")) }
+    }
+    h := git(["-C", d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) else { return !!Error(err) }
+    mut b := h.out.trim()
+    if b.starts_with("origin/") { b = b.substr(7, -1) }
+    if b.len == 0 { b = "main" }
+    w.branch = b
+    r := git(["-C", d, "checkout", "--quiet", "-B", b, "origin/$(b)"], os::Output::capture_all) else { return !!Error(err) }
+    if r.code != 0 {                    // an empty registry repository
+        git(["-C", d, "checkout", "--quiet", "--orphan", b], os::Output::capture_all) else { return !!Error(err) }
+    }
+    git(["-C", d, "reset", "--quiet", "--hard"], os::Output::capture_all) else { return !!Error(err) }
+    git(["-C", d, "clean", "-qfdx"], os::Output::capture_all) else { return !!Error(err) }
+    return w
+}
+
+for w: RegistryWork => {
+    func entry_file(name: str) -> str { return join(join(w.dir, "packages"), "$(name).pl") }
+    func require_format2() -> !!Fail {
+        idx := join(w.dir, "index.pl")
+        if !os::is_file(idx) { return !!Error(fail("the registry $(w.loc) has no index.pl", "create one with `gwpm registry init <folder>`")) }
+        text := read_file(idx) else { return !!Error(err) }
+        sts := plconf::parse(text, idx) else { return !!Error(from_pl(err)) }
+        for st in sts.as_slice() {
+            f := st.value.get("format")
+            if f != none { if to_int(f.s) == 2 { return } }
+        }
+        return !!Error(fail("the registry $(w.loc) uses the old single-file index.pl", "convert it with `gwpm registry upgrade $(w.dir)` first"))
+    }
+    func read(name: str) -> ?RegEntry, !!Fail {
+        f := w.entry_file(name)
+        if !os::is_file(f) { return none }
+        text := read_file(f) else { return !!Error(err) }
+        sts := plconf::parse(text, f) else { return !!Error(from_pl(err)) }
+        for st in sts.as_slice() {
+            if st.value.kind == plconf::Kind::hash {
+                e := parse_reg_entry(&st.value, f, name) else { return !!Error(err) }
+                return e
+            }
+        }
+        return !!Error(fail("$(f): expected `my $package = { ... };`"))
+    }
+    // commits (and pushes) the changed entry; returns a note for the user
+    func commit(name: str, message: str, topic: str) -> str, !!Fail {
+        if w.plain_dir { return "updated $(w.entry_file(name))" }
+        rel := "packages/$(name).pl"
+        d := w.dir
+        git(["-C", d, "add", "--", rel], os::Output::capture_all) else { return !!Error(err) }
+        mut c := strs()
+        c.push_back("-C")
+        c.push_back(d)
+        ident := git(["-C", d, "config", "user.email"]) else { return !!Error(err) }
+        if ident.out.trim().len == 0 { for x in ["-c", "user.name=gwpm", "-c", "user.email=gwpm@localhost"] { c.push_back(x) } }
+        for x in ["commit", "--quiet", "-m", message, "--", rel] { c.push_back(x) }
+        r := git(c.as_slice(), os::Output::capture_all) else { return !!Error(err) }
+        if r.code != 0 { return !!Error(fail("could not commit to the registry\n$(r.out.trim())")) }
+        if !w.remote { return "committed $(rel) in $(d)" }
+        p := git(["-C", d, "push", "--quiet", "origin", "HEAD:refs/heads/$(w.branch)"], os::Output::capture_all) else { return !!Error(err) }
+        if p.code == 0 { return "pushed to $(w.loc)" }
+        why := p.out.trim()
+        topic_branch := "gwpm/$(topic)"
+        b := git(["-C", d, "push", "--quiet", "--force", "origin", "HEAD:refs/heads/$(topic_branch)"], os::Output::capture_all) else { return !!Error(err) }
+        git(["-C", d, "reset", "--quiet", "--hard", "origin/$(w.branch)"], os::Output::capture_all) else { return !!Error(err) }
+        if b.code == 0 {
+            mut url := w.loc
+            mut pr := ""
+            if url.starts_with("https://github.com/") {
+                if url.len > 4 && url.ends_with(".git") { url = url.substr(0, (url.len - 4) as isize) }
+                pr = "\n    open a pull request: $(url)/compare/$(w.branch)...$(topic_branch)?expand=1"
+            }
+            return "the registry does not accept direct pushes; pushed the branch $(topic_branch) instead$(pr)"
+        }
+        here := os::cwd() else "."
+        save := join(join(join(here, "target"), "publish"), "$(name).pl")
+        make_dirs(parent(save)) else { return !!Error(err) }
+        text := read_file(w.entry_file(name)) else { return !!Error(err) }
+        write_file(save, text) else { return !!Error(err) }
+        return !!Error(fail("could not push to the registry $(w.loc)\n$(why)",
+            "the new entry is saved in $(save): add it as packages/$(name).pl in a pull request to the registry (fork it first if you cannot push to it)"))
+    }
+}
+
+func origin_url(dir: str) -> str {
+    r := git(["-C", dir, "remote", "get-url", "origin"]) else { return "" }
+    return if r.code == 0 then r.out.trim() else ""
+}
+
+pub struct PublishOpts {
+    pub:
+    registry: str
+    dry_run: bool
+    allow_dirty: bool
+    no_verify: bool
+    no_push: bool
+}
+
+for mut g: Gwpm => {
+    func cmd_publish(o: &PublishOpts) -> !!Fail {
+        cache_lock()
+        g.publish(o) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+    }
+    func publish(o: &PublishOpts) -> !!Fail {
+        pdir := find_project_dir() else { return !!Error(err) }
+        m := load_manifest(pdir) else { return !!Error(err) }
+        loc0 := if o.registry.len == 0 then g.default_registry() else g.registry_location(o.registry) else { return !!Error(err) }
+        loc := need_registry(loc0, "`gwpm publish`") else { return !!Error(err) }
+        label := "$(m.name) $(m.version.as_str())"
+
+        // ---- the manifest
+        mut problems := strs()
+        if m.description.trim().len == 0 { problems.push_back("\"description\" is empty") }
+        if m.license.trim().len == 0 { problems.push_back("\"license\" is missing (e.g. \"MIT\")") }
+        if m.version.pre.len > 0 && m.version.pre.find(" ") != none { problems.push_back("the pre-release part of the version contains a space") }
+        for d in m.deps.as_slice() {
+            if d.path.len > 0 { problems.push_back("dependency \"$(d.name)\" is a path dependency; published packages need a git URL or a registry for every dependency") }
+            else if d.pin().len == 0 && (d.req.trim().len == 0 || d.req.trim() == "*") {
+                problems.push_back("dependency \"$(d.name)\" has no version requirement; give one (e.g. \"^1.2\") so later releases cannot break $(m.name)")
+            }
+        }
+        mf := main_file(&m) else { return !!Error(err) }
+        if mf.len == 0 && lib_file(&m).len == 0 { problems.push_back("there is no src/$(m.name).gw and no src/main.gw") }
+        if problems.len() > 0 {
+            mut msg := "cannot publish $(label):"
+            for p in problems.as_slice() { msg = "$(msg)\n    $(p)" }
+            return !!Error(fail(msg, "fix $(MANIFEST) and try again"))
+        }
+
+        // ---- the git repository
+        top := git(["-C", m.dir, "rev-parse", "--show-cdup"]) else { return !!Error(err) }
+        if top.code != 0 { return !!Error(fail("$(m.dir) is not a git repository", "a published package lives in its own git repository: `git init`, commit, add a remote")) }
+        if top.out.trim().len > 0 { return !!Error(fail("$(MANIFEST) must be at the top of its git repository (it is $(top.out.trim()) below it)", "a published package is a whole repository")) }
+        hr := git(["-C", m.dir, "rev-parse", "--verify", "HEAD^{commit}"]) else { return !!Error(err) }
+        head := hr.out.trim()
+        if !is_sha(head) { return !!Error(fail("the repository has no commits", "commit your package first")) }
+        st := git(["-C", m.dir, "status", "--porcelain", "--untracked-files=no"]) else { return !!Error(err) }
+        if st.out.trim().len > 0 {
+            if !o.allow_dirty { return !!Error(fail("the working tree has uncommitted changes:\n$(st.out)", "commit them first (the published version is the commit, not the folder), or pass --allow-dirty")) }
+            warn("uncommitted changes are not part of the published version; HEAD ($(head.substr(0, 10))) is published")
+        }
+        committed := git(["-C", m.dir, "cat-file", "blob", "$(head):$(MANIFEST)"]) else { return !!Error(err) }
+        if committed.code != 0 { return !!Error(fail("$(MANIFEST) is not committed")) }
+        hm := parse_manifest(committed.out, "$(MANIFEST) at HEAD", m.dir) else { return !!Error(err) }
+        if !semver::same(&hm.version, &m.version) || hm.name != m.name {
+            return !!Error(fail("the committed $(MANIFEST) says $(hm.name) $(hm.version.as_str()), the file on disk says $(label)", "commit gawin.pl"))
+        }
+        url := if m.repository.len > 0 then m.repository else origin_url(m.dir)
+        if url.len == 0 { return !!Error(fail("no git URL to publish", "add a remote (`git remote add origin <url>`) or set \"repository\" in $(MANIFEST)")) }
+        check_url(url, "the repository URL") else { return !!Error(err) }
+        tag := "v$(m.version.as_str())"
+        existing := git(["-C", m.dir, "rev-parse", "--verify", "--quiet", "refs/tags/$(tag)^{commit}"]) else { return !!Error(err) }
+        tag_exists := existing.code == 0 && existing.out.trim().len > 0
+        if tag_exists && existing.out.trim() != head {
+            return !!Error(fail("the tag $(tag) already exists at another commit ($(existing.out.trim().substr(0, 10)))", "bump \"version\" in $(MANIFEST) for a new release"))
+        }
+
+        // ---- the registry
+        work := registry_work(loc) else { return !!Error(err) }
+        work.require_format2() else { return !!Error(err) }
+        old := work.read(m.name) else { return !!Error(err) }
+        mut e := new_entry(m.name)
+        if old != none {
+            if same_repo_key(old.git) != same_repo_key(url) {
+                return !!Error(fail("the name \"$(m.name)\" is already taken in $(loc) by $(old.git)", "pick another name, or ask the registry maintainers to transfer it"))
+            }
+            for v in old.versions.as_slice() {
+                if semver::same(&v.version, &m.version) {
+                    return !!Error(fail("$(label) is already published (commit $(v.rev.substr(0, 10))$(if v.yanked then ", yanked" else ""))",
+                        "versions cannot be replaced; bump \"version\" in $(MANIFEST)"))
+                }
+            }
+            e = old.clone()
+        }
+
+        // ---- build it, the way a user of the package will
+        if !o.no_verify {
+            status("Verifying", label)
+            mut ro := resolve_opts()
+            ro.write_lock = false
+            g.resolve_project(&m, &ro) else { return !!Error(err) }
+            g.check_gawin_version() else { return !!Error(err) }
+            mut f := lib_file(&m)
+            if f.len == 0 { f = mf }
+            target := if m.targets.len() == 0 then host_target() else m.targets.as_slice()[0]
+            code := g.check_file(&build_opts(), f, target) else { return !!Error(err) }
+            if code != 0 { return !!Error(fail("$(label) does not compile", "fix the errors, or pass --no-verify to publish anyway")) }
+        }
+
+        // ---- the checksum of exactly what users will download
+        self := g.repo(m.dir) else { return !!Error(err) }
+        g.repos.as_slice()[self].fetched = false
+        g.ensure(self, true) else { return !!Error(err) }
+        co := g.checkout(self, head) else { return !!Error(err) }
+
+        e.name = m.name
+        e.git = url
+        if m.description.len > 0 { e.description = m.description }
+        if m.license.len > 0 { e.license = m.license }
+        if m.homepage.len > 0 { e.homepage = m.homepage }
+        if m.keywords.len() > 0 {
+            mut k := strs()
+            for x in m.keywords.as_slice() { k.push_back(x) }
+            e.keywords = k
+        }
+        e.legacy = false
+        mut rv := RegVersion { version: m.version, rev: head, checksum: co.checksum, published: today(), yanked: false, has_deps: true, deps: deps_vec() }
+        for d0 in m.deps.as_slice() {
+            mut d := d0
+            if d.kind() == "registry" {
+                dl := g.registry_location(d.registry) else { return !!Error(err) }
+                d.registry = if dl == loc then "" else dl
+            }
+            rv.deps.push_back(d)
+        }
+        if head.len < 40 { return !!Error(fail("internal error: incomplete version record")) }
+        e.versions.push_back(rv)
+        e.versions = sort_versions(&e.versions)
+        text := reg_entry_text(&e, loc)
+
+        if o.dry_run {
+            status("Checked", "$(label) can be published (dry run: nothing was tagged, pushed or written)")
+            print("packages/", m.name, ".pl would become:\n", text)
+            println("tag ", tag, " -> ", head)
+            println("checksum ", co.checksum)
+            return
+        }
+
+        // ---- tag and push the release
+        if !tag_exists {
+            r := git(["-C", m.dir, "tag", tag, head], os::Output::capture_all) else { return !!Error(err) }
+            if r.code != 0 { return !!Error(fail("could not create the tag $(tag)\n$(r.out.trim())")) }
+            status("Tagged", "$(tag) -> $(head.substr(0, 10))")
+        }
+        if !o.no_push {
+            status("Pushing", "$(tag) to $(url)")
+            r := git(["-C", m.dir, "push", "--quiet", url, "refs/tags/$(tag)"], os::Output::capture_all) else { return !!Error(err) }
+            if r.code != 0 {
+                return !!Error(fail("could not push the tag $(tag) to $(url)\n$(r.out.trim())", "check your git credentials; nothing was written to the registry, so you can simply run `gwpm publish` again"))
+            }
+            ls := git(["ls-remote", "--", url, "refs/tags/$(tag)^{}", "refs/tags/$(tag)"]) else { return !!Error(err) }
+            mut seen := false
+            for l in lines(ls.out).as_slice() { if l.starts_with(head) { seen = true } }
+            if !seen { return !!Error(fail("$(url) does not show $(tag) at $(head.substr(0, 10)) after the push", "check the remote, then run `gwpm publish` again")) }
+        } else { warn("--no-push: the tag stays local; users can only download $(label) once $(tag) is pushed to $(url)") }
+
+        // ---- the registry entry
+        make_dirs(parent(work.entry_file(m.name))) else { return !!Error(err) }
+        write_file(work.entry_file(m.name), text) else { return !!Error(err) }
+        how := work.commit(m.name, "publish $(label)", "$(m.name)-$(m.version.as_str())") else { return !!Error(err) }
+        status("Published", "$(label) to $(loc) ($(how))")
+    }
+
+    func cmd_yank(reg: str, spec: str, undo: bool) -> !!Fail {
+        at := spec.find("@") else { return !!Error(fail("usage: gwpm yank <name>@<version> [--undo] [--registry <r>]")) }
+        name := spec.substr(0, at as isize)
+        pv := semver::parse(spec.substr(at + 1, -1))
+        if !valid_name(name) || pv == none { return !!Error(fail("\"$(spec)\" is not <name>@<version>")) }
+        v := pv.version
+        loc0 := if reg.len == 0 then g.default_registry() else g.registry_location(reg) else { return !!Error(err) }
+        loc := need_registry(loc0, "`gwpm yank`") else { return !!Error(err) }
+        cache_lock()
+        g.yank(loc, name, &v, undo) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+    }
+    func yank(loc: str, name: str, v: &semver::Version, undo: bool) -> !!Fail {
+        work := registry_work(loc) else { return !!Error(err) }
+        work.require_format2() else { return !!Error(err) }
+        old := work.read(name) else { return !!Error(err) }
+        if old == none { return !!Error(fail("package \"$(name)\" is not in $(loc)")) }
+        mut e := old.clone()
+        mut found := false
+        vs := e.versions.as_slice()
+        for k in 0..vs.len {
+            if semver::same(&vs[k].version, v) {
+                found = true
+                if vs[k].yanked == !undo { note("$(name) $(v.as_str()) is already $(if undo then "not yanked" else "yanked")"); return }
+                vs[k].yanked = !undo
+            }
+        }
+        if !found { return !!Error(fail("$(name) $(v.as_str()) is not published in $(loc)")) }
+        write_file(work.entry_file(name), reg_entry_text(&e, loc)) else { return !!Error(err) }
+        how := work.commit(name, "$(if undo then "unyank " else "yank ")$(name) $(v.as_str())", "$(name)-$(v.as_str())$(if undo then "-unyank" else "-yank")") else { return !!Error(err) }
+        status(if undo then "Unyanked" else "Yanked", "$(name) $(v.as_str()) ($(how))")
+        if !undo { note("projects that already lock $(name) $(v.as_str()) keep working; new resolutions skip it") }
+    }
+
+    func cmd_registry_check(dir: str, deep: bool) -> i32, !!Fail {
+        cache_lock()
+        r := g.registry_check(dir, deep) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+        return r
+    }
+    func registry_check(dir: str, deep: bool) -> i32, !!Fail {
+        loc := reg_canon(dir)
+        r := g.registry(loc)
+        g.reg_load(r, false) else { return !!Error(err) }
+        if g.registries.as_slice()[r].format < 2 { return !!Error(fail("$(loc) uses the old single-file index.pl", "convert it with `gwpm registry upgrade $(loc)`")) }
+        mut bad := 0
+        mut n := 0
+        mut versions := 0
+        files := os::list_dir(join(g.registries.as_slice()[r].root, "packages")) else { core::vector::Vector[os::DirEntry]::new(1) else { panic("out of memory") } }
+        mut fnames := strs()
+        for f in files.as_slice() { fnames.push_back(f.name) }
+        core::sort::sort(fnames.as_slice())
+        for fn in fnames.as_slice() {
+            if fn == ".keep" { continue }
+            if extension(fn) != ".pl" || !valid_name(stem(fn)) {
+                report("packages/$(fn): not a valid package file name", "files are named <package>.pl with a lowercase package name")
+                bad += 1
+            }
+        }
+        names := g.reg_names(r) else { return !!Error(err) }
+        for name in names.as_slice() {
+            n += 1
+            g.check_entry(r, name, deep, &versions) else { report(err.msg, err.hint); bad += 1 }
+        }
+        if bad > 0 { eprintln(bad, " problem(s) in ", loc); return 1 }
+        status("Checked", "$(n) package$(if n == 1 then "" else "s"), $(versions) version$(if versions == 1 then "" else "s")$(if deep then " (commits and checksums verified)" else "")")
+        return 0
+    }
+    func check_entry(r: usize, name: str, deep: bool, mut versions: &i32) -> !!Fail {
+        ei := g.reg_find(r, name) else { return !!Error(err) }
+        e := ei else { return }
+        git_url := g.entries.as_slice()[e].git
+        nv := g.entries.as_slice()[e].versions.len()
+        for k in 0..nv {
+            *mut versions = *versions + 1
+            v := g.entries.as_slice()[e].versions.as_slice()[k].clone()
+            for d in v.deps.as_slice() { if d.kind() == "registry" && d.registry.len > 0 { check_url(d.registry, "a dependency's registry") else { return !!Error(err) } } }
+            if !deep { continue }
+            ri := g.repo(git_url) else { return !!Error(err) }
+            g.ensure(ri, false) else { return !!Error(err) }
+            if !g.has_commit(ri, v.rev) { g.ensure(ri, true) else { return !!Error(err) } }
+            if !g.has_commit(ri, v.rev) { return !!Error(fail("$(name) $(v.version.as_str()): $(git_url) has no commit $(v.rev)")) }
+            co := g.checkout(ri, v.rev) else { return !!Error(err) }
+            if co.checksum != v.checksum { return !!Error(fail("$(name) $(v.version.as_str()): checksum $(co.checksum) does not match the entry ($(v.checksum))")) }
+            m := load_manifest(co.dir) else { return !!Error(err) }
+            if m.name != name || !semver::same(&m.version, &v.version) { return !!Error(fail("$(name) $(v.version.as_str()): the commit holds $(m.name) $(m.version.as_str())")) }
+            mut a := strs()
+            mut b := strs()
+            for d in m.deps.as_slice() { if !contains_str(&a, d.name) { a.push_back(d.name) } }
+            for d in v.deps.as_slice() { if !contains_str(&b, d.name) { b.push_back(d.name) } }
+            mut same := a.len() == b.len()
+            for x in a.as_slice() { if !contains_str(&b, x) { same = false } }
+            if !same { return !!Error(fail("$(name) $(v.version.as_str()): the dependencies in the entry differ from its gawin.pl")) }
+        }
+    }
+
+    func cmd_registry_upgrade(dir: str) -> !!Fail {
+        loc := reg_canon(dir)
+        idx := join(loc, "index.pl")
+        if !os::is_file(idx) { return !!Error(fail("$(loc) has no index.pl")) }
+        r := g.registry(loc)
+        g.reg_load(r, false) else { return !!Error(err) }
+        if g.registries.as_slice()[r].format >= 2 { note("$(loc) already uses format 2"); return }
+        make_dirs(join(loc, "packages")) else { return !!Error(err) }
+        mut names := strs()
+        for x in g.registries.as_slice()[r].legacy_names.as_slice() { names.push_back(x) }
+        core::sort::sort(names.as_slice())
+        for name in names.as_slice() {
+            ei := g.reg_find(r, name) else { return !!Error(err) }
+            e := ei else { continue }
+            en := &g.entries.as_slice()[e]
+            mut h := plconf::new_hash()
+            h.set("name", plconf::text(name))
+            h.set("git", plconf::text(en.git))
+            if en.description.len > 0 { h.set("description", plconf::text(en.description)) }
+            write_file(join(join(loc, "packages"), "$(name).pl"),
+                "# packages/$(name).pl - no \"versions\" yet: the tags of the repository are its versions\n$(plconf::statement("package", &h))") else { return !!Error(err) }
+        }
+        write_file(idx, "# index.pl - a Gawin package registry (read by gwpm)\nmy $registry = {\n    \"format\" => 2,\n    \"name\"   => \"registry\",\n};\n") else { return !!Error(err) }
+        status("Upgraded", "$(loc): $(names.len()) package(s) moved to packages/")
+    }
+}
+
+func cmd_registry_init(dir: str, title: str) -> !!Fail {
+    if os::is_file(join(dir, "index.pl")) { return !!Error(fail("$(dir) already holds a registry (index.pl)")) }
+    make_dirs(join(dir, "packages")) else { return !!Error(err) }
+    write_file(join(dir, "index.pl"),
+        "# index.pl - a Gawin package registry (read by gwpm)\n" +
+        "my $registry = {\n" +
+        "    \"format\"      => 2,\n" +
+        "    \"name\"        => $(plconf::quote(title)),\n" +
+        "    \"description\" => \"Gawin packages\",\n" +
+        "};\n") else { return !!Error(err) }
+    write_file(join(join(dir, "packages"), ".keep"), "") else { return !!Error(err) }
+    write_file(join(dir, "README.md"),
+        "# $(title) - a Gawin package registry\n\n" +
+        "Every package has one file, `packages/<name>.pl`, written by `gwpm publish`. It records the package's git URL and,\n" +
+        "for every version, the exact commit, a SHA-256 checksum of its files and its dependencies:\n\n" +
+        "```perl\nmy $package = {\n    \"name\"     => \"mathx\",\n    \"git\"      => \"https://github.com/someone/mathx\",\n    \"versions\" => [\n" +
+        "        { \"version\" => \"1.0.0\", \"rev\" => \"<40 hex digits>\", \"checksum\" => \"sha256-<64 hex digits>\", \"dependencies\" => no },\n    ],\n};\n```\n\n" +
+        "Use it with `GAWIN_REGISTRY=<this repository's URL>` or `\"registry\" => \"<url>\"` in `~/.gawin/config.pl`.\n\n" +
+        "* publish: `gwpm publish --registry <url>` (pushes here, or to a branch `gwpm/<name>-<version>` to merge)\n" +
+        "* yank a version: `gwpm yank <name>@<version>`\n" +
+        "* check every entry (run this in CI on pull requests): `gwpm registry check . --deep`\n") else { return !!Error(err) }
+    gv := exec(["git", "--version"], os::Output::discard)
+    if gv.code == 0 && gv.started && !exists(join(dir, ".git")) {
+        git(["-C", dir, "init", "--quiet"], os::Output::capture_all) else { return !!Error(err) }
+        git(["-C", dir, "add", "-A"], os::Output::capture_all) else { return !!Error(err) }
+        ident := git(["-C", dir, "config", "user.email"]) else { return !!Error(err) }
+        mut c := strs()
+        c.push_back("-C")
+        c.push_back(dir)
+        if ident.out.trim().len == 0 { for x in ["-c", "user.name=gwpm", "-c", "user.email=gwpm@localhost"] { c.push_back(x) } }
+        for x in ["commit", "--quiet", "-m", "new Gawin registry"] { c.push_back(x) }
+        git(c.as_slice(), os::Output::capture_all) else { return !!Error(err) }
+    }
+    status("Created", "registry \"$(title)\" in $(normalize(absolute(dir)))")
+    note("push it to a git host (e.g. github.com/<you>/gawin-registry) and point GAWIN_REGISTRY or config.pl at its URL")
+}

@@ -1,0 +1,11 @@
+// a file that declares `module shop` itself is part of module shop: exposed names are visible, `#` names are not
+module shop
+import "../modules/shop"
+
+func main() {
+    c := Cart { total: 50 }
+    it := Item::secret_new()
+    println(c.total, " ", TAX, " ", it.stock, " ", it.restock(), " ", shop::with_tax(c.total), " ", Tier::gold == Tier::gold)
+    m: Money = double(7 as i64)
+    println(m, " ", it.cost())
+}

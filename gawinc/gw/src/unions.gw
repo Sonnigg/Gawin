@@ -1,0 +1,550 @@
+// Code generation: optionals (?T), error unions (T, !!E), variants, dyn Trait.
+module gawinc
+import core::vector
+
+for *mut c: Compiler => {
+    // the result type of a function: its success type, or the union of it and its errors
+    func ret_type_of(id: usize, s: &Subst, module_name: Text, file: str) -> usize {
+        f := c.ast.fun(id)
+        if f.ret == 0 && f.ret_more.len() == 0 { return c.t_void }
+        mut all: Vector[usize]
+        if f.ret != 0 { all.push_back(f.ret) }
+        for m in f.ret_more { all.push_back(m) }
+        mut ok := c.t_void
+        mut have := false
+        mut soft := true
+        mut errs: Vector[usize]
+        for m in all {
+            t := c.res(m, s, module_name, file)
+            if c.failed { return c.t_void }
+            if c.k(t) == Kind::error {
+                if !c.ast.ty(m).soft { soft = false }
+                mut known := false
+                for e in errs { if e == t { known = true } }
+                if !known { errs.push_back(t) }
+            } else if !have { ok = t; have = true }
+            else { c.fail_in(file, c.ast.ty(m).pos, "a function can have only one success type, found '$(c.show(ok))' and '$(c.show(t))'", "use a variant to return one of several success types"); return c.t_void }
+        }
+        return if errs.len() == 0 then ok else c.union_type(ok, &errs, soft)
+    }
+    func union_type(ok: usize, errs: &Vector[usize], soft: bool) -> usize {
+        mut shown: Text = c.show(ok)
+        for e in errs { shown = if soft then "$(shown), ?void($(c.show(e)))" else "$(shown), $(c.show(e))" }
+        key: Text = "U:$(shown)"
+        k := c.known(key)
+        if k != 0 { return k }
+        mut vi := VarInfo { name: shown, is_err_union: true, soft: soft, words: 1, .. }
+        mut first := Case { name: "ok", .. }
+        if ok != c.t_void { first.payload.push_back(ok) }
+        vi.cases.push_back(first)
+        for e in errs { mut x := Case { name: "err", is_err: true, .. }; x.payload.push_back(c.y(e).elem); vi.cases.push_back(x) }
+        return c.add_ty(key, Ty { kind: Kind::union_of, name: shown, shown: shown, info: c.var_infos.push(vi), .. })
+    }
+
+    // ---- optionals
+    func opt_wrap(v: Val, t: usize) -> Val {
+        a := c.new_tmp()
+        b := c.new_tmp()
+        c.emit("$(a) = insertvalue $(c.ll(t)) undef, i1 true, 0")
+        c.emit("$(b) = insertvalue $(c.ll(t)) $(a), $(c.ll(c.y(t).elem)) $(v.v), 1")
+        return val(b, t)
+    }
+    func opt_has(o: Val) -> Text { return c.extract(o, 0) }
+    func opt_val(o: Val) -> Val { return val(c.extract(o, 1), c.y(o.t).elem) }
+
+    // ---- tagged unions
+    func case_struct(t: usize, i: usize) -> Text {
+        mut s: Text = "{ "
+        p := &c.vi(t).cases.as_slice()[i].payload
+        for k, x in p { s = "$(s)$(if k > 0 then ", " else "")$(c.ll(x))" }
+        return "$(s)$(if p.len() == 0 then "i8 }" else " }")"
+    }
+    func make_case(t: usize, i: usize, vals: []Val, pos: u32) -> Val {
+        c.ensure_var(t)
+        if c.failed { return val("undef", c.t_never) }
+        cs := &c.vi(t).cases.as_slice()[i]
+        if vals.len != cs.payload.len() { return c.bad_val(pos, "'$(cs.name)' expects $(cs.payload.len()) value(s), found $(vals.len)") }
+        l := c.ll(t)
+        a := c.alloca_(t, "u")
+        c.emit("store $(l) zeroinitializer, ptr $(a)")
+        c.emit("store i32 $(i), ptr $(a)")
+        if vals.len > 0 {
+            pp := c.payload_ptr(t, a)
+            st := c.case_struct(t, i)
+            for k in 0..vals.len {
+                want := cs.payload.as_slice()[k]
+                v := c.conv(vals[k], want, pos)
+                fp := c.new_tmp()
+                c.emit("$(fp) = getelementptr inbounds $(st), ptr $(pp), i32 0, i32 $(k)")
+                c.emit("store $(c.ll(want)) $(v.v), ptr $(fp)")
+            }
+        }
+        r := c.new_tmp()
+        c.emit("$(r) = load $(l), ptr $(a)")
+        return val(r, t)
+    }
+    func empty_case(t: usize, pos: u32) -> Val { nothing: Vector[Val]; return c.make_case(t, 0, nothing.as_slice(), pos) }
+    func tag_of(u: Val) -> Text { return c.extract(u, 0) }
+    // the address of the payload of a union value that lives in memory at `addr`
+    func payload_ptr(t: usize, addr: Text) -> Text { return c.gep2(t, addr, 1) }
+    func payload_addr(t: usize, i: usize, pp: Text, k: usize) -> Text {
+        fp := c.new_tmp()
+        c.emit("$(fp) = getelementptr inbounds $(c.case_struct(t, i)), ptr $(pp), i32 0, i32 $(k)")
+        return fp
+    }
+    func payload_at(t: usize, i: usize, pp: Text, k: usize) -> Val {
+        fp := c.payload_addr(t, i, pp, k)
+        r := c.new_tmp()
+        pt := c.vi(t).cases.as_slice()[i].payload.as_slice()[k]
+        c.emit("$(r) = load $(c.ll(pt)), ptr $(fp)")
+        return val(r, pt)
+    }
+    func tag_is(tag: Text, i: usize) -> Text { r := c.new_tmp(); c.emit("$(r) = icmp eq i32 $(tag), $(i)"); return r }
+
+    // conversions with ?T, none and error unions; none when it is not about them
+    func conv_ext(v: Val, want: usize, pos: u32) -> ?Val {
+        y := c.y(v.t)
+        w := c.y(want)
+        if y.kind == Kind::nothing {
+            if w.kind == Kind::opt { return val("zeroinitializer", want) }
+            if c.is_err_union(want) {                          // `return none` from `-> ?T, !!E`: the success case holding an empty optional
+                p := &c.vi(want).cases.as_slice()[0].payload
+                if p.len() == 1 && c.k(p.as_slice()[0]) == Kind::opt { return c.make_case(want, 0, [val("zeroinitializer", p.as_slice()[0])], pos) }
+            }
+            return c.bad_val(pos, "'none' can only be used where an optional type is expected, found '$(w.shown)'", "declare the target as optional: ?$(w.shown)")
+        }
+        if w.kind == Kind::slice && y.kind == Kind::array && y.elem == w.elem {          // [N]T -> []T (a view of the array)
+            a := if v.addr.len > 0 then v.addr else c.spill(v)
+            s1 := c.new_tmp()
+            s2 := c.new_tmp()
+            c.emit("$(s1) = insertvalue $(c.ll(want)) undef, ptr $(a), 0")
+            c.emit("$(s2) = insertvalue $(c.ll(want)) $(s1), $(c.p()) $(y.n), 1")
+            return val(s2, want)
+        }
+        if w.kind == Kind::opt && y.kind != Kind::opt { x := c.conv(v, w.elem, pos); return c.opt_wrap(x, want) }
+        if want == c.t_bool && y.kind == Kind::opt { return val(c.opt_has(v), c.t_bool) }
+        if c.is_err_union(v.t) && !c.is_err_union(want) {
+            c.ensure_var(v.t)
+            if !c.vi(v.t).soft {
+                return c.bad_val(pos, "this call can fail ('$(y.shown)') and the error is not handled",
+                    "handle it with `else { ... }` (the error is available as `err`), `match` on it, or return it with `else { return !!Error(err) }`")
+            }
+            return c.conv(c.unwrap_soft(v, pos), want, pos)
+        }
+        if !c.is_err_union(want) { return none }
+        c.ensure_var(want)
+        cases := c.vi(want).cases.as_slice()
+        if y.kind == Kind::error {
+            for i in 1..cases.len { if cases[i].payload.as_slice()[0] == y.elem { return c.make_case(want, i, [val(v.v, y.elem)], pos) } }
+            mut have := ""
+            for i in 1..cases.len { have = "$(have)$(if i > 1 then ", " else "")!!$(c.show(cases[i].payload.as_slice()[0]))" }
+            return c.bad_val(pos, "error type '$(y.shown)' is not one of the errors this function can return", "the declared error types are: $(have)")
+        }
+        if cases[0].payload.len() == 0 {
+            if v.t == c.t_void { return c.empty_case(want, pos) }
+            return c.bad_val(pos, "this function only returns errors, but a value of type '$(y.shown)' was returned")
+        }
+        ok := cases[0].payload.as_slice()[0]
+        if v.t == c.t_void { return c.bad_val(pos, "missing return value of type '$(c.show(ok))'") }
+        x := c.conv(v, ok, pos)
+        return c.make_case(want, 0, [x], pos)
+    }
+    // !!Error(x)  and  !!Variant::Case(...)
+    func error_value(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        op := c.e(e.a)
+        mut ctor := false
+        if op.kind == ExprKind::call && c.ekind(op.a) == ExprKind::ident { n := c.e(op.a).s; ctor = n == "Error" || (n.ends_with("::Error") && n.contains("errors")) }
+        if !ctor { return c.expr(e.a, hint) }
+        if op.args.len() != 1 { return c.bad_val(e.pos, "'!!Error(...)' takes exactly one value: the error payload") }
+        mut ph: usize = 0
+        if hint != 0 && c.k(hint) == Kind::error { ph = c.y(hint).elem }
+        else if hint != 0 && c.is_err_union(hint) { c.ensure_var(hint); if c.vi(hint).cases.len() == 2 { ph = c.vi(hint).cases.as_slice()[1].payload.as_slice()[0] } }
+        x := op.args.as_slice()[0]
+        p := c.expr(x, ph)
+        if c.failed { return p }
+        if p.t == c.t_void || p.t == c.t_never { return c.bad_val(e.pos, "an error needs a payload value") }
+        c.consume(x, p)                                        // the error owns its payload: `return !!Error(err)` passes an error on
+        return val(p.v, c.err_of(p.t))
+    }
+
+    // `expr else handler`
+    func else_handler(i: usize, want: usize, name: Text, bind_t: usize, bound: Val, fresh_src: bool) -> Val {
+        e := c.e(i)
+        snap := c.move_states()                                // a handler that leaves (return, break, ...) moves nothing for the code after it
+        c.push_scope()
+        tm := c.temp_drops.len()
+        if name.len > 0 && bind_t != 0 {
+            l := c.decl_local(name, bind_t, false, e.pos)
+            c.store(bound, c.loc(l).addr)
+            if fresh_src { c.make_owned(l) }                   // the error of a fresh value is released with `err`
+        }
+        mut hv := if c.ekind(e.b) == ExprKind::block then c.block_value(c.e(e.b).block, want) else c.expr(e.b, want)
+        if !c.f().terminated && !c.failed && hv.t != c.t_never && hv.t != c.t_void && want != 0 && want != c.t_void {
+            hv = c.conv(hv, want, e.pos)
+            if !c.branch_fresh(e.b, 0) { if c.is_counted(hv.t) { c.retain_value(hv) } else if c.has_drop(hv.t) { c.consume(e.b, hv) } }      // owned, like every branch result
+        }
+        c.flush_temps_from(tm)
+        c.pop_scope()
+        if c.f().terminated && !c.f().jumped { c.restore_moves(&snap) }
+        else { c.leave_branch(&snap); after := c.move_states(); c.restore_moves(&snap); c.merge_moves(&after) }
+        return hv
+    }
+    func else_expr(i: usize) -> Val {
+        e := c.e(i)
+        sv := c.expr(e.a)
+        if c.failed { return sv }
+        snap := c.move_states()
+        ok := c.new_lbl("elok")
+        bad := c.new_lbl("elerr")
+        end := c.new_lbl("elend")
+        mut slot := Slot { .. }
+        mut fresh_src := c.fresh(e.a)                          // f() else ...: the value (and the error) belong to this expression
+        if !fresh_src && c.ekind(e.a) == ExprKind::ident && c.has_drop(sv.t) && !c.is_counted(sv.t) { c.consume(e.a, sv); fresh_src = true }        // `o else ...` moves o
+        k := c.k(sv.t)
+        nothing := Val { .. }
+        if k == Kind::pointer || k == Kind::opt {              // raw pointers: null is the failure case
+            mut has: Text = ""
+            if k == Kind::pointer { has = c.new_tmp(); c.emit("$(has) = icmp ne ptr $(sv.v), null") } else { has = c.opt_has(sv) }
+            c.br_if(has, ok, bad)
+            c.label(ok)
+            x := if k == Kind::opt then c.opt_val(sv) else sv
+            c.slot_store_owned(&slot, x, e.pos, fresh_src, 0)
+            c.br(end)
+            c.label(bad)
+            hv := c.else_handler(i, x.t, "", 0, nothing, fresh_src)
+            if c.f().terminated { c.restore_views(&snap) } else { c.merge_views(&snap) }
+            c.else_done(&slot, hv, end, e.pos)
+            c.label(end)
+            return c.slot_load(&slot)
+        }
+        if !c.is_err_union(sv.t) {
+            return c.bad_val(e.pos, "'else' handlers need an optional (?T) or a fallible value (T, !!E), found '$(c.show(sv.t))'", "only values that can be none or an error can be followed by `else`")
+        }
+        c.ensure_var(sv.t)
+        cases := c.vi(sv.t).cases.as_slice()
+        is_ok := c.tag_is(c.tag_of(sv), 0)
+        a := c.spill(sv)
+        c.br_if(is_ok, ok, bad)
+        c.label(ok)
+        if cases[0].payload.len() > 0 { pp := c.payload_ptr(sv.t, a); x := c.payload_at(sv.t, 0, pp, 0); c.slot_store_owned(&slot, x, e.pos, fresh_src, 0) }
+        c.br(end)
+        c.label(bad)
+        ok_t := if cases[0].payload.len() == 0 then c.t_void else cases[0].payload.as_slice()[0]
+        mut bv := Val { .. }
+        if cases.len == 2 { pp := c.payload_ptr(sv.t, a); bv = c.payload_at(sv.t, 1, pp, 0) }
+        mut hv := c.else_handler(i, if ok_t == c.t_void then 0 else ok_t, if cases.len == 2 then e.s else "", bv.t, bv, fresh_src)
+        if c.f().terminated { c.restore_views(&snap) } else { c.merge_views(&snap) }
+        if ok_t == c.t_void { hv = val("", c.t_void) } else if !c.f().terminated && hv.t != c.t_never { hv = c.conv(hv, ok_t, e.pos) }
+        c.else_done(&slot, hv, end, e.pos)
+        c.label(end)
+        return c.slot_load(&slot)
+    }
+    func else_done(slot: &Slot, hv: Val, end: Text, pos: u32) {
+        f := c.f()
+        if !f.terminated && hv.t != c.t_never { c.slot_store_owned(slot, hv, pos, true, 0) }
+        if !f.terminated { c.br(end) }
+        *mut f.terminated = false
+    }
+
+    // Type::Case(args), or a bare Case(...) where a variant is wanted; none when the name is no variant's
+    func variant_ctor(callee: usize, args: &Vector[usize], hint: usize, pos: u32) -> ?Val {
+        e := c.e(callee)
+        if e.kind != ExprKind::ident { return none }
+        mut t: usize = 0
+        mut name: Text = e.s
+        if e.path.len() >= 2 {
+            all := join_path(&e.path)
+            name = last_name(all)
+            id := c.look_up(&c.variants, all_but_last(all))
+            if id == 0 { return none }
+            d := c.ast.variants.at(id)
+            c.check_type_visible("variant", d.name, d.is_pub, d.module_name, d.file, c.vm(), c.vf(), pos) else { c.raise(err) }
+            mut targs: Vector[usize]
+            if e.ty != 0 { t = c.rt(e.ty) }
+            else if hint != 0 && c.k(hint) == Kind::union_of && c.vi(hint).decl == id { t = hint }
+            else {                                             // each generic is the type of the first value that has it directly
+                for g in d.generics {
+                    mut found: usize = 0
+                    for vc in d.cases {
+                        if vc.name != name { continue }
+                        for k, p in vc.payload {
+                            if k >= args.len() || found != 0 { break }
+                            x := c.ast.ty(p)
+                            if x.kind == TypeKind::named && x.args.len() == 0 && x.name == g.name { found = c.guess_type(args.as_slice()[k]) }
+                        }
+                    }
+                    if found == 0 { return c.bad_val(pos, "cannot infer type argument '$(g.name)' of '$(last_name(all_but_last(all)))'", "write the type explicitly: $(last_name(all_but_last(all)))[...]::$(name)(...)") }
+                    targs.push_back(found)
+                }
+                t = c.variant_inst(id, &targs, pos, c.cur_file) else { c.raise(err); 0 }
+            }
+        } else {
+            if hint == 0 || c.k(hint) != Kind::union_of || c.is_err_union(hint) { return none }
+            c.ensure_var(hint)
+            mut has := false
+            for x in c.vi(hint).cases { if x.name == name { has = true } }
+            if !has { return none }
+            t = hint
+        }
+        c.ensure_var(t)
+        if c.failed { return val("undef", c.t_never) }
+        mut at: usize = 0
+        cases := c.vi(t).cases.as_slice()
+        for at < cases.len && cases[at].name != name { at += 1 }
+        if at == cases.len {
+            mut names: Vector[Text]
+            for x in c.vi(t).cases { names.push_back(x.name) }
+            return c.bad_val(pos, "variant '$(c.show(t))' has no case '$(name)'", did_you_mean(name, &names))
+        }
+        if c.rec.on && c.vi(t).decl != 0 {
+            d := c.ast.variants.at(c.vi(t).decl)
+            if e.path.len() >= 2 { c.rec_ref(c.cur_file, e.pos, d.name, rec_key("v", d.file, d.pos, d.name), t) }
+            c.rec_member("v", d.file, d.pos, d.name, name, e.pos, t)
+        }
+        mut vals: Vector[Val]
+        for k, a in args { v := c.expr(a, if k < cases[at].payload.len() then cases[at].payload.as_slice()[k] else 0); c.consume(a, v); vals.push_back(v) }
+        return c.make_case(t, at, vals.as_slice(), pos)
+    }
+    func guess_type(i: usize) -> usize {
+        t := c.peek_type(i)
+        if t != 0 { return t }
+        k := c.ekind(i)
+        if k == ExprKind::int { return c.t_i32 }
+        if k == ExprKind::float { return c.t_f64 }
+        if k == ExprKind::text || k == ExprKind::interp { return c.t_str }
+        if k == ExprKind::boolean { return c.t_bool }
+        c.fail(c.epos(i), "cannot infer the type of this value", "add a type annotation")
+        return c.t_i32
+    }
+
+    // the methods of every ?T and `T, !!E`
+    func ext_method(t: usize, v: Val, name: Text, args: &Vector[usize], pos: u32) -> ?Val {
+        if c.k(t) == Kind::opt {
+            el := c.y(t).elem
+            if name == "is_none" || name == "not_none" || name == "is_some" { h := c.opt_has(v); return if name == "is_none" then c.not_(h) else val(h, c.t_bool) }
+            if name == "unwrap" {
+                h := c.opt_has(v)
+                ok := c.new_lbl("uwok")
+                bad := c.new_lbl("uwbad")
+                c.br_if(h, ok, bad)
+                c.label(bad)
+                c.panic_here("called unwrap() on a none value", pos)
+                c.label(ok)
+                return c.opt_val(v)
+            }
+            if name == "unwrap_or" && args.len() == 1 {
+                h := c.opt_has(v)
+                x := c.opt_val(v)
+                d := c.expr_as(args.as_slice()[0], el, pos)
+                r := c.new_tmp()
+                c.emit("$(r) = select i1 $(h), $(c.ll(el)) $(x.v), $(c.ll(el)) $(d.v)")
+                return val(r, el)
+            }
+            if name == "unpack" && args.len() == 0 {            // T, !!str
+                mut errs: Vector[usize]
+                errs.push_back(c.err_of(c.t_str))
+                u := c.union_type(el, &errs, false)
+                h := c.opt_has(v)
+                ok := c.new_lbl("upok")
+                bad := c.new_lbl("upbad")
+                end := c.new_lbl("upend")
+                mut slot := Slot { .. }
+                c.br_if(h, ok, bad)
+                c.label(ok)
+                x := c.opt_val(v)
+                c.slot_store(&slot, c.make_case(u, 0, [x], pos), pos)
+                c.br(end)
+                c.label(bad)
+                msg := c.str_lit("Unpacking is impossible! Value is none.")
+                c.slot_store(&slot, c.make_case(u, 1, [msg], pos), pos)
+                c.br(end)
+                c.label(end)
+                return c.slot_load(&slot)
+            }
+        }
+        if c.is_err_union(t) && (name == "is_ok" || name == "is_error") { z := c.tag_is(c.tag_of(v), 0); return if name == "is_error" then c.not_(z) else val(z, c.t_bool) }
+        return none
+    }
+    // a soft (`?void(!!E)`) error that was not handled: panic with the error, otherwise the success value
+    func unwrap_soft(v: Val, pos: u32) -> Val {
+        c.ensure_var(v.t)
+        if c.failed { return v }
+        cases := c.vi(v.t).cases.as_slice()
+        a := c.spill(v)
+        is_ok := c.tag_is(c.tag_of(v), 0)
+        ok := c.new_lbl("sfok")
+        bad := c.new_lbl("sfbad")
+        c.br_if(is_ok, ok, bad)
+        c.label(bad)
+        mut msg := c.str_lit8("unhandled error")
+        if cases.len >= 2 && cases[1].payload.len() > 0 && c.k(cases[1].payload.as_slice()[0]) == Kind::text {
+            pp := c.payload_ptr(v.t, a)
+            x := c.payload_at(v.t, 1, pp, 0)
+            head := c.str_lit8("unhandled error: ")
+            msg = c.call_rt("concat", [head, c.narrow(x, pos)], pos)
+        }
+        c.call_rt("panic", [msg, c.mk_int(pos_line(pos) as i64, c.t_i32)], pos)
+        c.emit("unreachable")
+        c.label(ok)
+        if cases[0].payload.len() == 0 { return val("", c.t_void) }
+        pp := c.payload_ptr(v.t, a)
+        return c.payload_at(v.t, 0, pp, 0)
+    }
+
+    // ---- dyn Trait: { ptr value, ptr vtable }. The value lives on the heap. The vtable of (type, trait) is a constant array
+    // [ drop (or null), method 1, method 2, ... ]; every method takes the value's address first
+    func other_function(keep_module: bool) -> OtherFn {        // compile a small function in between
+        o := OtherFn { cur: c.cur, module_name: c.cur_module, file: c.cur_file }
+        c.cur = c.fns.push(FnState { .. })
+        if !keep_module { c.cur_module = ""; c.cur_file = "" }
+        return o
+    }
+    func back_to(o: OtherFn) { c.cur = o.cur; c.cur_module = o.module_name; c.cur_file = o.file }
+    func dyn_vtable(t: usize, dt: usize, pos: u32) -> Text {
+        tr := c.ast.traits.at(c.y(dt).decl)
+        key: Text = "$(c.show(t))|$(tr.module_name)::$(tr.name)"
+        known := c.dyn_vtables.get(key)
+        if known { return *known }
+        why := c.lacks(t, c.y(dt).decl, true) else { c.raise(err); return "" }
+        if why.len > 0 { c.fail(pos, "'$(c.show(t))' cannot be used as 'dyn $(c.y(dt).name)': $(why)", "give $(c.show(t)) the functions of $(tr.name)"); return "" }
+        base: Text = "gw.dyn.$(c.dyn_count).$(tr.name)"
+        c.dyn_count += 1
+        vt := sym("$(base).vtable")
+        c.dyn_vtables.insert(key, vt)
+        mut init: Text = "ptr $(if c.has_drop(t) then c.dyn_drop_thunk(t, base) else "null")"
+        for i, m in tr.methods {
+            mut ms := Subst { .. }
+            f := c.method(t, c.ast.fun(m).name, false, &ms)
+            if f == 0 { c.fail(pos, "'$(c.show(t))' has no method '$(c.ast.fun(m).name)'"); return "" }
+            init = "$(init), ptr $(c.dyn_method_slot(t, f, &ms, "$(base).m$(i)"))"
+        }
+        c.globals_out.add("$(vt) = internal unnamed_addr constant [$(tr.methods.len() + 1) x ptr] [$(init)]\n")
+        return vt
+    }
+    func thunk_body() { c.thunks_out.add_buf(&c.f().allocas); c.thunks_out.add_buf(&c.f().body); c.thunks_out.add("}\n") }
+    // a function `void (ptr)` that drops the value at its argument
+    func dyn_drop_thunk(t: usize, base: Text) -> Text {
+        th := sym("$(base).drop")
+        o := c.other_function(true)
+        c.push_scope()
+        c.call_drop(t, "%p0", 0)
+        c.term("ret void")
+        c.thunks_out.add("define internal void $(th)(ptr %p0) #1 {\nentry:\n")
+        c.thunk_body()
+        c.back_to(o)
+        return th
+    }
+    // the vtable entry of a method: the method itself when it takes its receiver by address (structs), else a wrapper that
+    // loads the value first
+    func dyn_method_slot(t: usize, id: usize, ms: &Subst, name: Text) -> Text {
+        s := c.request_instance(id, ms, t, &Consts { .. })
+        if c.k(t) == Kind::record { return sym(s) }
+        f := c.ast.fun(id)
+        ret := c.ret_type_of(id, ms, f.module_name, f.file)
+        mut pts: Vector[usize]
+        for p in f.params { pts.push_back(c.res(p.ty, ms, f.module_name, f.file)) }
+        th := sym(name)
+        o := c.other_function(false)
+        self_ := c.load_at("%self", t)
+        mut sig: Text = "ptr %self"
+        mut args: Text = "$(c.ll(t)) $(self_.v)"
+        for i, p in pts { l := c.ll(p); sig = "$(sig), $(l) %a$(i)"; args = "$(args), $(l) %a$(i)" }
+        cc := c.cc_name(f.cc)
+        no_value := ret == c.t_void || ret == c.t_never
+        l := c.ll(ret)
+        if no_value { c.emit("call $(cc)void $(sym(s))($(args))"); c.term("ret void") }
+        else { r := c.new_tmp(); c.emit("$(r) = call $(cc)$(l) $(sym(s))($(args))"); c.term("ret $(l) $(r)") }
+        c.thunks_out.add("define internal $(l) $(th)($(sig)) #1 {\nentry:\n")
+        c.thunk_body()
+        c.back_to(o)
+        return th
+    }
+    // box a value: it moves into the box
+    func to_dyn(v: Val, dt: usize, pos: u32) -> Val {
+        k := c.k(v.t)
+        name := c.y(dt).name
+        if k == Kind::reference || k == Kind::pointer {
+            return c.bad_val(pos, "a 'dyn $(name)' owns its value; '$(c.show(v.t))' is a reference", "pass the value itself (it moves into the dyn), or a .clone() of it")
+        }
+        if k == Kind::nothing || k == Kind::unit || k == Kind::never { return c.bad_val(pos, "'$(c.show(v.t))' cannot be used as 'dyn $(name)'") }
+        vt := c.dyn_vtable(v.t, dt, pos)
+        p := c.call_rt("malloc_grt", [c.mk_int(larger(c.lay(v.t).size, 1), c.t_usize)], pos)
+        c.store(v, p.v)
+        a := c.new_tmp()
+        b := c.new_tmp()
+        c.emit("$(a) = insertvalue { ptr, ptr } undef, ptr $(p.v), 0")
+        c.emit("$(b) = insertvalue { ptr, ptr } $(a), ptr $(vt), 1")
+        c.dyn_sources.insert(b, v.t)
+        return val(b, dt)
+    }
+    // drop the dyn value stored at addr: the value's drop (through the vtable), then the box
+    func dyn_drop(addr: Text, pos: u32) {
+        d := c.new_tmp()
+        dp := c.new_tmp()
+        vp := c.new_tmp()
+        vt := c.new_tmp()
+        has := c.new_tmp()
+        c.emit("$(dp) = getelementptr inbounds { ptr, ptr }, ptr $(addr), i32 0, i32 0")
+        c.emit("$(d) = load ptr, ptr $(dp)")
+        c.emit("$(vp) = getelementptr inbounds { ptr, ptr }, ptr $(addr), i32 0, i32 1")
+        c.emit("$(vt) = load ptr, ptr $(vp)")
+        c.emit("$(has) = icmp ne ptr $(d), null")
+        yes := c.new_lbl("ddyn")
+        no := c.new_lbl("ddynend")
+        yes2 := c.new_lbl("ddynv")
+        no2 := c.new_lbl("ddynfree")
+        c.br_if(has, yes, no)
+        c.label(yes)
+        df := c.new_tmp()
+        has_df := c.new_tmp()
+        c.emit("$(df) = load ptr, ptr $(vt)")
+        c.emit("$(has_df) = icmp ne ptr $(df), null")
+        c.br_if(has_df, yes2, no2)
+        c.label(yes2)
+        c.emit("call void $(df)(ptr $(d))")
+        c.br(no2)
+        c.label(no2)
+        c.call_rt("free_grt", [val(d, c.ptr_to(c.t_void))], pos)
+        c.emit("store ptr null, ptr $(dp)")
+        c.br(no)
+        c.label(no)
+    }
+    // d.method(args) on a dyn value: through its vtable
+    func dyn_call(dt: usize, dv: Val, name: Text, args: &Vector[usize], names: &Vector[Text], pos: u32) -> Val {
+        tr := c.ast.traits.at(c.y(dt).decl)
+        shown := c.y(dt).name
+        mut at := tr.methods.len()
+        mut all: Vector[Text]
+        for i, m in tr.methods { n := c.ast.fun(m).name; all.push_back(n); if n == name { at = i } }
+        if at == tr.methods.len() { return c.bad_val(pos, "'dyn $(shown)' has no method '$(name)'", did_you_mean(name, &all)) }
+        id := tr.methods.as_slice()[at]
+        rf := c.ast.fun(id)
+        for n in names { if n.len > 0 { return c.bad_val(pos, "a call through 'dyn $(shown)' cannot name its arguments") } }
+        if args.len() != rf.params.len() { return c.bad_val(pos, "'$(name)' of $(tr.name) takes $(rf.params.len()) argument(s), but $(args.len()) were given", "$(c.signature_text(rf))") }
+        nothing := Subst { .. }
+        ret := c.ret_type_of(id, &nothing, tr.module_name, tr.file)
+        d := c.new_tmp()
+        vt := c.new_tmp()
+        slot := c.new_tmp()
+        fp := c.new_tmp()
+        c.emit("$(d) = extractvalue { ptr, ptr } $(dv.v), 0")
+        c.emit("$(vt) = extractvalue { ptr, ptr } $(dv.v), 1")
+        c.emit("$(slot) = getelementptr inbounds ptr, ptr $(vt), i32 $(at + 1)")
+        c.emit("$(fp) = load ptr, ptr $(slot)")
+        mut a: Text = "ptr $(d)"
+        for i, x in args {
+            pt := c.plain(rf.params.as_slice()[i].ty, tr.module_name, tr.file)
+            v := c.expr_as(x, pt, c.epos(x))
+            c.consume(x, v)
+            if !c.failed && c.k(pt) == Kind::reference { fixed := c.fixed_of(v); if fixed.len > 0 { same := c.functions_named(name, false); if c.arg_writes(&same, i, "") { c.fixed_arg(fixed, name, c.epos(x)) } } }
+            a = "$(a), $(c.ll(pt)) $(v.v)"
+        }
+        if ret == c.t_void { c.emit("call void $(fp)($(a))"); return val("", c.t_void) }
+        if ret == c.t_never { c.emit("call void $(fp)($(a))"); c.term("unreachable"); return val("undef", c.t_never) }
+        r := c.new_tmp()
+        c.emit("$(r) = call $(c.ll(ret)) $(fp)($(a))")
+        return val(r, ret)
+    }
+}
+struct OtherFn { cur: usize  module_name: Text  file: str }

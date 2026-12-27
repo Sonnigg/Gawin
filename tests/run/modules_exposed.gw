@@ -1,0 +1,25 @@
+// `import shop` brings the whole module (shop.gw and shop_extra.gw); only `pub` names are usable here,
+// while the module's own files use each other's exposed names (see shop_extra.gw)
+import "../modules/shop"
+
+func show[type T: shop::Labeled](v: T) -> str { return "[$(v.label())]" }   // a pub trait as a bound
+
+func main() {
+    a := shop::Item::new("apple", 3)
+    println(a.label(), " | ", a.name, " ", a.price, " | code ", a.code())
+    println("with tax: ", shop::with_tax(100))
+    println("uses all exposed names: ", shop::uses_all())
+    b := shop::sell(a)
+    println("stock ", shop::stock_of(a), " -> ", shop::stock_of(b), ", sold ", shop::sold_count())
+    items: [2]shop::Item := [a, shop::Item::new("pear", 5)]
+    p: shop::Price = shop::total(items)
+    println("total ", p, " ", shop::SHOP_NAME)
+    s := shop::Size::large
+    println(if s == shop::Size::large then "large" else "small", " ", show(a))
+    pick := shop::Pick::One(a)
+    match pick {
+        One(it) then println("picked ", it.name)
+        Nothing then println("nothing")
+    }
+    const if shop::Item: shop::Labeled { println("Item is Labeled") }
+}

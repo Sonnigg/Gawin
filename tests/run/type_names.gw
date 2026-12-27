@@ -1,0 +1,27 @@
+// $(T): the name of a type as text, inside a string and on its own
+import core::vector
+struct Point { x: i32 }
+struct Pair[type A, type B] { a: A  b: B }
+enum Color { red, green }
+type Id = i32
+const LIMIT := 7
+const NAME := $(i32)
+func name_of[type T](_x: T) -> str { return $(T) }
+func sized[const n: i32]() { println("n is $(n)") }
+func show[type T](_x: T) { println("$(T), a list: $(core::vector::Vector[T]) $(?T) $([]T) $(&T)") }
+func kind[type T]() -> str { return const if $(T) == "i32" then "the one" else "not i32 but $(T)" }
+func all[type... Ts](_v: Ts...) { const for idx := 0; type T in Ts { print(idx, " ", $(T), "; ") }; println() }
+func main() {
+    println($(i32), " ", $(Point), " ", $(Pair[i32, str]), " ", $(ptr[u8]), " ", $([]u8), " ", $([4]f64), " ", $(?bool))
+    println("$(Color) $(Id) $(core::vector::Vector[Pair[Point, bool]]) $(func(i32) -> bool) $(void) $(char)")
+    println(NAME, " ", name_of(1.5), " ", name_of("x"), " ", name_of(Point { x: 1 }))
+    show[u8](1)
+    sized[3]()
+    all(1, "a", Point { x: 1 })
+    println(kind[i32](), ", ", kind[Point]())
+    p := Point { x: 5 }
+    println("$(typeof(p)) $(typeof(p.x)) ", $(typeof(p)))
+    println($(p), " ", $(p.x + 1), " ", $(LIMIT), " ", $([1, 2]), " ", $("in" + "side"), " $(Color::green)")      // a value: the same as "$(x)"
+    s: str = $(Point) + "!"
+    println(s, " ", s.len, " \$(Point)")
+}

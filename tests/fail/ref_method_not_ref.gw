@@ -1,0 +1,4 @@
+// error: 'bump' changes its value, which it may not do through a reference
+struct P { x: i32 }
+for mut p: P => { func bump() { p.x += 1 } }
+func main() { mut p := P { x: 0 }; r := &p; r.bump() }

@@ -1,0 +1,9 @@
+// error: use of moved value 's'
+for Shape => { func area() -> f64 }
+struct C { pub: r: f64 }
+for c: C => { func area() -> f64 { return c.r } }
+func main() {
+    s: dyn Shape = C { r: 1.0 }
+    t := s
+    println(s.area(), t.area())
+}

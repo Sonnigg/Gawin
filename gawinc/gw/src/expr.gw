@@ -1,0 +1,1337 @@
+// Code generation: expressions - literals, names, text, operators, places, struct and array literals.
+module gawinc
+import core::vector
+
+struct Slot {                   // where branches leave their value
+    addr: Text
+    t: usize
+    view: usize
+}
+struct VisState { module_name: Text  file: str }
+
+for *mut c: Compiler => {
+    func e(i: usize) -> &Expr { return c.ast.ex(i) }
+    func ekind(i: usize) -> ExprKind { return c.ast.ex(i).kind }
+    func epos(i: usize) -> u32 { return c.ast.ex(i).pos }
+    // a value of type t from an expression
+    func expr_as(i: usize, t: usize, pos: u32) -> Val { return c.conv(c.expr(i, t), t, pos) }
+    func is_name(i: usize) -> bool { e := c.e(i); return e.kind == ExprKind::ident && e.path.len() <= 1 }
+
+    func is_literal_like(i: usize) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        if e.kind == ExprKind::int || e.kind == ExprKind::char || e.kind == ExprKind::float { return true }
+        if e.kind == ExprKind::unary && (e.s == "-" || e.s == "~") { return c.is_literal_like(e.a) }
+        if e.kind == ExprKind::binary && !is_comparison(e.s) && e.s != "&&" && e.s != "||" { return c.is_literal_like(e.a) && c.is_literal_like(e.b) }
+        return false
+    }
+    // `x.(name)`: a field whose name is a compile-time string becomes a plain `x.name` for this round
+    func fixed_field(i: usize) -> usize {
+        e := c.e(i)
+        mut name := c.ct_string(e.field_name, c.cur_file) else { c.raise(err); return i }
+        if name.starts_with(".") { name = cut(name, 1, name.len) }
+        if name.len == 0 { c.fail(e.pos, "the field name in `x.( ... )` is empty") }
+        return c.ast.add_expr(Expr { kind: ExprKind::field, pos: e.pos, s: name, a: e.a, .. })
+    }
+    // what a literal inside an optional or a fallible value should become
+    func inner_hint(t: usize) -> usize {
+        mut r := t
+        for r != 0 && (c.k(r) == Kind::opt || c.is_err_union(r)) {
+            if c.k(r) == Kind::opt { r = c.y(r).elem; continue }
+            c.ensure_var(r)
+            p := &c.vi(r).cases.as_slice()[0].payload
+            if p.len() == 0 { return 0 }
+            r = p.as_slice()[0]
+        }
+        return r
+    }
+    // does the value of an expression come from `!!Error(..)` on some branch?
+    func gives_error(i: usize) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        match e.kind {
+            .unary then return e.s == "!!"
+            .if_else then return c.gives_error(e.b) || c.gives_error(e.c)
+            .else_handler then return c.gives_error(e.b)
+            .block then return c.gives_error(c.block_last(e.block))
+            .match_on then { for a in e.arms { if c.gives_error(a.body) || c.gives_error(c.block_last(a.block)) { return true } }; return false }
+            default then return false
+        }
+    }
+
+    func expr(i: usize, wanted: usize = 0) -> Val {
+        if c.f().stopped { mut d := diag(c.cur_file, c.epos(i), ""); d.silent = true; c.raise(d); return val("undef", c.t_never) }
+        v := c.expr_value(i, wanted)
+        if c.any_guarded { c.check_guarded_type(v.t, c.epos(i)) }
+        return v
+    }
+    func expr_value(i: usize, wanted: usize) -> Val {
+        look := c.borrowing
+        c.borrowing = false
+        if c.failed || i == 0 { return val("undef", c.t_never) }
+        e := c.e(i)
+        mut hint := wanted
+        k := e.kind
+        if k == ExprKind::field && e.field_name != 0 { return c.expr(c.fixed_field(i), hint) }
+        if k == ExprKind::field && e.s == "__name" && e.a != 0 {
+            return c.expr(c.ast.add_expr(Expr { kind: ExprKind::text, pos: e.pos, s: c.var_name(e.a), .. }), hint)
+        }
+        if hint != 0 && (k == ExprKind::int || k == ExprKind::float || k == ExprKind::char || k == ExprKind::text || k == ExprKind::interp ||
+            (k == ExprKind::unary && e.s != "!!") || (k == ExprKind::binary && c.is_literal_like(i))) { hint = c.inner_hint(hint) }
+        if e.pos != 0 { c.line_hint = e.pos; if c.debug && k == ExprKind::call { *mut c.f().dbg_line = e.pos } }
+        hk := if hint != 0 then c.k(hint) else Kind::unit
+        match k {
+            .int then {
+                if hk == Kind::float { return val(c.fhex(e.iv as f64, hint), hint) }
+                t := if hk == Kind::int then hint else if e.iv > 0x7FFFFFFF then c.t_i64 else c.t_i32
+                return val(if hk == Kind::int && c.y(t).bits > 64 then "$(e.iv)" else "$(e.iv as i64)", t)
+            }
+            .char then return val("$(e.iv as i64)", if hk == Kind::int then hint else c.t_char)
+            .float then {
+                t := if hk == Kind::float then hint else c.t_f64
+                if c.y(t).bits == 128 && e.s.len > 0 { return val(quad_text(e.s, false), t) }
+                return val(c.fhex(parse_f64(e.s), t), t)
+            }
+            .boolean then return val(if e.bv then "true" else "false", c.t_bool)
+            .text then return c.str_lit_of(e.s, if hk == Kind::text then hint else c.t_str)
+            .interp then return c.interp(i, hint)
+            .nothing then return val("zeroinitializer", if hk == Kind::opt then hint else c.t_none)
+            .else_handler then return c.else_expr(i)
+            .return_value then {
+                s := c.ast.add_stmt(Stmt { kind: StmtKind::give_back, e: e.a, pos: e.pos, .. })
+                c.stmt_inner(s)
+                return val("undef", c.t_never)
+            }
+            .ident then return c.ident(i, hint)
+            .unary then return c.unary(i, hint)
+            .binary then return c.binary(i, hint)
+            .cast then return c.cast_expr(i)
+            .call then return c.call(i, hint)
+            .field, .index, .deref then {
+                if k == ExprKind::index { g := c.generic_func_value(i); if g { return g }; if c.failed { return val("undef", c.t_never) } }        // f[T]: a generic instance's address
+                if k == ExprKind::field && e.a == 0 { return c.dot_shorthand(i, hint) }
+                if k == ExprKind::field && c.ekind(e.a) == ExprKind::ident { m := c.enum_path(e.a, e.s); if m { return m }; if c.failed { return val("undef", c.t_never) } }
+                l := c.place(i)
+                if c.failed { return val("undef", c.t_never) }
+                if !look && c.has_drop(l.t) && !c.is_counted(l.t) && !c.unsafe_ok() {
+                    from := if k == ExprKind::field then "a field" else if k == ExprKind::index then "an element" else "a reference"
+                    return c.bad_val(e.pos, "cannot move a value of type '$(c.show(l.t))' out of $(from): it would be dropped twice", "use .clone() to copy it, or call its methods in place")
+                }
+                return c.load(l)
+            }
+            .addr_of then {
+                mut l := c.try_place(e.a)
+                if !l.ok { v := c.expr(e.a); l = place_of(c.spill(v), v.t) }
+                if c.failed { return val("undef", c.t_never) }
+                if l.atomic { return c.bad_val(e.pos, "a reference to an atomic variable would not be atomic", "use the variable itself; `x := n` reads it") }
+                c.fixed_refs.insert(l.addr, l.fixed)
+                root := c.root_local(e.a)
+                if root != 0 && !c.is_receiver(root) { c.views.insert(l.addr, root); *mut c.loc(root).viewed = true }
+                return val(l.addr, c.ref_to(l.t))
+            }
+            .if_else then return c.if_value(i, hint)
+            .match_on then return c.match_value(i, hint)
+            .block then {
+                f := c.f()
+                if e.is_unsafe { *mut f.unchecked += 1 }
+                c.push_scope()
+                v := c.block_value(e.block, hint)
+                c.pop_scope()
+                if e.is_unsafe { *mut f.unchecked -= 1 }
+                return v
+            }
+            .struct_lit then return c.struct_literal(i, hint)
+            .array_lit then return c.array_literal(i, hint)
+            .size_of then {
+                if e.s.len > 0 {                               // __KIND / __SIGNED / __BITS used as a value
+                    cv := c.ce(i, c.cur_file)
+                    x := cv else { return c.bad_val(e.pos, "cannot resolve the type in $(e.s)(...)") }
+                    return match x {
+                        Const::Str(s) then c.str_lit(s)
+                        Const::Bool(b) then val(if b then "true" else "false", c.t_bool)
+                        Const::Int(n) then val("$(n)", if hk == Kind::int then hint else c.t_i32)
+                        Const::Float(d) then val("0", c.t_i32)
+                    }
+                }
+                t := c.rt(e.ty)
+                if c.k(t) == Kind::pack { return c.mk_int(c.y(t).items.len() as i64, if hk == Kind::int then hint else c.t_usize) }
+                return c.size_of_type(t)
+            }
+            .range then return c.bad_val(e.pos, "range expressions can only be used in 'for ... in' loops here")
+            .stop then { c.compile_stop(e.a, e.pos); return val("undef", c.t_never) }
+            .type_of, .type_value then return c.bad_val(e.pos, "type used as a value")
+            default then return c.bad_val(e.pos, "expression form not supported")
+        }
+    }
+    func cast_expr(i: usize) -> Val {
+        e := c.e(i)
+        to := c.rt(e.ty)
+        if c.failed { return val("undef", c.t_never) }
+        a := c.e(e.a)
+        k := c.k(to)
+        if a.kind == ExprKind::int && a.iv == 0 {
+            if k == Kind::pointer { return val("null", to) }                          // `0 as ptr[T]`: the null pointer (safe to create)
+            if k != Kind::int && k != Kind::float && k != Kind::boolean && k != Kind::choice { return val(c.zero(to), to) }       // `0 as T`: the empty value of T
+        }
+        v := c.expr(e.a, if c.is_literal_like(e.a) && (k == Kind::int || k == Kind::float) then to else 0)
+        return c.cast(v, to, e.pos)
+    }
+    func size_of_type(t: usize) -> Val {
+        r := c.new_tmp()
+        r2 := c.new_tmp()
+        c.emit("$(r) = getelementptr $(if t == c.t_void then "i8" else c.ll(t)), ptr null, i32 1")
+        c.emit("$(r2) = ptrtoint ptr $(r) to $(c.p())")
+        return val(r2, c.t_usize)
+    }
+
+    // ---- names
+    // `m::name(...)` found nothing: is the module unknown, not imported, or does it lack the name?
+    func missing_in_module(path: &Vector[Text], pos: u32) {
+        all := join_path(path)
+        m := main_name(&c.other_names, norm_mod(all_but_last(all)))
+        mut known: Vector[Text]
+        for ms in c.file_modules.values() { for x in *ms { add_new(&known, x) } }
+        core::sort::sort(known.as_slice())
+        if c.structs.has(m, c.cur_module, c.cur_file) || c.enums.has(m, c.cur_module, c.cur_file) || c.variants.has(m, c.cur_module, c.cur_file) || c.aliases.has(m, c.cur_module, c.cur_file) { return }
+        if !has_text(&known, m) {
+            for x in known { if x.ends_with(":$(m)") { return } }
+            near := did_you_mean(m, &known)
+            c.fail(pos, "there is no module '$(m)' (for '$(all)')", if near.len == 0 then "import it: `import $(m)`" else near)
+            return
+        }
+        mut names: Vector[Text]
+        for n in sorted_keys(&c.funcs) { same := c.funcs.get(n) else { continue }; for f in same { if c.ast.fun(f).module_name == m { names.push_back(n) } } }
+        why := c.not_imported(m, c.vm(), c.vf())
+        if why.len > 0 { c.fail(pos, "module '$(m)' is not imported here (for '$(all)')", "add `import $(m)` at the top of this file") }
+        last := last_name(all)
+        c.fail(pos, "module '$(m)' has no function '$(last)'", did_you_mean(last, &names))
+    }
+    func enum_path(base: usize, member: Text) -> ?Val {
+        b := c.e(base)
+        if b.kind != ExprKind::ident || c.find_local(b.s) != 0 { return none }
+        last := if b.path.len() == 0 then b.s else b.path.as_slice()[b.path.len() - 1]
+        id := c.look_up(&c.enums, if b.path.len() >= 2 then join_path(&b.path) else last)
+        if id == 0 { return none }
+        d := c.ast.enums.at(id)
+        c.check_type_visible("enum", d.name, d.is_pub, d.module_name, d.file, c.vm(), c.vf(), b.pos) else { c.raise(err) }
+        if c.rec_more() { c.rec_named("e", d.file, d.pos, d.name, c.cur_file, b.pos) }
+        return c.enum_value(id, last, member, b.pos)
+    }
+    func enum_value(id: usize, shown: Text, member: Text, pos: u32) -> Val {
+        d := c.ast.enums.at(id)
+        mut next: i64 = 0
+        for m in d.members {
+            if m.value != 0 { v := c.ce(m.value, d.file); match v { none then { return c.bad_val(pos, "enum value must be constant") }
+                x then { next = const_int(x) } } }
+            if m.name == member { t := c.enum_ty(id); c.rec_member("e", d.file, d.pos, d.name, member, pos, t); return val("$(next)", t) }
+            next += 1
+        }
+        mut names: Vector[Text]
+        for m in d.members { names.push_back(m.name) }
+        return c.bad_val(pos, "enum '$(shown)' has no member '$(member)'", did_you_mean(member, &names))
+    }
+    func dot_shorthand(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        if hint == 0 || c.k(hint) != Kind::choice { return c.bad_val(e.pos, "cannot infer enum type for '.$(e.s)'") }
+        return c.enum_value(c.y(hint).decl, c.y(hint).name, e.s, e.pos)
+    }
+    func constant_named(path: Text, pos: u32, hint: usize) -> ?Val {
+        id := c.look_up(&c.consts, path)
+        if id == 0 { return none }
+        c.check_const_visible(id, pos)
+        c.rec_const(id, pos)
+        if c.ast.consts.at(id).is_var { l := c.global_var(id, pos); if c.failed { return none }; return c.load(l) }
+        return c.global_value(id, pos, hint)
+    }
+    func ident(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        if e.path.len() <= 1 {
+            id := c.find_local(e.s)
+            if id != 0 {
+                l := c.loc(id)
+                c.rec_use(e.s, id, e.pos)
+                c.check_not_moved(e.s, id, e.pos)
+                c.check_view(e.s, id, e.pos)
+                v := c.load_at(l.addr, l.t)
+                if l.view_of != 0 { c.views.insert(v.v, l.view_of) }
+                if c.k(l.t) == Kind::reference { c.fixed_refs.insert(v.v, l.fixed) }
+                return v
+            }
+            x := c.ct_ident(i, hint)
+            if x { return x }
+            k := c.constant_named(e.s, e.pos, hint)
+            if k { return k }
+            if e.s == "default" { return c.bad_val(e.pos, "'default' is only valid in match arms") }
+            if e.s.starts_with("__") {                         // __MYOS, __ARCH, __TARGET, __PTR_SIZE, ...
+                cv := c.ce(i, c.cur_file)
+                if cv {
+                    match cv {
+                        Const::Str(s) then return c.str_lit(s)
+                        Const::Int(n) then return val("$(n)", if hint != 0 && c.k(hint) == Kind::int then hint else c.t_i32)
+                        default then { }
+                    }
+                }
+            }
+        } else {                                               // Type::member or module::const
+            all := join_path(&e.path)
+            ty := all_but_last(all)
+            en := c.look_up(&c.enums, ty)
+            if en != 0 {
+                d := c.ast.enums.at(en)
+                c.check_type_visible("enum", d.name, d.is_pub, d.module_name, d.file, c.vm(), c.vf(), e.pos) else { c.raise(err) }
+                if c.rec_more() { c.rec_named("e", d.file, d.pos, d.name, c.cur_file, e.pos) }
+                return c.enum_value(en, last_name(ty), last_name(all), e.pos)
+            }
+            if c.variants.has(ty, c.cur_module, c.cur_file) { args: Vector[usize]; v := c.variant_ctor(i, &args, hint, e.pos); if v { return v } }
+            k := c.constant_named(all, e.pos, hint)
+            if k { return k }
+        }
+        if c.failed { return val("undef", c.t_never) }
+        f := c.lookup_func(if e.path.len() == 0 then e.s else join_path(&e.path))             // a function used as a value: a function pointer
+        if f != 0 { return c.func_value(f, e.pos) }
+        if c.failed { return val("undef", c.t_never) }
+        mut names: Vector[Text]
+        for s in c.f().scopes { for n in s.names { names.push_back(n) } }
+        for k in c.consts.sorted() { names.push_back(c.consts.all.as_slice()[k].name) }
+        for n in sorted_keys(&c.funcs) { names.push_back(n) }
+        c.fail(e.pos, "cannot find '$(e.s)' in this scope", did_you_mean(e.s, &names))
+        if has_text(&c.f().poisoned, e.s) { c.bad.silent = true }
+        return val("undef", c.t_never)
+    }
+    // ---- function pointers
+    func fn_type_of(id: usize, pos: u32) -> usize {
+        f := c.ast.fun(id)
+        if f.generics.len() > 0 { c.fail(pos, "the generic function '$(f.name)' has no single address", "wrap the instance you need in a non-generic function"); return 0 }
+        if f.has_receiver { c.fail(pos, "a method cannot be used as a function pointer", "wrap it in a plain function"); return 0 }
+        mut ps: Vector[usize]
+        for p in f.params {
+            if p.variadic { c.fail(pos, "the variadic function '$(f.name)' cannot be used as a function pointer") }
+            ps.push_back(c.plain(p.ty, f.module_name, f.file))
+        }
+        nothing := Subst { .. }
+        ret := c.ret_type_of(id, &nothing, f.module_name, f.file)
+        if c.failed { return 0 }
+        return c.fn_ty(ps, ret, f.cc)
+    }
+    func func_value(id: usize, pos: u32) -> Val {
+        c.check_visible(id, pos, 0)
+        c.rec_func(id, pos, c.ast.fun(id).name)
+        t := c.fn_type_of(id, pos)
+        if c.failed { return val("undef", c.t_never) }
+        nothing := Subst { .. }
+        s := c.request_instance(id, &nothing, 0, &Consts { .. })
+        if c.ast.fun(id).is_extern { c.note_extern(id, &c.y(t).items) }
+        if !c.uses_c_abi(id) { return val(c.abi_thunk(s, t), t) }      // called through the pointer with the C convention
+        return val(sym(s), t)
+    }
+    func field_type(t: usize, name: Text) -> usize {
+        if c.k(t) != Kind::record { return 0 }
+        c.ll(t)
+        for f in c.si(t).fields { if f.name == name { return f.ty } }
+        return 0
+    }
+    func call_indirect(fv: Val, args: &Vector[usize], names: &Vector[Text], pos: u32) -> Val {
+        y := c.y(fv.t)
+        for n in names { if n.len > 0 { return c.bad_val(pos, "a call through a function pointer cannot name its arguments") } }
+        if args.len() != y.items.len() { return c.bad_val(pos, "the function pointer takes $(y.items.len()) argument(s), but $(args.len()) were given", "its type is $(y.shown)") }
+        mut a: Text = ""
+        mut vs: Vector[Val]
+        for k, x in args {
+            t := y.items.as_slice()[k]
+            v := c.expr_as(x, t, c.epos(x))
+            c.consume(x, v)
+            if !c.failed && c.k(v.t) == Kind::reference { fixed := c.fixed_of(v); if fixed.len > 0 { c.fixed_arg(fixed, "the function behind this pointer", c.epos(x)) } }          // nobody knows what it does
+            a = "$(a)$(comma(a))$(c.ll(t)) $(v.v)"
+            vs.push_back(v)
+        }
+        if c.failed { return val("undef", c.t_never) }
+        cc := c.cc_name(y.name)
+        if c.abi_sig(y.elem, &y.items, y.name).lowered { return c.abi_call(cc, fv.v, y.elem, &y.items, &vs, y.name) }
+        if y.elem == c.t_void { c.emit("call $(cc)void $(fv.v)($(a))"); return val("", c.t_void) }
+        r := c.new_tmp()
+        c.emit("$(r) = call $(cc)$(c.ll(y.elem)) $(fv.v)($(a))")
+        return val(r, y.elem)
+    }
+    func global_value(id: usize, pos: u32, hint: usize) -> Val {
+        if c.is_const_array(id) { l := c.const_array(id, pos); return c.load(l) }
+        d := c.ast.consts.at(id)
+        cv := c.const_value(id)
+        v := cv else { return c.bad_val(pos, "global '$(d.name)' is not a compile-time constant (phase 1 supports constant globals only)") }
+        if hint != 0 && d.ty == 0 {
+            if c.k(v.t) == Kind::int && c.k(hint) == Kind::int { return val(v.v, hint) }
+            if v.t == c.t_f64 && c.k(hint) == Kind::float { x := c.ce(d.value, d.file); if x { return val(c.fhex(const_f64(x), hint), hint) } }
+        }
+        return v
+    }
+
+    // ---- text
+    func narrow(s: Val, pos: u32) -> Val { return if s.t == c.t_str16 then c.call_rt("narrow", [s], pos) else s }
+    // a + b for two strings the caller owns: the result is owned, the inputs are released
+    func cat8(a: Val, b: Val, pos: u32) -> Val { r := c.call_rt("concat", [a, b], pos); c.release_value(a); c.release_value(b); return r }
+    // the text of a value (UTF-8). The caller owns the result: release it (or hand it on) when done
+    func str_of(v0: Val, pos: u32) -> Val {
+        if c.failed { return v0 }
+        mut v := v0
+        if c.is_soft(v.t) { v = c.unwrap_soft(v, pos) }
+        if c.k(v.t) == Kind::reference { r := c.new_tmp(); t := c.y(v.t).elem; c.emit("$(r) = load $(c.ll(t)), ptr $(v.v)"); v = val(r, t) }
+        k := c.k(v.t)
+        if k == Kind::opt {
+            h := c.opt_has(v)
+            a := c.new_lbl("so")
+            b := c.new_lbl("sn")
+            e2 := c.new_lbl("se")
+            mut slot := Slot { .. }
+            c.br_if(h, a, b)
+            c.label(a)
+            s := c.str_of(c.opt_val(v), pos)
+            c.slot_store(&slot, s, pos)
+            c.br(e2)
+            c.label(b)
+            c.slot_store(&slot, c.str_lit8("none"), pos)
+            c.br(e2)
+            c.label(e2)
+            return c.slot_load(&slot)
+        }
+        if k == Kind::record || k == Kind::union_of {
+            mut ms := Subst { .. }
+            mut f := c.method(v.t, "as_str", false, &ms)                               // Display
+            if f == 0 || c.ast.fun(f).params.len() > 0 || c.ast.fun(f).is_guarded { ms = Subst { .. }; f = c.method(v.t, "to_str", false, &ms) }
+            if f != 0 && c.ast.fun(f).params.len() == 0 && !c.ast.fun(f).is_guarded {
+                recv := if k == Kind::record then val(c.spill(v), v.t) else v
+                r := c.call_plain(f, &ms, v.t, recv, pos)
+                out := c.str_of(r, pos)
+                if c.failed { return out }
+                if c.has_drop(r.t) && !c.is_counted(r.t) {                             // as_str() -> String: keep the text, drop the String
+                    x := c.call_rt("str_keep", [out], pos)
+                    c.release_value(out)
+                    c.call_drop(r.t, c.spill(r), pos)
+                    return x
+                }
+                c.release_value(r)
+                return out
+            }
+        }
+        if k == Kind::record { return c.str_of_struct(v, pos) }
+        if k == Kind::union_of && !c.is_err_union(v.t) {
+            c.ensure_var(v.t)
+            tag := c.tag_of(v)
+            mut slot := Slot { .. }
+            end := c.new_lbl("vse")
+            for i, cs in c.vi(v.t).cases {
+                yes := c.new_lbl("vsy")
+                no := c.new_lbl("vsn")
+                is := c.tag_is(tag, i)
+                c.br_if(is, yes, no)
+                c.label(yes)
+                mut acc := c.str_lit8(cs.name)
+                if cs.payload.len() > 0 {
+                    pp := c.payload_ptr(v.t, c.spill(v))
+                    acc = c.cat8(acc, c.str_lit8("("), pos)
+                    for n in 0..cs.payload.len() {
+                        if n > 0 { acc = c.cat8(acc, c.str_lit8(", "), pos) }
+                        acc = c.cat8(acc, c.str_of(c.payload_at(v.t, i, pp, n), pos), pos)
+                    }
+                    acc = c.cat8(acc, c.str_lit8(")"), pos)
+                }
+                c.slot_store(&slot, acc, pos)
+                c.br(end)
+                c.label(no)
+            }
+            c.slot_store(&slot, c.str_lit8("?"), pos)
+            c.br(end)
+            c.label(end)
+            return c.slot_load(&slot)
+        }
+        match k {
+            .text then { n := c.narrow(v, pos); if n.v == v.v { c.retain_value(n) }; return n }        // the caller owns what str_of returns
+            .boolean then return c.call_rt("bool_to_str", [v], pos)
+            .float then return c.call_rt("f64_to_str", [c.cast(v, c.t_f64, pos)], pos)
+            .int then {
+                if v.t == c.t_char { return c.call_rt("char_to_str", [v], pos) }
+                if c.y(v.t).bits > 64 { sg := c.y(v.t).sign; return c.call_rt(if sg then "i128_to_str" else "u128_to_str", [val(v.v, c.int_ty(128, sg))], pos) }
+                if c.y(v.t).sign { return c.call_rt("i64_to_str", [c.cast(v, c.t_i64, pos)], pos) }
+                return c.call_rt("u64_to_str", [c.cast(v, c.int_ty(64, false), pos)], pos)
+            }
+            .choice then {
+                end := c.new_lbl("ese")
+                mut slot := Slot { .. }
+                mut next: i64 = 0
+                d := c.ast.enums.at(c.y(v.t).decl)
+                for m in d.members {
+                    if m.value != 0 { cv := c.ce(m.value, d.file); if cv { next = const_int(cv) } }
+                    yes := c.new_lbl("esy")
+                    no := c.new_lbl("esn")
+                    x := c.new_tmp()
+                    c.emit("$(x) = icmp eq i32 $(v.v), $(next)")
+                    c.br_if(x, yes, no)
+                    c.label(yes)
+                    c.slot_store(&slot, c.str_lit8(m.name), pos)
+                    c.br(end)
+                    c.label(no)
+                    next += 1
+                }
+                c.slot_store(&slot, c.call_rt("i64_to_str", [c.cast(v, c.t_i64, pos)], pos), pos)
+                c.br(end)
+                c.label(end)
+                return c.slot_load(&slot)
+            }
+            .pointer, .function then return c.call_rt("ptr_to_str", [c.cast(v, c.t_usize, pos)], pos)
+            .slice, .array then return c.str_of_list(v, pos)
+            default then return c.bad_val(pos, "cannot convert '$(c.show(v.t))' to a string", "give the type a `to_str() -> str` method")
+        }
+    }
+    // Name { a: 1, b: 2 }   or (1, 2) for tuple-like structs
+    func str_of_struct(v: Val, pos: u32) -> Val {
+        c.ll(v.t)
+        if c.failed { return v }
+        si := c.si(v.t)
+        if si.is_union { return c.str_lit8("$(c.show(v.t)) { <union> }") }
+        mut tuple_like := si.fields.len() > 0
+        for f in si.fields { if !is_digit_at(f.name, 0) { tuple_like = false } }
+        base := c.spill(v)
+        mut acc := c.str_lit8(if tuple_like then "(" else "$(c.show(v.t)) { ")
+        for i, f in si.fields {
+            fv := c.load_at(c.field_ptr(v.t, base, i), f.ty)
+            if i > 0 { acc = c.cat8(acc, c.str_lit8(", "), pos) }
+            if !tuple_like { acc = c.cat8(acc, c.str_lit8("$(f.name): "), pos) }
+            acc = c.cat8(acc, c.str_of(fv, pos), pos)
+        }
+        return c.cat8(acc, c.str_lit8(if tuple_like then ")" else " }"), pos)
+    }
+    func str_of_list(v: Val, pos: u32) -> Val {                // [a, b, c]
+        y := c.y(v.t)
+        p := c.p()
+        is_array := y.kind == Kind::array
+        first := c.str_lit8("[")
+        mut base: Text = ""
+        mut len: Text = "$(y.n)"
+        if is_array { base = c.spill(v) } else { base = c.extract(v, 0); len = c.extract(v, 1) }
+        acc := c.alloca_(c.t_str8, "acc")
+        c.store(first, acc)
+        at := c.alloca_(c.t_usize, "i")
+        c.store(c.mk_int(0, c.t_usize), at)
+        head := c.new_lbl("ash")
+        body := c.new_lbl("asb")
+        done := c.new_lbl("asd")
+        c.br(head)
+        c.label(head)
+        iv := c.load_at(at, c.t_usize)
+        more := c.new_tmp()
+        c.emit("$(more) = icmp ult $(p) $(iv.v), $(len)")
+        c.br_if(more, body, done)
+        c.label(body)
+        ep := c.new_tmp()
+        if is_array { c.emit("$(ep) = getelementptr inbounds $(c.ll(v.t)), ptr $(base), i32 0, $(p) $(iv.v)") }
+        else { c.emit("$(ep) = getelementptr inbounds $(c.ll(y.elem)), ptr $(base), $(p) $(iv.v)") }
+        ev := c.load_at(ep, y.elem)
+        cur := c.load_at(acc, c.t_str8)
+        not_first := c.new_tmp()
+        c.emit("$(not_first) = icmp ne $(p) $(iv.v), 0")
+        sep := c.new_lbl("assep")
+        no_sep := c.new_lbl("asns")
+        c.br_if(not_first, sep, no_sep)
+        c.label(sep)
+        c.store(c.cat8(cur, c.str_lit8(", "), pos), acc)
+        c.br(no_sep)
+        c.label(no_sep)
+        es := c.str_of(ev, pos)
+        cur2 := c.load_at(acc, c.t_str8)
+        c.store(c.cat8(cur2, es, pos), acc)
+        ni := c.new_tmp()
+        c.emit("$(ni) = add $(p) $(iv.v), 1")
+        c.store(val(ni, c.t_usize), at)
+        c.br(head)
+        c.label(done)
+        return c.cat8(c.load_at(acc, c.t_str8), c.str_lit8("]"), pos)
+    }
+    // the result is a new counted string (for "$(s)" too: a text of its own)
+    // $(T): the type a part names, 0 when it is a value
+    func type_part(i: usize) -> usize {
+        x := c.e(i)
+        mut t := x.ty
+        if x.kind == ExprKind::type_of { t = c.ast.add_type(TypeExpr { kind: TypeKind::type_of, len: x.a, pos: x.pos, .. }) }
+        else if x.kind != ExprKind::type_value {
+            mut at := i
+            for c.ekind(at) == ExprKind::index || c.ekind(at) == ExprKind::addr_of || (c.ekind(at) == ExprKind::unary && c.e(at).s == "&") { at = c.e(at).a }
+            b := c.e(at)
+            if b.kind != ExprKind::ident || b.s == "__LINE" || b.s == "__FILE" { return 0 }
+            path := if b.path.len() == 0 then b.s else join_path(&b.path)
+            if c.cur != 0 && (c.find_local(b.s) != 0 || c.f().csub.get(b.s)) { return 0 }          // a value of that name comes first
+            if c.ct_ints.get(b.s) || c.consts.has(path, c.cur_module, c.cur_file) || c.lookup_func(path) != 0 { return 0 }
+            t = c.expr_as_type(i)
+            if t == 0 { return 0 }
+        }
+        empty: Subst
+        s := if c.cur != 0 then &c.f().subst else &empty
+        if x.ty == 0 && x.kind != ExprKind::type_of { return c.try_type(t, s, c.cur_module, c.cur_file) }
+        return c.resolve_type(t, s, c.cur_module, c.cur_file) else { c.raise(err); return 0 }          // written as a type: it has to be one
+    }
+    func named_part(i: usize) -> usize {
+        t := c.type_part(i)
+        return if t == 0 then i else c.ast.add_expr(Expr { kind: ExprKind::text, s: c.show(t), pos: c.epos(i), .. })
+    }
+    func interp(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        strict := c.strict_interp
+        c.strict_interp = false
+        mut acc := Val { .. }
+        for part0 in e.args {
+            part := c.named_part(part0)
+            at := c.epos(part)
+            pv := c.expr(part, if strict then c.t_str else 0)
+            if strict && c.k(pv.t) != Kind::text { return c.bad_val(at, "'+' joins strings; this is a '$(c.show(pv.t))'", "turn it into text with \"\$(x)\"") }
+            mut sv := c.str_of(pv, at)
+            if c.failed { return sv }
+            if e.args.len() == 1 && sv.t == c.t_str8 { x := c.call_rt("str_keep", [sv], e.pos); c.release_value(sv); sv = x }
+            if c.fresh(part) { c.release_value(pv) }           // a temporary part: str_of made its own copy
+            acc = if acc.t != 0 then c.cat8(acc, sv, e.pos) else sv
+        }
+        if acc.t == 0 { return c.str_lit_of("", if hint == c.t_str8 then c.t_str8 else c.t_str) }
+        if hint == c.t_str8 || c.t_str != c.t_str16 || acc.t != c.t_str8 { return acc }
+        w := c.call_rt("widen", [acc], e.pos)
+        c.release_value(acc)
+        return w
+    }
+
+    // ---- operators
+    func unary(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        if e.s == "!!" { return c.error_value(i, hint) }
+        a := c.e(e.a)
+        if e.s == "-" && (a.kind == ExprKind::int || a.kind == ExprKind::float) {
+            v := c.expr(e.a, hint)
+            n := const_int_text(v.v)
+            if n { return val(negated(v.v, n, c.y(v.t).bits), v.t) }
+            if c.k(v.t) == Kind::float {
+                if c.y(v.t).bits == 128 && a.kind == ExprKind::float && a.s.len > 0 { return val(quad_text(a.s, true), v.t) }
+                d := if a.kind == ExprKind::float then -parse_f64(a.s) else -(a.iv as f64)
+                return val(c.fhex(d, v.t), v.t)
+            }
+        }
+        mut v := c.expr(e.a, hint)
+        if c.failed { return v }
+        if c.is_soft(v.t) { v = c.unwrap_soft(v, e.pos) }              // !set.insert(x)
+        r := c.new_tmp()
+        k := c.k(v.t)
+        l := c.ll(v.t)
+        if e.s == "-" && k == Kind::float { c.emit("$(r) = fneg $(l) $(v.v)"); return val(r, v.t) }
+        if e.s == "-" && k == Kind::int {
+            n := const_int_text(v.v)
+            if n { return val(negated(v.v, n, c.y(v.t).bits), v.t) }
+            if c.y(v.t).sign && c.checks_on() { return c.checked_arith("sub", val("0", v.t), v, v.t, e.pos) }
+            c.emit("$(r) = sub $(l) 0, $(v.v)")
+            return val(r, v.t)
+        }
+        if e.s == "!" && k == Kind::boolean { c.emit("$(r) = xor i1 $(v.v), true"); return val(r, v.t) }
+        if e.s == "~" && k == Kind::int { c.emit("$(r) = xor $(l) $(v.v), -1"); return val(r, v.t) }
+        return c.bad_val(e.pos, "invalid operand type '$(c.show(v.t))' for unary '$(e.s)'")
+    }
+    func not_(v: Text) -> Val { x := c.new_tmp(); c.emit("$(x) = xor i1 $(v), true"); return val(x, c.t_bool) }
+    func short_circuit(i: usize) -> Val {
+        e := c.e(i)
+        is_and := e.s == "&&"
+        a := c.expr_as(e.a, c.t_bool, e.pos)
+        rhs := c.new_lbl("rhs")
+        end := c.new_lbl("sc")
+        from := c.new_lbl("scf")
+        c.br(from)
+        c.label(from)
+        c.br_if(a.v, if is_and then rhs else end, if is_and then end else rhs)
+        c.label(rhs)
+        tm := c.temp_drops.len()
+        c.push_scope()                                         // `x != none && x.f()`: x is narrowed on the right side
+        for n in c.narrow_names(e.a, is_and) { c.apply_narrow(n, e.pos) }
+        b := c.expr_as(e.b, c.t_bool, e.pos)
+        c.pop_scope()
+        c.flush_temps_from(tm)                                 // temporaries of the right side exist only when it ran
+        rhs_end := c.new_lbl("rhe")
+        c.br(rhs_end)
+        c.label(rhs_end)
+        c.br(end)
+        c.label(end)
+        r := c.new_tmp()
+        c.emit("$(r) = phi i1 [ $(if is_and then "false" else "true"), %$(from) ], [ $(b.v), %$(rhs_end) ]")
+        return val(r, c.t_bool)
+    }
+    func is_text_expr(i: usize) -> bool {
+        x := c.e(i)
+        if x.kind == ExprKind::text || x.kind == ExprKind::interp { return true }
+        if x.kind == ExprKind::binary && x.s == "+" { return c.is_text_expr(x.a) }
+        t := c.peek_type(i)
+        return t != 0 && t == c.t_str
+    }
+    func flat_text(i: usize, out: &Vector[usize]) {
+        x := c.e(i)
+        if x.kind == ExprKind::binary && x.s == "+" && (c.is_text_expr(x.a) || c.is_text_expr(x.b)) { c.flat_text(x.a, out); c.flat_text(x.b, out) }
+        else { out.push_back(i) }
+    }
+    func binary(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        o := e.s
+        if o == "&&" || o == "||" { return c.short_circuit(i) }
+        if o == "+" && (c.is_text_expr(e.a) || c.is_text_expr(e.b)) {      // "a" + b: the same as "$(a)$(b)" (chains are joined once)
+            mut n := Expr { kind: ExprKind::interp, pos: e.pos, .. }
+            c.flat_text(i, &n.args)
+            c.strict_interp = true
+            r := c.interp(c.ast.add_expr(n), 0)
+            c.strict_interp = false
+            return r
+        }
+        none_a := c.ekind(e.a) == ExprKind::nothing
+        none_b := c.ekind(e.b) == ExprKind::nothing
+        if (o == "==" || o == "!=") && (none_a || none_b) {
+            if none_a && none_b { return c.bad_val(e.pos, "comparing 'none' with 'none' is always $(o == "==")") }
+            v := c.expr(if none_a then e.b else e.a)
+            if c.failed { return v }
+            if c.k(v.t) != Kind::opt { return c.bad_val(e.pos, "cannot compare a value of type '$(c.show(v.t))' with 'none'", "only optional values (?T) can be none; declare it as ?$(c.show(v.t))") }
+            h := c.opt_has(v)
+            return if o == "!=" then val(h, c.t_bool) else c.not_(h)
+        }
+        cmp := is_comparison(o)
+        h := if cmp then 0 else hint
+        mut a: Val
+        mut b: Val
+        if c.is_literal_like(e.a) && !c.is_literal_like(e.b) { b = c.expr(e.b, h); a = c.expr(e.a, b.t) }
+        else { a = c.expr(e.a, h); b = c.expr(e.b, if c.k(a.t) == Kind::pointer && (o == "+" || o == "-") then c.t_usize else a.t) }
+        r := c.binop(o, a, b, e.pos)
+        if cmp && !c.failed {                                  // comparing temporaries: they are done with
+            if c.is_counted(a.t) && c.fresh(e.a) { c.release_value(a) }
+            if c.is_counted(b.t) && c.fresh(e.b) { c.release_value(b) }
+        }
+        return r
+    }
+    func checks_on() -> bool { return !c.no_checks && c.cur != 0 && c.f().unchecked == 0 && c.cur_module != "grt" }
+    func panic_here(msg: Text, pos: u32) {
+        c.call_rt("panic", [c.str_lit8(msg), c.mk_int(pos_line(pos) as i64, c.t_i32)], pos)
+        c.emit("unreachable")
+    }
+    func need_intrinsic(s: Text) { if !has_text(&c.intrinsics, s) { c.intrinsics.push_back(s) } }
+    func checked_arith(op: Text, a: Val, b: Val, t: usize, pos: u32) -> Val {
+        l := c.ll(t)
+        y := c.y(t)
+        name: Text = "llvm.$(if y.sign then "s" else "u")$(op).with.overflow.i$(y.bits)"
+        c.need_intrinsic("declare { $(l), i1 } @$(name)($(l), $(l))")
+        pr := c.new_tmp()
+        v := c.new_tmp()
+        o := c.new_tmp()
+        ok := c.new_lbl("ovok")
+        bad := c.new_lbl("ovbad")
+        c.emit("$(pr) = call { $(l), i1 } @$(name)($(l) $(a.v), $(l) $(b.v))")
+        c.emit("$(v) = extractvalue { $(l), i1 } $(pr), 0")
+        c.emit("$(o) = extractvalue { $(l), i1 } $(pr), 1")
+        c.br_if(o, bad, ok)
+        c.label(bad)
+        c.panic_here("integer overflow in '$(if op == "add" then "+" else if op == "sub" then "-" else "*")'", pos)
+        c.label(ok)
+        return val(v, t)
+    }
+    func binop(o0: Text, a: Val, b0: Val, pos: u32) -> Val {
+        if c.failed { return val("undef", c.t_never) }
+        mut b := b0
+        wraps := o0.len == 2 && o0.data[1] == '%'
+        o := if wraps then cut(o0, 0, 1) else o0
+        ka := c.k(a.t)
+        kb := c.k(b.t)
+        if wraps && ka != Kind::int { return c.bad_val(pos, "wrapping operator '$(o0)' needs integer operands, found '$(c.show(a.t))'") }
+        cmp := is_comparison(o)
+        if ka == Kind::pointer && (o == "+" || o == "-") && kb == Kind::int {
+            c.require_unsafe(pos, "pointer arithmetic")
+            n := c.cast(b, c.t_usize, pos)
+            mut idx := n.v
+            if o == "-" { z := c.new_tmp(); c.emit("$(z) = sub $(c.p()) 0, $(n.v)"); idx = z }
+            r := c.new_tmp()
+            el := c.y(a.t).elem
+            c.emit("$(r) = getelementptr $(if el == c.t_void then "i8" else c.ll(el)), ptr $(a.v), $(c.p()) $(idx)")
+            return val(r, a.t)
+        }
+        if ka == Kind::text && kb == Kind::text && cmp {       // by code units
+            if a.t != b.t { return c.bad_val(pos, "cannot compare '$(c.show(a.t))' with '$(c.show(b.t))'") }
+            wide := a.t == c.t_str16
+            if o == "==" || o == "!=" { r := c.call_rt(if wide then "wstr_eq" else "str_eq", [a, b], pos); return if o == "!=" then c.not_(r.v) else r }
+            r := c.call_rt(if wide then "wstr_cmp" else "str_cmp", [a, b], pos)
+            x := c.new_tmp()
+            c.emit("$(x) = icmp $(if o == "<" then "slt" else if o == "<=" then "sle" else if o == ">" then "sgt" else "sge") i32 $(r.v), 0")
+            return val(x, c.t_bool)
+        }
+        if (o == "==" || o == "!=") && (ka == Kind::record || ka == Kind::union_of || ka == Kind::opt || ka == Kind::array) && !c.is_err_union(a.t) {
+            b = c.conv(b, a.t, pos)
+            if !c.eq_supported(a.t) { return c.bad_val(pos, "values of type '$(c.show(a.t))' cannot be compared with '$(o)'", "compare the fields you care about") }
+            r := c.eq_values(a, b, pos)
+            return if o == "!=" then c.not_(r) else val(r, c.t_bool)
+        }
+        if a.t != b.t { b = if is_ptr_like(ka) && is_ptr_like(kb) then val(b.v, a.t) else c.conv(b, a.t, pos) }
+        if c.failed { return b }
+        r := c.new_tmp()
+        t := a.t
+        l := c.ll(t)
+        if ka == Kind::int || ka == Kind::choice || ka == Kind::boolean { return c.int_op(r, o, wraps, a, b, pos) }
+        if ka == Kind::float {
+            if cmp {
+                cc: Text = if o == "==" then "oeq" else if o == "!=" then "une" else if o == "<" then "olt" else if o == ">" then "ogt" else if o == "<=" then "ole" else "oge"
+                c.emit("$(r) = fcmp $(cc) $(l) $(a.v), $(b.v)")
+                return val(r, c.t_bool)
+            }
+            op: Text = if o == "+" then "fadd" else if o == "-" then "fsub" else if o == "*" then "fmul" else if o == "/" then "fdiv" else if o == "%" then "frem" else ""
+            if op.len == 0 { return c.bad_val(pos, "invalid operator '$(o)' for floats") }
+            c.emit("$(r) = $(op) $(l) $(a.v), $(b.v)")
+            return val(r, t)
+        }
+        if is_ptr_like(ka) && cmp { c.emit("$(r) = icmp $(int_cmp(o, false)) ptr $(a.v), $(b.v)"); return val(r, c.t_bool) }
+        return c.bad_val(pos, "operator '$(o)' is not defined for '$(c.show(t))'")
+    }
+    func int_op(r: Text, o: Text, wraps: bool, a: Val, b: Val, pos: u32) -> Val {
+        t := a.t
+        y := c.y(t)
+        l := c.ll(t)
+        cmp := is_comparison(o)
+        if y.kind == Kind::int && !cmp && y.bits <= 64 {
+            x := const_int_text(a.v)
+            z := const_int_text(b.v)
+            if x { if z {
+                if !wraps && c.checks_on() && y.bits <= 63 && (o == "+" || o == "-" || o == "*") && !fold_fits(o, x, z, y.bits, y.sign) {
+                    return c.bad_val(pos, "arithmetic overflow in constant expression: $(x) $(o) $(z) does not fit in '$(y.shown)'", "use the wrapping operator '$(o)%' if wrapping is intended")
+                }
+                n := fold_int(o, x, z, y.bits, y.sign)
+                if n { return val("$(wrap_int(n, y.bits, y.sign))", t) }
+            } }
+        }
+        sg := if y.kind == Kind::int then y.sign else y.kind == Kind::choice
+        if cmp { c.emit("$(r) = icmp $(int_cmp(o, sg)) $(l) $(a.v), $(b.v)"); return val(r, c.t_bool) }
+        if y.kind == Kind::boolean {
+            op: Text = if o == "&" then "and" else if o == "|" then "or" else if o == "^" then "xor" else ""
+            if op.len == 0 { return c.bad_val(pos, "invalid operator '$(o)' for bool") }
+            c.emit("$(r) = $(op) i1 $(a.v), $(b.v)")
+            return val(r, t)
+        }
+        if y.kind == Kind::int && !wraps && c.checks_on() {
+            if o == "+" { return c.checked_arith("add", a, b, t, pos) }
+            if o == "-" { return c.checked_arith("sub", a, b, t, pos) }
+            if o == "*" { return c.checked_arith("mul", a, b, t, pos) }
+            if o == "/" || o == "%" {
+                z := c.new_tmp()
+                ok := c.new_lbl("dok")
+                bad := c.new_lbl("dbad")
+                c.emit("$(z) = icmp eq $(l) $(b.v), 0")
+                c.br_if(z, bad, ok)
+                c.label(bad)
+                c.panic_here(if o == "/" then "division by zero" else "remainder by zero", pos)
+                c.label(ok)
+                if sg {
+                    c1 := c.new_tmp()
+                    c2 := c.new_tmp()
+                    c3 := c.new_tmp()
+                    ok2 := c.new_lbl("dok")
+                    bad2 := c.new_lbl("dbad")
+                    least: Text = if y.bits == 128 then "-170141183460469231731687303715884105728" else if y.bits == 64 then "-9223372036854775808" else "-$(1 as i64 << (y.bits as i64 - 1))"
+                    c.emit("$(c1) = icmp eq $(l) $(a.v), $(least)")
+                    c.emit("$(c2) = icmp eq $(l) $(b.v), -1")
+                    c.emit("$(c3) = and i1 $(c1), $(c2)")
+                    c.br_if(c3, bad2, ok2)
+                    c.label(bad2)
+                    c.panic_here("integer overflow in division", pos)
+                    c.label(ok2)
+                }
+            }
+            if o == "<<" || o == ">>" {
+                x := c.new_tmp()
+                ok := c.new_lbl("shok")
+                bad := c.new_lbl("shbad")
+                c.emit("$(x) = icmp uge $(l) $(b.v), $(y.bits)")
+                c.br_if(x, bad, ok)
+                c.label(bad)
+                c.panic_here("shift amount is not smaller than the bit width", pos)
+                c.label(ok)
+            }
+        }
+        op: Text = if o == "+" then "add" else if o == "-" then "sub" else if o == "*" then "mul" else if o == "/" then (if sg then "sdiv" else "udiv") else if o == "%" then (if sg then "srem" else "urem") else
+            if o == "&" then "and" else if o == "|" then "or" else if o == "^" then "xor" else if o == "<<" then "shl" else if o == ">>" then (if sg then "ashr" else "lshr") else ""
+        if op.len == 0 { return c.bad_val(pos, "invalid operator '$(o)'") }
+        if y.kind == Kind::int && y.bits == 128 && (o == "/" || o == "%") {          // LLVM would call a C library
+            wide := c.int_ty(128, sg)
+            return val(c.call_rt(if o == "/" then (if sg then "sdiv128" else "udiv128") else if sg then "srem128" else "urem128", [val(a.v, wide), val(b.v, wide)], pos).v, t)
+        }
+        c.emit("$(r) = $(op) $(l) $(a.v), $(b.v)")
+        return val(r, t)
+    }
+
+    // ---- places
+    func try_place(i: usize) -> Place {
+        if c.failed { return Place { .. } }
+        e := c.e(i)
+        if e.kind == ExprKind::field && e.field_name != 0 { return c.try_place(c.fixed_field(i)) }
+        if e.kind == ExprKind::field || e.kind == ExprKind::index || e.kind == ExprKind::deref { return c.place(i) }
+        if e.kind != ExprKind::ident { return Place { .. } }
+        if e.path.len() <= 1 {
+            id := c.find_local(e.s)
+            if id != 0 {
+                c.rec_use(e.s, id, e.pos)
+                c.check_not_moved(e.s, id, e.pos)
+                if id != c.rewriting { c.check_view(e.s, id, e.pos) }
+                l := c.loc(id)
+                fixed: Text = if c.k(l.t) == Kind::reference then l.fixed else if l.is_mut then "" else e.s
+                return Place { addr: l.addr, t: l.t, is_mut: l.is_mut, ok: true, fixed: fixed, .. }
+            }
+        }
+        id := c.look_up(&c.consts, if e.path.len() >= 2 then join_path(&e.path) else e.s)
+        if id == 0 { return Place { .. } }
+        if c.ast.consts.at(id).is_var { c.check_const_visible(id, e.pos); c.rec_const(id, e.pos); return c.global_var(id, e.pos) }
+        if c.is_const_array(id) { c.check_const_visible(id, e.pos); c.rec_const(id, e.pos); mut r := c.const_array(id, e.pos); r.fixed = if e.path.len() >= 2 then join_path(&e.path) else e.s; return r }
+        return Place { .. }
+    }
+    func bad_place(pos: u32, msg: str, hint: str = "") -> Place { c.fail(pos, msg, hint); return Place { .. } }
+    func struct_field(base0: Place, name: Text, pos: u32) -> Place {
+        mut base := base0
+        if c.failed { return base }
+        for c.k(base.t) == Kind::reference || (c.k(base.t) == Kind::pointer && c.k(c.y(base.t).elem) == Kind::record) {
+            base = c.behind(base)
+        }
+        t := base.t
+        y := c.y(t)
+        if y.kind == Kind::record {
+            c.ll(t)
+            c.check_guarded_type(t, pos)
+            if c.failed { return base }
+            si := c.si(t)
+            d := c.ast.structs.at(si.decl)
+            for i, f in si.fields {
+                if f.name != name { continue }
+                c.rec_member("s", d.file, d.pos, d.name, name, pos, f.ty)
+                if i < d.fields.len() && !c.can_see_field(d, &d.fields.as_slice()[i]) {
+                    return c.bad_place(pos, "field '$(name)' of '$(y.shown)' is $(if name.starts_with("#") then "private to the file $(short_file(d.file))" else "private to module '$(d.module_name)'")", "use the type's methods to access it, or mark the field `pub`")
+                }
+                r := c.field_ptr(t, base.addr, i)
+                own := i < d.fields.len() && d.fields.as_slice()[i].is_atomic
+                if own { c.check_atomic(f.ty, name, d.file, d.fields.as_slice()[i].pos, true) }
+                return c.part_of(Place { addr: r, t: f.ty, atomic: own, is_mut: base.is_mut || (f.is_mut && !base.by_ref), ok: true, .. }, base)
+            }
+            mut names: Vector[Text]
+            for f in si.fields { names.push_back(f.name) }
+            return c.bad_place(pos, "struct '$(y.shown)' has no field '$(name)'", did_you_mean(name, &names))
+        }
+        if y.kind == Kind::slice || y.kind == Kind::text {
+            if name == "len" || name == "length" {
+                c.rec_builtin(name, pos, c.t_usize)
+                r := c.new_tmp()
+                c.emit("$(r) = getelementptr inbounds { ptr, $(c.p()) }, ptr $(base.addr), i32 0, i32 1")
+                return place_of(r, c.t_usize)
+            }
+            if name == "data" || name == "ptr" { c.rec_builtin(name, pos, if y.kind == Kind::text && name == "data" then c.slice_of(y.elem) else c.ptr_to(y.elem)) }
+            if y.kind == Kind::text && name == "data" { return c.part_of(Place { addr: base.addr, t: c.slice_of(y.elem), is_mut: base.is_mut, ok: true, .. }, base) }     // the units: the first two words
+            if y.kind == Kind::text && name == "__owner" { r := c.gep2(t, base.addr, 2); return place_of(r, c.ptr_to(c.t_void)) }        // the counted block that holds the units (null: none)
+            if name == "data" || name == "ptr" {
+                r := c.new_tmp()
+                c.emit("$(r) = getelementptr inbounds { ptr, $(c.p()) }, ptr $(base.addr), i32 0, i32 0")
+                return place_of(r, c.ptr_to(y.elem))
+            }
+        }
+        if y.kind == Kind::array && (name == "len" || name == "length") { return c.bad_place(pos, "array length is a compile-time constant: use sizeof or the declared length") }
+        return c.bad_place(pos, "type '$(y.shown)' has no field '$(name)'")
+    }
+    func place(i: usize) -> Place {
+        if c.failed { return Place { .. } }
+        e := c.e(i)
+        if e.kind == ExprKind::field && e.field_name != 0 { return c.place(c.fixed_field(i)) }
+        match e.kind {
+            .ident then {
+                l := c.try_place(i)
+                if !l.ok { return c.bad_place(e.pos, "'$(e.s)' is not an assignable variable") }
+                return l
+            }
+            .field then {
+                if e.a == 0 { return c.bad_place(e.pos, "invalid field access") }
+                mut b := c.try_place(e.a)
+                if !b.ok {
+                    v := c.expr(e.a)
+                    if c.failed { return Place { .. } }
+                    b = place_of(c.spill(v), v.t)
+                    if c.k(v.t) == Kind::reference { b.fixed = c.fixed_of(v) }
+                    if c.has_drop(v.t) && (!c.is_counted(v.t) || c.fresh(e.a)) { c.temp_drops.push_back(TempDrop { t: v.t, addr: b.addr }) }
+                }
+                if e.s == "len" {                              // own.len, which nobody can change
+                    for c.k(b.t) == Kind::reference && c.own_slice(c.y(b.t).elem) != 0 { b = c.behind(b) }
+                    if c.own_slice(b.t) != 0 && !c.is_std(c.cur_file) { n := val(c.extract(c.load(b), 1), c.t_usize); return place_of(c.spill(n), c.t_usize) }
+                }
+                mut f := c.struct_field(b, e.s, e.pos)
+                if b.live { f.live = true }
+                return f
+            }
+            .deref then {
+                mut in_ := e.a
+                if c.ekind(in_) == ExprKind::field && c.e(in_).field_name != 0 { in_ = c.fixed_field(in_) }
+                if e.is_mut && ((c.ekind(in_) == ExprKind::field && c.e(in_).a != 0) || c.ekind(in_) == ExprKind::index) {          // `*mut p.x = 1`: the place behind the reference
+                    mut l := c.place(in_)
+                    if c.failed { return Place { .. } }
+                    lk := c.k(l.t)
+                    if lk != Kind::reference && l.by_ref { c.check_fixed(l.fixed, e.pos); l.is_mut = true; l.fixed = ""; return l }
+                    if !is_ptr_like(lk) { return c.bad_place(e.pos, "'*mut' is for changing something through a reference; there is no reference in this place", "leave out the `*mut`") }
+                    if lk == Kind::pointer { c.require_unsafe(e.pos, "dereferencing a raw pointer") }
+                    mut r := c.behind(l)
+                    if lk == Kind::reference { c.check_fixed(r.fixed, e.pos) }
+                    r.is_mut = true
+                    return r
+                }
+                p := c.expr(e.a)
+                if c.failed { return Place { .. } }
+                k := c.k(p.t)
+                if !is_ptr_like(k) { return c.bad_place(e.pos, "cannot dereference non-pointer type '$(c.show(p.t))'") }
+                if k == Kind::pointer { c.require_unsafe(e.pos, "dereferencing a raw pointer") }
+                mut r := Place { addr: p.v, t: c.y(p.t).elem, is_mut: k == Kind::pointer || e.is_mut, ok: true, .. }
+                if k == Kind::reference { r.by_ref = true; r.live = true; r.fixed = c.fixed_of(p); if e.is_mut { c.check_fixed(r.fixed, e.pos); r.fixed = "" } }
+                return r
+            }
+            .index then return c.index_place(i)
+            default then return c.bad_place(e.pos, "expression is not assignable")
+        }
+    }
+    func own_as_slice(v: Val, el: usize) -> Val {
+        t := c.slice_of(el)
+        d := c.extract(v, 0)
+        n := c.extract(v, 1)
+        a := c.new_tmp()
+        r := c.new_tmp()
+        c.emit("$(a) = insertvalue $(c.ll(t)) undef, ptr $(d), 0")
+        c.emit("$(r) = insertvalue $(c.ll(t)) $(a), $(c.p()) $(n), 1")
+        return val(r, t)
+    }
+    func index_place(i: usize) -> Place {
+        e := c.e(i)
+        mut b := c.try_place(e.a)
+        have := !b.ok
+        mut bv: Val
+        if have { bv = c.expr(e.a) }
+        if c.failed { return Place { .. } }
+        mut bt := if have then bv.t else b.t
+        if c.k(bt) == Kind::pack {                             // args[idx] on a variadic parameter: a compile-time index
+            cv := c.ce(e.b, c.cur_file)
+            mut n: i64 = -1
+            mut ok := false
+            if cv { match cv { Const::Int(x) then { n = x; ok = true }
+                default then { } } }
+            if !ok { return c.bad_place(c.epos(e.b), "variadic arguments can only be indexed with a compile-time constant") }
+            items := &c.y(bt).items
+            if n < 0 || n as usize >= items.len() { return c.bad_place(c.epos(e.b), "index $(n) is out of range for $(items.len()) variadic argument(s)") }
+            addr := if have then c.spill(bv) else b.addr
+            r := c.gep2(bt, addr, n as usize)
+            return Place { addr: r, t: items.as_slice()[n as usize], is_mut: !have && b.is_mut, ok: true, live: false, .. }
+        }
+        if !have && c.k(bt) == Kind::reference {               // through a reference to something that has elements
+            el := c.y(bt).elem
+            k := c.k(el)
+            if k == Kind::slice || k == Kind::array || k == Kind::text {
+                b = c.behind(b)
+                bt = el
+            }
+        }
+        for !have && c.k(b.t) == Kind::reference && c.own_slice(c.y(b.t).elem) != 0 { b = c.behind(b); bt = b.t }
+        el := c.own_slice(bt)
+        if el != 0 {                                           // own[i]
+            v := if have then bv else c.load(b)
+            if have && c.fresh(e.a) { c.temp_drops.push_back(TempDrop { t: bt, addr: c.spill(v) }) }
+            bv = c.own_as_slice(v, el)
+            bt = bv.t
+            b = place_of(c.spill(bv), bt)
+        }
+        mut idx := c.expr(e.b, c.t_usize)
+        if c.failed { return Place { .. } }
+        if c.k(idx.t) != Kind::int { return c.bad_place(e.pos, "index must be an integer") }
+        idx = c.cast(idx, c.t_usize, e.pos)
+        y := c.y(bt)
+        p := c.p()
+        if y.kind == Kind::pointer {
+            c.require_unsafe(e.pos, "indexing a raw pointer")
+            pv := if have then bv else c.load(b)
+            r := c.new_tmp()
+            c.emit("$(r) = getelementptr $(if y.elem == c.t_void then "i8" else c.ll(y.elem)), ptr $(pv.v), $(p) $(idx.v)")
+            return Place { addr: r, t: y.elem, is_mut: true, ok: true, live: false, .. }
+        }
+        if y.kind == Kind::slice || y.kind == Kind::text {
+            sv := if have then bv else c.load(b)
+            len := c.new_tmp()
+            data := c.new_tmp()
+            ok := c.new_tmp()
+            c.emit("$(len) = extractvalue $(c.ll(bt)) $(sv.v), 1")
+            c.emit("$(data) = extractvalue $(c.ll(bt)) $(sv.v), 0")
+            c.emit("$(ok) = icmp ult $(p) $(idx.v), $(len)")
+            c.bounds(ok, e.pos)
+            r := c.new_tmp()
+            c.emit("$(r) = getelementptr $(c.ll(y.elem)), ptr $(data), $(p) $(idx.v)")
+            return Place { addr: r, t: y.elem, is_mut: y.kind == Kind::slice, ok: true, live: y.kind == Kind::slice, by_ref: !have && b.by_ref, .. }          // a slice may always change its elements
+        }
+        if y.kind == Kind::array {
+            addr := if have then c.spill(bv) else b.addr
+            ok := c.new_tmp()
+            c.emit("$(ok) = icmp ult $(p) $(idx.v), $(y.n)")
+            c.bounds(ok, e.pos)
+            r := c.new_tmp()
+            c.emit("$(r) = getelementptr inbounds $(c.ll(bt)), ptr $(addr), i32 0, $(p) $(idx.v)")
+            mut l := Place { addr: r, t: y.elem, is_mut: !have && b.is_mut, ok: true, .. }
+            if !have { l = c.part_of(l, b); l.live = false }
+            return l
+        }
+        return c.bad_place(e.pos, "type '$(y.shown)' cannot be indexed")
+    }
+    func bounds(ok: Text, pos: u32) {
+        good := c.new_lbl("ok")
+        bad := c.new_lbl("oob")
+        c.br_if(ok, good, bad)
+        c.label(bad)
+        c.call_rt("panic_bounds", [c.mk_int(pos_line(pos) as i64, c.t_i32)], pos)
+        c.term("unreachable")
+        c.label(good)
+    }
+
+    // ---- struct and array literals
+    func insert_value(cur: Text, t: usize, v: Text, vt: usize, i: usize) -> Text {
+        r := c.new_tmp()
+        c.emit("$(r) = insertvalue $(c.ll(t)) $(cur), $(c.ll(vt)) $(v), $(i)")
+        return r
+    }
+    func field_index(t: usize, name: Text) -> ?usize { for i, f in c.si(t).fields { if f.name == name { return i } }; return none }
+    func see_as(module_name: Text, file: str) { c.vis.push_back(VisState { module_name: module_name, file: file }) }
+    func see_as_before() { mut v: Vector[VisState]; for i, x in c.vis { if i + 1 < c.vis.len() { v.push_back(x) } }; c.vis = v }
+    func vm() -> Text { n := c.vis.len(); return if n == 0 then c.cur_module else c.vis.as_slice()[n - 1].module_name }
+    func vf() -> str { n := c.vis.len(); return if n == 0 then c.cur_file else c.vis.as_slice()[n - 1].file }
+    func struct_literal(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        mut t := hint
+        if e.ty != 0 {
+            te := c.ast.ty(e.ty)
+            // a generic struct literal without arguments may use the type that is wanted
+            same := te.kind == TypeKind::named && te.args.len() == 0 && hint != 0 && c.k(hint) == Kind::record && c.ast.structs.at(c.si(hint).decl).name == last_name(te.name)
+            if !same { t = c.rt(e.ty) } else if c.rec_more() { c.rec_type(last_name(te.name), te.pos) }
+        }
+        if c.failed { return val("undef", c.t_never) }
+        if t == 0 { return c.bad_val(e.pos, "cannot infer struct type") }
+        y := c.y(t)
+        args := e.args.as_slice()
+        names := e.names.as_slice()
+        if y.kind == Kind::text && (names.len == 1 || names.len == 2) {        // str[U] { data: units [, __owner: block] }
+            mut data: usize = 0
+            mut owner: usize = 0
+            for k, n in names {
+                if k < e.name_pos.len() && n == "data" { c.rec_builtin(n, e.name_pos.as_slice()[k], c.slice_of(y.elem)) }
+                if n == "data" { data = args[k] } else if n == "__owner" { owner = args[k] }
+                else { return c.bad_val(e.pos, "a str literal has the fields 'data' (the units) and '__owner'") }
+            }
+            if data == 0 { return c.bad_val(e.pos, "a str literal needs 'data'") }
+            d := c.expr_as(data, c.slice_of(y.elem), e.pos)
+            mut ow: Text = "null"
+            if owner != 0 { x := c.expr_as(owner, c.ptr_to(c.t_void), e.pos); ow = x.v }
+            return c.str_with_owner(d, t, ow)
+        }
+        if y.kind == Kind::slice || y.kind == Kind::text {
+            mut cur: Text = "undef"
+            mut got_data := false
+            mut got_len := false
+            for k, a in args {
+                n := names[k]
+                is_data := n == "data" || n == "ptr"
+                if k < e.name_pos.len() { c.rec_builtin(n, e.name_pos.as_slice()[k], if is_data then c.ptr_to(y.elem) else c.t_usize) }
+                if !is_data && n != "len" { return c.bad_val(e.pos, "slice literal fields are 'data' and 'len'") }
+                want := if is_data then c.ptr_to(y.elem) else c.t_usize
+                if is_data { got_data = true } else { got_len = true }
+                v := c.expr_as(a, want, e.pos)
+                cur = c.insert_value(cur, t, v.v, want, if is_data then 0 else 1)
+            }
+            if !got_data || !got_len { return c.bad_val(e.pos, "slice literal needs both 'data' and 'len'") }
+            return val(cur, t)
+        }
+        if y.kind != Kind::record { return c.bad_val(e.pos, "'$(y.shown)' is not a struct") }
+        c.ll(t)
+        if c.failed { return val("undef", c.t_never) }
+        si := c.si(t)
+        d := c.ast.structs.at(si.decl)
+        if si.is_union || d.pack != 0 { return c.literal_in_memory(i, t) }
+        mut cur: Text = "undef"
+        mut set: Vector[bool]
+        for f in si.fields { set.push_back(false) }
+        if e.ct_for != 0 {                                      // const for ... { T { .__name: ..., .__data: ... } }
+            cf := c.ast.ct(e.ct_for)
+            pk := if cf.pack.len == 0 then 0 else c.lookup_pack(cf.pack)
+            if cf.pack.len > 0 && pk == 0 { return c.bad_val(cf.pos, "'$(cf.pack)' is not a variadic type parameter here") }
+            first := int_of(c.ce(cf.start, c.cur_file))
+            f := c.f()
+            saved := f.subst.copy()
+            old := c.counter(cf.idx)
+            mut k := first
+            for k - first < 4096 && !c.failed {
+                if pk != 0 && (k - first) as usize >= c.y(pk).items.len() { break }
+                c.ct_ints.insert(cf.idx, k)
+                if pk == 0 {
+                    cv := c.ce(cf.cond, c.cur_file)
+                    go := cv else { c.fail(cf.pos, "const-for condition must be a compile-time constant"); break }
+                    if !truthy(go) { break }
+                }
+                if pk != 0 { f.subst.set(cf.ty_var, c.y(pk).items.as_slice()[(k - first) as usize]) }
+                mut n := c.ct_string(cf.name_tmpl, c.cur_file) else { c.raise(err); break }
+                if n.starts_with(".") { n = cut(n, 1, n.len) }
+                at := c.field_index(t, n)
+                fi := at else { c.fail(cf.pos, "struct '$(y.shown)' has no field '$(n)'"); break }
+                ft := si.fields.as_slice()[fi].ty
+                v := if cf.value != 0 then c.expr_as(cf.value, ft, cf.pos) else val(c.zero(ft), ft)
+                cur = c.insert_value(cur, t, v.v, v.t, fi)
+                set.as_slice()[fi] = true
+                k += 1
+            }
+            c.counter_back(cf.idx, old)
+            *mut f.subst = saved
+        }
+        for k, a in args {
+            n := names[k]
+            at := c.field_index(t, n)
+            fi := at else {
+                mut all: Vector[Text]
+                for f in si.fields { all.push_back(f.name) }
+                return c.bad_val(e.pos, "struct '$(y.shown)' has no field '$(n)'", did_you_mean(n, &all))
+            }
+            if k < e.name_pos.len() { c.rec_member("s", d.file, d.pos, d.name, n, e.name_pos.as_slice()[k], si.fields.as_slice()[fi].ty) }
+            if fi < d.fields.len() && !c.can_see_field(d, &d.fields.as_slice()[fi]) {
+                return c.bad_val(e.pos, "field '$(n)' of '$(y.shown)' is $(if n.starts_with("#") then "private to the file $(short_file(d.file))" else "private to module '$(d.module_name)'")", "use a constructor function of the type instead")
+            }
+            if set.as_slice()[fi] { return c.bad_val(c.epos(a), "field '$(n)' is given twice") }
+            ft := si.fields.as_slice()[fi].ty
+            v := c.expr_as(a, ft, c.epos(a))
+            c.consume(a, v)
+            r := c.insert_value(cur, t, v.v, v.t, fi)
+            c.carry_view(cur, r)
+            c.carry_view(v.v, r)
+            cur = r
+            set.as_slice()[fi] = true
+        }
+        if c.failed { return val("undef", c.t_never) }
+        mut missing := ""
+        if !e.rest_zero && !(args.len == 0 && e.ct_for == 0) {
+            for k, s in set { if !s && !(k < d.fields.len() && d.fields.as_slice()[k].default_value != 0) { missing = "$(missing)$(if missing.len == 0 then "" else ", ")'$(si.fields.as_slice()[k].name)'" } }
+        }
+        if missing.len > 0 { return c.bad_val(e.pos, "missing field(s) $(missing) in literal of '$(y.shown)'", "give every field a value, or end the literal with `..` to zero the rest; `$(y.shown) {}` creates a zero-filled value") }
+        for k, s in set {
+            if s { continue }
+            ft := si.fields.as_slice()[k].ty
+            mut v := val(c.zero(ft), ft)
+            if k < d.fields.len() && d.fields.as_slice()[k].default_value != 0 {
+                c.see_as(d.module_name, d.file)
+                v = c.expr_as(d.fields.as_slice()[k].default_value, ft, e.pos)
+                c.see_as_before()
+            }
+            cur = c.insert_value(cur, t, v.v, ft, k)
+        }
+        return val(cur, t)
+    }
+    func str_with_owner(v: Val, t: usize, owner: Text) -> Val {
+        d := c.new_tmp()
+        n := c.new_tmp()
+        a := c.new_tmp()
+        b := c.new_tmp()
+        r := c.new_tmp()
+        l := c.ll(t)
+        c.emit("$(d) = extractvalue $(c.ll(v.t)) $(v.v), 0")
+        c.emit("$(n) = extractvalue $(c.ll(v.t)) $(v.v), 1")
+        c.emit("$(a) = insertvalue $(l) undef, ptr $(d), 0")
+        c.emit("$(b) = insertvalue $(l) $(a), $(c.p()) $(n), 1")
+        c.emit("$(r) = insertvalue $(l) $(b), ptr $(owner), 2")
+        return val(r, t)
+    }
+    // a union literal sets one member (the rest of it is zero); packed structs are filled field by field
+    func literal_in_memory(i: usize, t: usize) -> Val {
+        e := c.e(i)
+        si := c.si(t)
+        d := c.ast.structs.at(si.decl)
+        a := c.alloca_(t, "lit")
+        c.emit("store $(c.ll(t)) zeroinitializer, ptr $(a)")
+        mut set: Vector[bool]
+        for f in si.fields { set.push_back(false) }
+        for k, x in e.args {
+            n := e.names.as_slice()[k]
+            at := c.field_index(t, n)
+            fi := at else {
+                mut all: Vector[Text]
+                for f in si.fields { all.push_back(f.name) }
+                return c.bad_val(e.pos, "'$(c.show(t))' has no field '$(n)'", did_you_mean(n, &all))
+            }
+            if fi < d.fields.len() && !c.can_see_field(d, &d.fields.as_slice()[fi]) { return c.bad_val(e.pos, "field '$(n)' of '$(c.show(t))' is not visible here", "use a constructor function of the type instead") }
+            if set.as_slice()[fi] { return c.bad_val(c.epos(x), "field '$(n)' is given twice") }
+            if si.is_union && k > 0 { return c.bad_val(c.epos(x), "a union literal sets one member", "'$(e.names.as_slice()[0])' is already given") }
+            ft := si.fields.as_slice()[fi].ty
+            v := c.expr_as(x, ft, c.epos(x))
+            c.consume(x, v)
+            c.store(v, c.field_ptr(t, a, fi))
+            set.as_slice()[fi] = true
+        }
+        if !si.is_union {
+            for k, s in set {
+                if s || k >= d.fields.len() || d.fields.as_slice()[k].default_value == 0 { continue }
+                ft := si.fields.as_slice()[k].ty
+                c.see_as(d.module_name, d.file)
+                v := c.expr_as(d.fields.as_slice()[k].default_value, ft, e.pos)
+                c.store(v, c.field_ptr(t, a, k))
+                c.see_as_before()
+            }
+        }
+        return c.load_at(a, t)
+    }
+    func array_literal(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        mut el: usize = 0
+        if hint != 0 && (c.k(hint) == Kind::array || c.k(hint) == Kind::slice) { el = c.y(hint).elem }
+        mut vs: Vector[Val]
+        for a in e.args {
+            v := c.expr(a, el)
+            if c.failed { return v }
+            if el == 0 { el = v.t }
+            x := c.conv(v, el, c.epos(a))
+            c.consume(a, x)
+            vs.push_back(x)
+        }
+        if el == 0 { return c.bad_val(e.pos, "cannot infer type of empty array literal") }
+        t := c.array_of(el, vs.len() as i64)
+        mut cur: Text = "undef"
+        for k, v in vs { cur = c.insert_value(cur, t, v.v, el, k) }
+        return val(cur, t)
+    }
+}
+
+func is_comparison(o: Text) -> bool { return o == "==" || o == "!=" || o == "<" || o == ">" || o == "<=" || o == ">=" }
+func int_cmp(o: Text, sg: bool) -> Text {
+    if o == "==" { return "eq" }
+    if o == "!=" { return "ne" }
+    s: Text = if sg then "s" else "u"
+    return if o == "<" then "$(s)lt" else if o == ">" then "$(s)gt" else if o == "<=" then "$(s)le" else "$(s)ge"
+}
+// does x o y (of at most 63 bits each) stay inside the type?
+func fold_fits(o: Text, x: i64, y: i64, bits: i32, sign: bool) -> bool {
+    if o == "*" {
+        if x == 0 || y == 0 { return true }
+        p := x *% y
+        if p / y != x || (y == -1 && x == p) { return false }
+        return fits_int(p, bits, sign)
+    }
+    r := if o == "+" then x +% y else x -% y
+    wrapped := if o == "+" then (x >= 0) == (y >= 0) && (r >= 0) != (x >= 0) else (x >= 0) != (y >= 0) && (r >= 0) != (x >= 0)
+    return !wrapped && fits_int(r, bits, sign)
+}
+func fold_int(o: Text, x: i64, y: i64, bits: i32, sign: bool) -> ?i64 {
+    if o == "+" { return x +% y }
+    if o == "-" { return x -% y }
+    if o == "*" { return x *% y }
+    mask: u64 = if bits < 64 then (1 as u64 << bits as u64) - 1 else 0 -% 1
+    if o == "/" || o == "%" {
+        if y == 0 || (y == -1 && x == -9223372036854775807 - 1) { return none }
+        if sign { return if o == "/" then x / y else x % y }
+        ux := x as u64 & mask
+        uy := y as u64 & mask
+        if uy == 0 { return none }
+        return (if o == "/" then ux / uy else ux % uy) as i64
+    }
+    if o == "&" { return x & y }
+    if o == "|" { return x | y }
+    if o == "^" { return x ^ y }
+    if y < 0 || y >= bits as i64 { return none }
+    if o == "<<" { return (x as u64 << y as u64) as i64 }
+    if o == ">>" { return if sign then x >> y else ((x as u64 & mask) >> y as u64) as i64 }
+    return none
+}
+// the constant -t; n is its value when it has 64 bits or less
+func negated(t: Text, n: i64, bits: i32) -> Text {
+    if bits <= 64 || t == "0" { return "$(0 -% n)" }
+    return if t.data[0] == '-' then cut(t, 1, t.len) else "-$(t)"
+}

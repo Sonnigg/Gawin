@@ -1,0 +1,11 @@
+// a constant or global text has the type it is declared with, on every system
+const NAME: str[u8] = "näme"
+const WIDE: str[u16] = "wide"
+mut last: str[u8] = "none yet"
+func set(t: str[u8]) { last = t }
+func main() {
+    println(NAME, " ", NAME.len, " ", WIDE, " ", WIDE.len)
+    println(last)
+    set(NAME)
+    println(last, " ", last.len)
+}

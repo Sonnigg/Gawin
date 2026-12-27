@@ -1,0 +1,2 @@
+// error: 'else' handlers need an optional (?T) or a fallible value (T, !!E), found 'i32'
+func main() { x := 5 else 3; println(x) }

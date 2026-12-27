@@ -1,0 +1,52 @@
+// needs: threads
+// lines in any order
+// targets: linux,windows
+// atomic globals and fields, Mutex as a global, try_lock, limits, closing, output line by line, many short threads
+import thread
+import core::vector
+type Threads = core::vector::Vector[thread::Thread[void]]
+struct Counter { atomic n: u32 }
+atomic mut hits: i64
+atomic mut top: i32
+atomic mut sum: f64
+mut table: thread::Mutex[core::vector::Vector[i32]]
+func hit(n: i32) {
+    for i in 0..20000 { hits += 1; sum += 0.5 }
+    for true { t := top; if n <= t || top.compare_swap(t, n) { break } }
+    mut g := table.lock()
+    g.value().push_back(n)
+}
+func talk(n: i32) { for i in 0..100 { println("<", n, " ", i, " ", "$(n * i)", " ", 0.5, ">") } }
+func slow(c: thread::Channel[i32]) -> i32 { mut s := 0; for x in c { s += x; os::sleep_ms(1) }; return s }
+func waits(c: thread::Channel[i32]) -> bool { return c.receive() == none }
+func ping(c: thread::Channel[thread::Channel[str]]) { for back in c { back.send("pong") } }
+func nothing(n: i32) { }
+func main() {
+    { mut v: Threads; for i in 1..=8 { t := thread::start(hit, i) else { return }; v.push_back(t) } }
+    println(hits, " ", top, " ", sum)
+    { g := table.lock(); mut s := 0; for x in g.value() { s += x }; println(g.value().len(), " ", s, " ", table.try_lock() == none) }
+    println(table.try_lock() != none)
+    { mut v: Threads; for i in 0..6 { t := thread::start(talk, i) else { return }; v.push_back(t) } }
+    c := thread::Channel[i32]::new(3)
+    t := thread::start(slow, c.share()) else { return }
+    mut most: usize = 0
+    for i in 0..50 { c.send(i); if c.len() > most { most = c.len() } }
+    c.close()
+    println("slow ", t.join(), " ", most <= 3, " ", c.receive() == none, " ", c.try_receive() == none)
+    // the last one to send goes away: nobody is left waiting
+    w := { d := thread::Channel[i32]::new(); x := thread::start(waits, d.share()) else { return }; os::sleep_ms(20); x }
+    println("alone ", w.join())
+    // a channel through a channel
+    q := thread::Channel[thread::Channel[str]]::new()
+    p := thread::start(ping, q.share()) else { return }
+    back := thread::Channel[str]::new()
+    for i in 0..3 { q.send(back.share()) }
+    println(back.receive() else "-", back.receive() else "-", back.receive() else "-")
+    q.close()
+    p.join()
+    for i in 0..500 { n := thread::start(nothing, i) else { println(err); return }; n.join() }
+    mut k := Counter { n: 1 }
+    k.n += 1
+    println(k.n.fetch_add(5), " ", k.n, " ", k.n.swap(3), " ", k.n)
+    println("done")
+}

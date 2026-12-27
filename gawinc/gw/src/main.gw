@@ -1,0 +1,5 @@
+// The program gawinc. Everything is in the module gawinc (the other files of this folder), so that other programs can use
+// the compiler too: gawinls, the language server, does (see gawinls/gw).
+import gawinc
+
+func main(argv: []str) -> i32 { return gawinc::command_line(argv) }

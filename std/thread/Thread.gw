@@ -1,0 +1,327 @@
+module std::thread, thread
+// Threads:  import thread
+//
+//     func work(n: i32) -> i64 { return n as i64 * n as i64 }
+//
+//     t := thread::start(work, 12) else { println(err); return }
+//     println(t.join())                       // waits for the end: 144
+//
+// The function gets its argument for itself: it is moved into the thread. What looks into the memory of the thread that
+// starts it (&T, []T, ptr[T], dyn T) cannot be given away, the compiler refuses it. Several values: a struct.
+//
+// To share something, both sides hold a Mutex or a Channel. `share()` gives another handle to the same one:
+//
+//     total := thread::Mutex::new(0)
+//     t := thread::start(add, total.share())
+//     { mut sum := total.lock(); *mut sum.value() += 1 }      // unlocked at the end of the block
+//
+//     jobs := thread::Channel[str]::new()
+//     jobs.send("a"); jobs.close()
+//     for job in jobs { println(job) }                         // until it is closed and empty
+//
+// A number that several threads change can also be a global `atomic mut n: i32`.
+// A panic in any thread ends the program.
+
+import core::vector
+
+const NOT_SENDABLE := "cannot go to another thread: it looks into memory of this one (a reference, slice, raw pointer or dyn); give it a value of its own, a thread::Mutex or a thread::Channel"
+
+// ================================================================ threads
+struct Job[T, R] { work: func(T) -> R  data: T }          // in one block of memory with the result behind it
+func #job_size[type T, type R]() -> usize { return (sizeof(Job[T, R]) + 15) / 16 * 16 }
+func #result_of[type T, type R](job: ptr[void]) -> ptr[R] { return unsafe { ((job as ptr[u8]) + #job_size[T, R]()) as ptr[R] } }
+
+// A running thread. It is waited for when the handle goes away, so a thread never outlives what started it;
+// keep the handles (in a Vector, say) as long as the threads should run.
+pub struct Thread[R] {
+    #state: ptr[grt::ThreadState]
+    #job: ptr[void]
+    #result: ptr[R]
+    #finish: func(ptr[void], bool) -> void
+}
+
+func #run_job[type T, type R](p: ptr[void]) {
+    unsafe {
+        job := p as ptr[Job[T, R]]
+        mut data: T
+        grt::memcpy(&data as ptr[u8], &job.data as ptr[u8], sizeof(T))          // moved out of the job
+        const if __KIND(R) == "void" { job.work(data) } else {
+            mut result := job.work(data)
+            __OWN(result)
+            r := #result_of[T, R](p)
+            *r = result
+        }
+    }
+}
+func #drop_job[type T, type R](p: ptr[void], drop_result: bool) {
+    unsafe {
+        const if __KIND(R) != "void" { if drop_result { r := #result_of[T, R](p); __DROP_IN_PLACE(*r) } }
+        grt::free(p as ptr[u8])
+    }
+}
+
+// starts work(data) in a new thread
+pub func start[type T, type R](work: func(T) -> R, data: T) -> Thread[R], !!str {
+    const if !__SENDABLE(T) { __COMPILE_STOP("a '$(T)' $(NOT_SENDABLE)") }
+    const if !__SENDABLE(R) { __COMPILE_STOP("the result '$(R)' $(NOT_SENDABLE)") }
+    unsafe {
+        size := #job_size[T, R]() + (const if __KIND(R) == "void" { 0 } else { sizeof(R) })
+        job := grt::alloc(size) as ptr[Job[T, R]]
+        grt::memset(job as ptr[u8], 0, size)
+        job.work = work
+        job.data = data
+        __OWN(job.data)
+        state := grt::thread_start(#run_job[T, R], job as ptr[void])
+        if state as usize == 0 { __DROP_IN_PLACE(job.data); grt::free(job as ptr[u8]); return !!Error("the system cannot start another thread") }
+        return Thread[R] { #state: state, #job: job as ptr[void], #result: #result_of[T, R](job as ptr[void]), #finish: #drop_job[T, R] }
+    }
+}
+
+for t: Thread[type R] => {
+    // waits until the thread is over and gives what its function returned (once: it is moved to you)
+    pub func join() -> R {
+        unsafe {
+            if t.#state.joined { panic("this thread was joined before") }
+            grt::thread_join(t.#state)
+            const if __KIND(R) != "void" {
+                mut result: R
+                grt::memcpy(&result as ptr[u8], t.#result as ptr[u8], sizeof(R))          // moved out of the job
+                return result
+            }
+        }
+    }
+}
+for static Thread[type R] => {
+    __ABI pub func drop(mut inst: Thread[R]) -> void {
+        unsafe {
+            if inst.#state as usize == 0 { return }
+            joined := inst.#state.joined
+            grt::thread_free(inst.#state)
+            inst.#state = 0 as ptr[grt::ThreadState]
+            finish := inst.#finish
+            finish(inst.#job, !joined)
+        }
+    }
+}
+
+// the number of processors this program may use: more threads than that do not make a computation faster
+pub func cores() -> usize { return grt::sys_cores() }
+// a number for the calling thread; 0 is the main thread
+pub func id() -> u32 { return unsafe { grt::me().id } }
+
+// ================================================================ Mutex: a value that one thread at a time can use
+struct MutexBox[T] { handles: usize  state: u32  value: T }
+
+// A handle; share() gives another one to the same value, which goes away with the last. As a global (`mut m: thread::Mutex[i32]`)
+// it needs no new(): the value starts as zero.
+pub struct Mutex[T] { #box: ptr[MutexBox[T]] }
+
+for static Mutex[type T] => {
+    pub func new(value: T) -> Mutex[T] {
+        const if !__SENDABLE(T) { __COMPILE_STOP("a '$(T)' $(NOT_SENDABLE)") }
+        unsafe {
+            b := grt::alloc(sizeof(MutexBox[T])) as ptr[MutexBox[T]]
+            grt::memset(b as ptr[u8], 0, sizeof(MutexBox[T]))
+            b.handles = 1
+            b.value = value
+            __OWN(b.value)
+            return Mutex[T] { #box: b }
+        }
+    }
+}
+for m: Mutex[type T] => {
+    func #get() -> ptr[MutexBox[T]] {
+        unsafe {
+            at := &m.#box as ptr[usize]
+            now := grt::__gw_load_word(at)
+            if now != 0 { return now as ptr[MutexBox[T]] }
+            b := grt::alloc(sizeof(MutexBox[T])) as ptr[MutexBox[T]]          // a global that nobody used yet
+            grt::memset(b as ptr[u8], 0, sizeof(MutexBox[T]))
+            b.handles = 1
+            was := grt::__gw_cas_word(at, 0, b as usize)
+            if was == 0 { return b }
+            grt::free(b as ptr[u8])                                           // another thread was faster
+            return was as ptr[MutexBox[T]]
+        }
+    }
+    // another handle to the same value, for another thread
+    pub func share() -> Mutex[T] { unsafe { b := m.#get(); grt::__gw_add_word(&b.handles as ptr[usize], 1); return Mutex[T] { #box: b } } }
+    // waits until no other thread uses the value; it is free again when the Guard goes away
+    pub func lock() -> Guard[T] { unsafe { b := m.#get(); grt::lock(&b.state as ptr[u32]); return Guard[T] { #box: b } } }
+    // does not wait: none when it is in use
+    pub func try_lock() -> ?Guard[T] {
+        unsafe { b := m.#get(); if !grt::try_lock(&b.state as ptr[u32]) { return none }; return Guard[T] { #box: b } }
+    }
+    // a copy of the value
+    pub func get() -> T {
+        const if __HAS_DROP(T) { __COMPILE_STOP("a '$(T)' cannot be copied out of a Mutex: use lock().value()") }
+        g := m.lock()
+        return *g.value()
+    }
+    pub func set(value: T) { mut g := m.lock(); *mut g.value() = value; __OWN(g.#box.value) }
+}
+for static Mutex[type T] => {
+    __ABI pub func drop(mut inst: Mutex[T]) -> void {
+        unsafe {
+            b := inst.#box
+            if b as usize == 0 { return }
+            inst.#box = 0 as ptr[MutexBox[T]]
+            if grt::__gw_add_word(&b.handles as ptr[usize], 0 -% 1) != 1 { return }
+            __DROP_IN_PLACE(b.value)
+            grt::free(b as ptr[u8])
+        }
+    }
+}
+// The right to use the value of a Mutex, until this goes out of its block
+pub struct Guard[T] { #box: ptr[MutexBox[T]] }
+for g: Guard[type T] => {
+    // the value itself: `*mut g.value() += 1` changes it
+    pub func value() -> &T { return unsafe { &g.#box.value } }
+}
+for static Guard[type T] => {
+    __ABI pub func drop(mut inst: Guard[T]) -> void {
+        unsafe {
+            b := inst.#box
+            if b as usize == 0 { return }
+            inst.#box = 0 as ptr[MutexBox[T]]
+            grt::unlock(&b.state as ptr[u32])
+        }
+    }
+}
+
+// ================================================================ Channel: values on their way from some threads to others
+struct ChannelBox[T] {
+    handles: usize
+    state: u32                  // the lock
+    came: u32                   // counts what waiting receivers have to look at: a value, the end
+    left: u32                   // counts what waiting senders have to look at: room
+    closed: bool
+    receivers: u32              // how many wait
+    senders: u32
+    limit: usize                // 0: none
+    items: ptr[T]               // a ring
+    slots: usize
+    first: usize
+    count: usize
+}
+
+// A queue, first in, first out, for any number of senders and receivers. share() gives another handle to the same one.
+pub struct Channel[T] { #box: ptr[ChannelBox[T]] }
+
+for static Channel[type T] => {
+    // limit: send() waits while so many values are not received yet (0: never)
+    pub func new(limit: usize = 0) -> Channel[T] {
+        const if !__SENDABLE(T) { __COMPILE_STOP("a '$(T)' $(NOT_SENDABLE)") }
+        unsafe {
+            b := grt::alloc(sizeof(ChannelBox[T])) as ptr[ChannelBox[T]]
+            grt::memset(b as ptr[u8], 0, sizeof(ChannelBox[T]))
+            b.handles = 1
+            b.limit = limit
+            return Channel[T] { #box: b }
+        }
+    }
+}
+for c: Channel[type T] => {
+    pub func share() -> Channel[T] { unsafe { grt::__gw_add_word(&c.#box.handles as ptr[usize], 1); return Channel[T] { #box: c.#box } } }
+    // hands the value over; the program stops when the channel is closed
+    pub func send(value: T) {
+        unsafe {
+            b := c.#box
+            grt::lock(&b.state as ptr[u32])
+            for b.limit != 0 && b.count >= b.limit && !b.closed {
+                seen := b.left
+                b.senders += 1
+                grt::unlock(&b.state as ptr[u32])
+                grt::sys_wait(&b.left as ptr[u32], seen)
+                grt::lock(&b.state as ptr[u32])
+                b.senders -= 1
+            }
+            if b.closed { grt::unlock(&b.state as ptr[u32]); panic("send() on a channel that is closed") }
+            if b.count == b.slots { #grow(b) }
+            at := (b.first + b.count) % b.slots
+            grt::memset(&b.items[at] as ptr[u8], 0, sizeof(T))
+            b.items[at] = value
+            __OWN(b.items[at])
+            b.count += 1
+            wake := b.receivers > 0
+            if wake { grt::__gw_add32(&b.came as ptr[u32], 1) }
+            grt::unlock(&b.state as ptr[u32])
+            if wake { grt::sys_wake(&b.came as ptr[u32], false) }
+        }
+    }
+    // the next value. Waits for one; none when the channel is closed and empty, or when nobody else has a handle to it
+    pub func receive() -> ?T { return #receive(c.#box, true) }
+    // does not wait: none when there is nothing at the moment
+    pub func try_receive() -> ?T { return #receive(c.#box, false) }
+    // `for x in channel`
+    pub func next() -> ?T { return #receive(c.#box, true) }
+    // no more values: receivers get what is still there, then none
+    pub func close() {
+        unsafe {
+            b := c.#box
+            grt::lock(&b.state as ptr[u32])
+            b.closed = true
+            grt::__gw_add32(&b.came as ptr[u32], 1)
+            grt::__gw_add32(&b.left as ptr[u32], 1)
+            grt::unlock(&b.state as ptr[u32])
+            grt::sys_wake(&b.came as ptr[u32], true)
+            grt::sys_wake(&b.left as ptr[u32], true)
+        }
+    }
+    // how many values wait at the moment
+    pub func len() -> usize { unsafe { b := c.#box; grt::lock(&b.state as ptr[u32]); n := b.count; grt::unlock(&b.state as ptr[u32]); return n } }
+}
+for static Channel[type T] => {
+    __ABI pub func drop(mut inst: Channel[T]) -> void {
+        unsafe {
+            b := inst.#box
+            if b as usize == 0 { return }
+            inst.#box = 0 as ptr[ChannelBox[T]]
+            grt::lock(&b.state as ptr[u32])                    // (so that nobody frees it while we wake the last one)
+            left := grt::__gw_add_word(&b.handles as ptr[usize], 0 -% 1) - 1
+            if left == 1 && b.receivers > 0 {                  // the one that is left waits for something that cannot come any more
+                grt::__gw_add32(&b.came as ptr[u32], 1)
+                grt::sys_wake(&b.came as ptr[u32], true)
+            }
+            grt::unlock(&b.state as ptr[u32])
+            if left != 0 { return }
+            for b.count > 0 { __DROP_IN_PLACE(b.items[b.first]); b.first = (b.first + 1) % b.slots; b.count -= 1 }
+            if b.slots > 0 { grt::free(b.items as ptr[u8]) }
+            grt::free(b as ptr[u8])
+        }
+    }
+}
+func #grow[type T](b: ptr[ChannelBox[T]]) {
+    unsafe {
+        slots := if b.slots == 0 then 8 else b.slots * 2
+        items := grt::alloc(slots * sizeof(T)) as ptr[T]
+        for i in 0..b.count { grt::memcpy(&items[i] as ptr[u8], &b.items[(b.first + i) % b.slots] as ptr[u8], sizeof(T)) }
+        if b.slots > 0 { grt::free(b.items as ptr[u8]) }
+        b.items = items
+        b.slots = slots
+        b.first = 0
+    }
+}
+func #receive[type T](b: ptr[ChannelBox[T]], wait: bool) -> ?T {
+    unsafe {
+        grt::lock(&b.state as ptr[u32])
+        for b.count == 0 {
+            if !wait || b.closed || grt::__gw_load_word(&b.handles as ptr[usize]) == 1 { grt::unlock(&b.state as ptr[u32]); return none }
+            seen := b.came
+            b.receivers += 1
+            grt::unlock(&b.state as ptr[u32])
+            grt::sys_wait(&b.came as ptr[u32], seen)
+            grt::lock(&b.state as ptr[u32])
+            b.receivers -= 1
+        }
+        mut value: T
+        grt::memcpy(&value as ptr[u8], &b.items[b.first] as ptr[u8], sizeof(T))          // moved out of the ring
+        b.first = (b.first + 1) % b.slots
+        b.count -= 1
+        wake := b.senders > 0
+        if wake { grt::__gw_add32(&b.left as ptr[u32], 1) }
+        grt::unlock(&b.state as ptr[u32])
+        if wake { grt::sys_wake(&b.left as ptr[u32], false) }
+        return value
+    }
+}

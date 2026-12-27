@@ -1,0 +1,6 @@
+module geo::shapes::square
+import "circle"
+// ^^^ the file next to this one (a path import)
+
+pub func area(s: i64) -> i64 { return s * s }
+pub func fits_circle(s: i64) -> bool { c := geo::shapes::circle::Circle { r: s / 2 }; return geo::shapes::circle::area(c.r) <= area(s) }

@@ -1,0 +1,4 @@
+// error: drop() cannot be __UNSAFE
+struct Dog { n: i32 }
+for d: Dog => { __UNSAFE func drop() { } }
+func main() { }

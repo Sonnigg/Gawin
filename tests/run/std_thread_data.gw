@@ -1,0 +1,40 @@
+// needs: threads
+// targets: linux,windows
+import thread
+import rng
+import core::vector
+// text whose original goes away, containers, random numbers, programs and the environment from several threads
+struct Card { title: str  notes: core::vector::Vector[str]  more: ?str }
+func count_x(s: str) -> usize { os::sleep_ms(20); mut n: usize = 0; for c in s { if c == 120 { n += 1 } }; return n }
+func go() -> thread::Thread[usize], !!str {
+    mut b := String::new(200) else { return !!Error("m") }
+    for i in 0..100 { b.push(120) else { return !!Error("m") } }
+    return thread::start(count_x, b.as_str())
+}
+func show(c: Card) -> str { os::sleep_ms(20); mut s := c.title; for n in c.notes { s = "$(s)|$(n)" }; return "$(s)|$(c.more else "-")" }
+func deal() -> thread::Thread[str], !!str {
+    mut b := String::new(20) else { return !!Error("m") }
+    for i in 0..5 { b.push(97) else { return !!Error("m") } }
+    mut c := Card { title: b.as_str(), more: b.as_str(), .. }
+    c.notes.push_back("n$(1)")
+    return thread::start(show, c)
+}
+func roll(seed: u64) -> i64 { rng::seed(seed); mut s: i64 = 0; for i in 0..1000 { s += rng::int(1, 6) }; return s }
+func env(n: i32) -> i32 { mut bad := 0; for i in 0..200 { os::set_env("V$(n)", "$(i)"); if (os::getenv("V$(n)") else "") != "$(i)" { bad += 1 } }; return bad }
+func main() {
+    t := go() else { return }
+    u := deal() else { return }
+    mut junk: core::vector::Vector[str]
+    for i in 0..500 { junk.push_back("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy$(i)") }
+    println(t.join(), " ", u.join())
+    a := thread::start(roll, 7 as u64) else { return }
+    b := thread::start(roll, 7 as u64) else { return }
+    c := thread::start(roll, 8 as u64) else { return }
+    x := a.join(); y := b.join(); z := c.join()
+    println(x == y, " ", x == z, " ", rng::int(5, 5))
+    mut v: core::vector::Vector[thread::Thread[i32]]
+    for i in 0..4 { e := thread::start(env, i) else { return }; v.push_back(e) }
+    mut bad := 0
+    for e in v { bad += e.join() }
+    println("env ", bad, " ", thread::id(), " ", thread::cores() > 0)
+}

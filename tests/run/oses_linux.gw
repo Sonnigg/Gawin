@@ -1,0 +1,14 @@
+// targets: linux
+import oses
+import oses::linux
+
+func main() {
+    println(oses::os())
+    if oses::os() == oses::OS::Linux() { println("on Linux") }
+    pid := oses::linux::getpid()
+    println("pid ok: $(pid > 0)")
+    n := oses::linux::write(oses::linux::STDOUT, "raw write\n".ptr, 10) else { println("write failed: $(err)"); 0 }
+    println(n)
+    fd := oses::linux::open("/definitely/missing\0".ptr, oses::linux::O_RDONLY, 0) else { println("open errno $(err)"); -1 }
+    println(fd)
+}

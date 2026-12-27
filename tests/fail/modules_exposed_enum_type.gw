@@ -1,0 +1,4 @@
+// error: enum 'Tier' is private to module 'shop'
+import "../modules/shop"
+func f(t: shop::Tier) {}
+func main() {}

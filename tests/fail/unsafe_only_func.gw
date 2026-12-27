@@ -1,0 +1,13 @@
+// error: 'poke' can only be used in unsafe code
+// error: 'raw' can only be used in unsafe code
+// error: 'make' can only be used in unsafe code
+__UNSAFE func poke(v: i32) -> i32 { return v }
+struct Dog { n: i32 }
+for d: Dog => { __UNSAFE func raw() -> i32 { return d.n } }
+for static Dog => { __UNSAFE func make() -> Dog { return Dog { n: 1 } } }
+func call() { println(poke(1)) }
+func address() -> func(i32) -> i32 { return poke }
+func method(d: Dog) -> i32 { return d.raw() }
+func static_one() -> i32 { return Dog::make().n }
+func after() { unsafe { println(poke(1)) }; println(poke(2)) }
+func main() { }

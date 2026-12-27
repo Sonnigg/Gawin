@@ -1,0 +1,52 @@
+// C layouts: natural structs, __PACK[n] (C #pragma pack), unions and nested anonymous unions.
+// The expected output is what clang reports for the same C declarations on each target.
+struct A { c: u8, x: i64, s: i16 }
+__PACK[1] struct P1 { c: u8, x: i32, s: i16, p: ptr[void] }
+__PACK[2] struct P2 { c: u8, x: i32, d: u8, f: f64 }
+union U { c: u8, i: i32, d: f64, arr: [13]u8 }
+struct S {
+    tag: u8
+    variant["C"] u { i: i32, p: ptr[void] }
+    tail: i16
+}
+__PACK[4] struct P4 {
+    c: u8
+    d: f64
+    variant["C"] u { b: u8, q: i64 }
+}
+struct LI {
+    variant["C"] u {
+        struct["C"] parts { lo: u32, hi: i32 }
+        quad: i64
+    }
+}
+
+func off(base: usize, field: usize) -> usize { return field - base }
+
+func main() {
+    mut a := A { c: 1, x: 2, s: 3 }
+    mut p1 := P1 { c: 1, x: 2, s: 3, p: null_ptr() as ptr[void] }
+    mut p2 := P2 { c: 1, x: 2, d: 3, f: 4.5 }
+    mut s := S {}
+    mut p4 := P4 {}
+    unsafe {
+        print("$(sizeof(A)), $(off(&a as usize, &a.s as usize)), ")
+        print("$(sizeof(P1)), $(off(&p1 as usize, &p1.p as usize)), ")
+        print("$(sizeof(P2)), $(off(&p2 as usize, &p2.f as usize)), ")
+        print("$(sizeof(U)), ")
+        print("$(sizeof(S)), $(off(&s as usize, &s.tail as usize)), ")
+        print("$(sizeof(P4)), $(off(&p4 as usize, &p4.u as usize)), ")
+        println("$(sizeof(LI))")
+    }
+    // values survive the packed layouts
+    println("$(p1.c) $(p1.x) $(p1.s) $(p2.d) $(p2.f)")
+    // union members share storage
+    mut li := LI {}
+    li.u.parts.lo = 0x89ABCDEF
+    li.u.parts.hi = 0x01234567
+    println(li.u.quad == 0x0123456789ABCDEF)
+    mut u := U { i: 0x41424344 }
+    println(u.c == 0x44)
+    u.d = 0.0
+    println(u.i == 0)
+}

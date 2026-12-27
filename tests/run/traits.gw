@@ -1,0 +1,56 @@
+// traits: `for Name => { signatures }`; a type has a trait when it has the functions; bounds [type T: A + B]
+struct Point { x: i32, y: i32 }
+for p: Point => {
+    func as_str() -> str { return "($(p.x), $(p.y))" }       // not pub: fulfilling the pub trait Display is enough
+    func hash() -> u64 { return core::map::hash_combine(p.x.hash(), p.y.hash()) }
+}
+for static Point => {
+    func default() -> Point { return Point { x: 0, y: 0 } }
+}
+struct Plain { v: i32 }
+
+// a trait of this program, with a method and a static function
+for Shape => {
+    func area() -> f64
+    func name() -> str
+}
+for static Shape => {
+    func unit() -> Self
+}
+struct Square { side: f64 }
+for s: Square => {
+    func area() -> f64 { return s.side * s.side }
+    func name() -> str { return "square" }
+}
+for static Square => { func unit() -> Square { return Square { side: 1.0 } } }
+struct Circle { r: f64 }
+for c: Circle => {
+    func area() -> f64 { return 3.0 * c.r * c.r }
+    func name() -> str { return "circle" }
+}
+for static Circle => { func unit() -> Circle { return Circle { r: 1.0 } } }
+
+func show[type T: Display](value: T) { println("show: ", value.as_str()) }
+func make[type T: Default]() -> T { return T::default() }
+func describe[type T: Shape](s: T) { println(s.name(), " area ", s.area(), ", unit area ", T::unit().area()) }
+func both[type T: Display + Hash](v: T) -> str { return "$(v.as_str()) #$(v.hash() % 1000)" }
+func kind[type T](v: T) -> str {
+    const if T: Display { return "displayable" } else { return "plain" }
+}
+
+func main() {
+    p := Point { x: 1, y: 2 }
+    show(p)
+    show("text".to_string())
+    println(p)                                   // println uses Display
+    println(make[Point]())
+    describe(Square { side: 2.0 })
+    describe(Circle { r: 2.0 })
+    println(both(p) == both(Point { x: 1, y: 2 }))
+    println(kind(p), " ", kind(Plain { v: 1 }), " ", __IMPLEMENTS(Square, Shape), " ", __IMPLEMENTS(Plain, Shape))
+    mut seen := core::map::HashSet[Point]::new()
+    seen.insert(p)
+    seen.insert(Point { x: 1, y: 2 })
+    seen.insert(Point { x: 3, y: 4 })
+    println("distinct points: ", seen.len())
+}

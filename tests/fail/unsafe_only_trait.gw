@@ -1,0 +1,5 @@
+// error: 'Dog' cannot be used as 'dyn Barks': its bark is marked __UNSAFE
+struct Dog { n: i32 }
+for d: Dog => { __UNSAFE func bark() -> str { return "raw" } }
+for Barks => { func bark() -> str }
+func main() { unsafe { d: dyn Barks = Dog { n: 1 }; println(d.bark()) } }

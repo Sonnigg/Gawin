@@ -1,0 +1,13 @@
+func main() {
+    a: i64 := 1234567890123
+    b: i64 := 1000
+    println("div=$(a / b) mod=$(a % b)")
+    u: u64 := 18000000000000000000
+    println("udiv=$(u / 7) umod=$(u % 7)")
+    f := 1.0e12
+    println("f2i=$(f as i64) f2u=$(f as u64) i2f=$(a as f64) u2f=$(u as f64)")
+    g: f32 := 2.5
+    println("f32=$(g as f64) $(a as f32 as f64)")
+    c: i32 := -17
+    println("idiv=$(c / 5) imod=$(c % 5) udiv=$((c as u32) / 5)")
+}

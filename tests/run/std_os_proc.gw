@@ -1,0 +1,34 @@
+// std::os folders, file information, processes (capture, stderr, exit code, folder, environment, quoting), locks
+// targets: linux,windows
+func main() {
+    os::remove_all("gwos") else { println(err) }
+    os::make_dirs(os::path_join("gwos", os::path_join("a", "b"))) else { println("make_dirs: $(err)"); return }
+    os::write_text(os::path_join("gwos", "one.txt"), "1") else { println(err) }
+    entries := os::list_dir("gwos") else { println("list: $(err)"); return }
+    mut names := core::vector::Vector[str]::new() else { return }
+    for e in entries.as_slice() { names.push_back("$(e.name) dir=$(e.is_dir)") }
+    core::sort::sort(names.as_slice())                  // the order of a folder listing depends on the file system
+    for n in names.as_slice() { println("entry ", n) }
+    info := os::file_info(os::path_join("gwos", "one.txt")) else { println(err); return }
+    println("size ", info.size, " file ", info.is_file, " mtime>0 ", info.mtime_ns > 0)
+    os::rename(os::path_join("gwos", "one.txt"), os::path_join("gwos", "uno.txt")) else { println(err) }
+    println("renamed ", os::is_file(os::path_join("gwos", "uno.txt")))
+    r := os::run(["echo", "hello", "from echo"], os::Output::capture) else { println("run: $(err)"); return }
+    println("code ", r.code, " out [", r.out.trim(), "]")
+    r2 := os::run(["sh", "-c", "echo out; echo err >&2; exit 3"], os::Output::capture_all) else { println(err); return }
+    println("code ", r2.code, " out [", r2.out.trim(), "]")
+    r3 := os::run(["pwd"], os::Output::capture, "gwos") else { println(err); return }
+    println("cwd ends with gwos: ", r3.out.trim().ends_with("gwos"))
+    os::set_env("GW_TEST_VAR", "xyz")
+    r4 := os::run(["sh", "-c", "echo $GW_TEST_VAR"], os::Output::capture) else { println(err); return }
+    println("env [", r4.out.trim(), "] getenv ", os::getenv("GW_TEST_VAR") else "none")
+    q := os::run(["sh", "-c", "printf '%s|' \"$@\"", "x", "a b", "q\"uote", "back\\slash", ""], os::Output::capture) else { println(err); return }
+    println("quoting [", q.out, "]")
+    bad := os::run(["definitely-not-a-program-xyz"], os::Output::capture) else { println("expected: ", err); os::Ran { code: -1, out: "" } }
+    exe := os::exe_path() else { println(err); return }
+    println("exe ", os::base_name(exe).len > 0)
+    l := os::lock_file(os::path_join("gwos", "lock")) else { println("lock: $(err)"); return }
+    l.unlock()
+    os::remove_all("gwos") else { println(err) }
+    println("gone ", !os::is_dir("gwos"))
+}

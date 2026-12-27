@@ -1,0 +1,4 @@
+// error: module 'browser' only exists for the browser
+// help: build with --target browser-wasm32
+import browser
+func main() { }

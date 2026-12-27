@@ -1,0 +1,85 @@
+// targets: windows-x64,windows-x86,windows-arm64
+// the generated Win32 bindings (tools/gen_win32.py): real kernel32 calls, C struct sizes and a COM object
+import win32
+import win32::foundation
+import win32::system::console
+import win32::storage::file_system
+import win32::system::performance
+import win32::system::com
+import win32::ui::windows_and_messaging
+import win32::ui::input::keyboard_and_mouse
+import win32::system::threading
+import win32::graphics::gdi
+
+// a COM object written in Gawin: its first field is the vtable pointer, as COM requires
+struct Counter {
+    vtbl: ptr[win32::system::com::IUnknown_Vtbl]
+    refs: u32
+}
+
+stdcall func counter_query(this: ptr[win32::system::com::IUnknown], riid: ptr[win32::GUID], out: ptr[ptr[void]]) -> win32::foundation::HRESULT {
+    unsafe {
+        if riid[0].is(win32::system::com::IUnknown::iid()) {
+            out[0] = this as ptr[void]
+            this.AddRef()
+            return 0                            // S_OK
+        }
+        out[0] = null_ptr() as ptr[void]
+    }
+    return win32::foundation::E_NOINTERFACE
+}
+stdcall func counter_add_ref(this: ptr[win32::system::com::IUnknown]) -> u32 {
+    unsafe {
+        c := this as ptr[Counter]
+        c[0].refs += 1
+        return c[0].refs
+    }
+}
+stdcall func counter_release(this: ptr[win32::system::com::IUnknown]) -> u32 {
+    unsafe {
+        c := this as ptr[Counter]
+        c[0].refs -= 1
+        return c[0].refs
+    }
+}
+
+func main() {
+    unsafe {
+        // kernel32 through the generated declarations
+        out := win32::system::console::GetStdHandle(win32::system::console::STD_OUTPUT_HANDLE)
+        msg := "written by WriteFile\n"
+        bytes := msg.to_utf8()
+        mut written: u32 := 0
+        win32::storage::file_system::WriteFile(out, bytes.ptr as ptr[void], bytes.len as u32, &written as ptr[u32], null_ptr() as ptr[win32::system::io::OVERLAPPED])
+        println("bytes written: $(written)")
+        mut freq := win32::foundation::LARGE_INTEGER { QuadPart: 0 }
+        ok := win32::system::performance::QueryPerformanceFrequency(&freq as ptr[win32::foundation::LARGE_INTEGER])
+        println("frequency known: $(ok != 0 && freq.QuadPart > 0)")
+
+        // C layouts against the Windows SDK (sizeof in C)
+        p := __PTR_SIZE == 64
+        println("RECT $(sizeof(win32::foundation::RECT) == 16) POINT $(sizeof(win32::foundation::POINT) == 8) GUID $(sizeof(win32::GUID) == 16)")
+        println("WNDCLASSEXW $(sizeof(win32::ui::windows_and_messaging::WNDCLASSEXW) == (if p then 80 else 48))")
+        println("MSG $(sizeof(win32::ui::windows_and_messaging::MSG) == (if p then 48 else 28))")
+        println("INPUT $(sizeof(win32::ui::input::keyboard_and_mouse::INPUT) == (if p then 40 else 28))")
+        println("STARTUPINFOW $(sizeof(win32::system::threading::STARTUPINFOW) == (if p then 104 else 68))")
+        println("WIN32_FIND_DATAW $(sizeof(win32::storage::file_system::WIN32_FIND_DATAW) == 592)")
+        println("BITMAPINFOHEADER $(sizeof(win32::graphics::gdi::BITMAPINFOHEADER) == 40)")
+        println("VARIANT $(sizeof(win32::system::com::VARIANT) == (if p then 24 else 16))")
+        println("OVERLAPPED $(sizeof(win32::system::io::OVERLAPPED) == (if p then 32 else 20))")
+
+        // COM: calls go through the vtable with the stdcall convention
+        mut vt := win32::system::com::IUnknown_Vtbl { QueryInterface: counter_query, AddRef: counter_add_ref, Release: counter_release }
+        mut obj := Counter { vtbl: &vt as ptr[win32::system::com::IUnknown_Vtbl], refs: 1 }
+        unk := &obj as ptr[win32::system::com::IUnknown]
+        println("AddRef -> $(unk.AddRef())")
+        iid := win32::system::com::IUnknown::iid()
+        mut got: ptr[void] := null_ptr() as ptr[void]
+        hr := unk.QueryInterface(&iid as ptr[win32::GUID], &got as ptr[ptr[void]])
+        println("QueryInterface ok: $(win32::SUCCEEDED(hr)) same object: $(got as usize == unk as usize) refs: $(obj.refs)")
+        other := win32::system::com::IClassFactory::iid()
+        hr2 := unk.QueryInterface(&other as ptr[win32::GUID], &got as ptr[ptr[void]])
+        println("IClassFactory refused: $(hr2 == win32::foundation::E_NOINTERFACE)")
+        println("Release -> $(unk.Release()) $(unk.Release())")
+    }
+}

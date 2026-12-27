@@ -1,0 +1,216 @@
+// gwpm: the cache lock, resolving a project, building and checking
+module gwpm
+import semver
+
+// ---- one gwpm at a time touches the download cache; others wait
+mut cache_held: ?os::Lock = none
+mut cache_depth: i32 = 0
+
+func cache_lock() {
+    cache_depth += 1
+    if cache_depth > 1 { return }
+    make_dirs(gawin_home()) else { return }
+    p := join(gawin_home(), ".gwpm-lock")
+    l := os::try_lock_file(p) else {
+        if err == "busy" { status("Blocking", "waiting for another gwpm to finish with $(gawin_home())") }
+        w := os::lock_file(p) else { return }
+        cache_held = w
+        return
+    }
+    cache_held = l
+}
+func cache_unlock() {
+    cache_depth -= 1
+    if cache_depth > 0 { return }
+    h := cache_held
+    if h != none { h.unlock(); cache_held = none }
+}
+
+// ---- resolving
+pub struct ResolveOpts {
+    pub:
+    refresh: bool
+    only: core::vector::Vector[str]
+    write_lock: bool
+    show_changes: bool
+}
+func resolve_opts() -> ResolveOpts { return ResolveOpts { refresh: false, only: strs(), write_lock: true, show_changes: false } }
+
+pub struct BuildOpts {
+    pub:
+    target: str
+    opt: str
+    unchecked: bool
+    extra: core::vector::Vector[str]
+}
+func build_opts() -> BuildOpts { return BuildOpts { target: "", opt: "", unchecked: false, extra: strs() } }
+
+for mut g: Gwpm => {
+    func resolve_project(m: &Manifest, o: &ResolveOpts) -> !!Fail {
+        cache_lock()
+        g.resolve_locked(m, o) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+    }
+    func resolve_locked(m: &Manifest, o: &ResolveOpts) -> !!Fail {
+        g.res = new_resolver()
+        g.res.root = m.clone()
+        g.res.refresh = o.refresh
+        for n in o.only.as_slice() { g.res.refresh_only.push_back(n) }
+        old_lock := read_lock(m.dir) else { return !!Error(err) }
+        g.res.lock = normalize_lock(&old_lock, m.dir)
+        if m.deps.len() > 0 { status("Resolving", "dependencies of $(m.name)") }
+        g.resolve() else { return !!Error(err) }
+        text := g.lock_text()
+        lp := join(m.dir, LOCK)
+        mut old := ""
+        if os::is_file(lp) { old = read_file(lp) else { return !!Error(err) } }
+        if m.deps.len() == 0 && !os::is_file(lp) { return }
+        if no_cr(old) == text { return }
+        if locked {
+            return !!Error(fail("$(LOCK) is out of date and --locked was given",
+                if old.len == 0 then "run `gwpm install` and commit gawin.lock" else "run `gwpm install` (or `gwpm update`) and commit the new gawin.lock"))
+        }
+        if o.show_changes || old.len > 0 {
+            for p in g.res.chosen.as_slice() {
+                v := p.version.as_str()
+                li := find_lock(&old_lock, p.name)
+                if li == none { if old.len > 0 { status("Adding", "$(p.name) $(v)") } }
+                else {
+                    b := old_lock.as_slice()[li].version
+                    if b != v { status("Updating", "$(p.name) $(b) -> $(v)") }
+                }
+            }
+            mut gone := strs()
+            for l in old_lock.as_slice() { gone.push_back(l.name) }
+            core::sort::sort(gone.as_slice())
+            for n in gone.as_slice() {
+                if g.res.chosen_index(n) == none {
+                    li := find_lock(&old_lock, n) else { continue }
+                    status("Removing", "$(n) $(old_lock.as_slice()[li].version)")
+                }
+            }
+        }
+        if o.write_lock {
+            write_file(lp, text) else { return !!Error(err) }
+            k := g.res.chosen.len()
+            if m.deps.len() > 0 { status("Locked", "$(k) package$(if k == 1 then "" else "s") in $(LOCK)") }
+        }
+    }
+}
+
+for g: Gwpm => {
+    func include_args() -> core::vector::Vector[str] {
+        mut a := strs()
+        a.push_back("-I")
+        a.push_back(g.res.root.src_dir())
+        for p in g.res.chosen.as_slice() { a.push_back("-I"); a.push_back(p.manifest.src_dir()) }
+        return a
+    }
+    func check_gawin_version() -> !!Fail {
+        need_gawin(&g.res.root) else { return !!Error(err) }
+        for p in g.res.chosen.as_slice() { need_gawin(&p.manifest) else { return !!Error(err) } }
+    }
+    func check_file(o: &BuildOpts, f: str, target: str) -> i32, !!Fail {
+        mut cmd := strs()
+        cmd.push_back(find_gawinc())
+        cmd.push_back("check")
+        cmd.push_back("--target")
+        cmd.push_back(target)
+        for x in g.include_args().as_slice() { cmd.push_back(x) }
+        for x in o.extra.as_slice() { cmd.push_back(x) }
+        cmd.push_back(f)
+        res := exec(cmd.as_slice(), os::Output::inherit)
+        if !res.started { return !!Error(fail("gawinc was not found", "run setup, or set GAWINC to the compiler")) }
+        return res.code
+    }
+    // the executable, or "" for a library (which is type-checked)
+    func build_project(o: &BuildOpts, for_run: bool) -> str, !!Fail {
+        m := &g.res.root
+        g.check_gawin_version() else { return !!Error(err) }
+        main := main_file(m) else { return !!Error(err) }
+        target := if o.target.len > 0 then o.target else if for_run || m.targets.len() == 0 then host_target() else m.targets.as_slice()[0]
+        if main.len == 0 {
+            lib := lib_file(m)
+            if lib.len == 0 { return !!Error(fail("nothing to build: no src/main.gw, no \"main\" and no src/$(m.name).gw in $(m.dir)")) }
+            if for_run { return !!Error(fail("$(m.name) is a library (it has no src/main.gw or \"main\"); there is nothing to run")) }
+            status("Checking", "$(m.name) $(m.version.as_str()) (library, $(target))")
+            code := g.check_file(o, lib, target) else { return !!Error(err) }
+            if code != 0 { return !!Error(fail("could not compile $(m.name)")) }
+            return ""
+        }
+        out_dir := join(join(m.dir, "target"), target)
+        make_dirs(out_dir) else { return !!Error(err) }
+        out := join(out_dir, m.name)
+        status("Compiling", "$(m.name) $(m.version.as_str()) ($(target))")
+        mut cmd := strs()
+        for x in [find_gawinc(), "build", "--target", target, "-o", out] { cmd.push_back(x) }
+        if o.opt.len > 0 { cmd.push_back(o.opt) }
+        if o.unchecked { cmd.push_back("--unchecked") }
+        if verbose { cmd.push_back("-v") }
+        for x in g.include_args().as_slice() { cmd.push_back(x) }
+        for x in o.extra.as_slice() { cmd.push_back(x) }
+        cmd.push_back(main)
+        mut res := Result { code: 0, out: "", started: false }
+        if verbose { res = exec(cmd.as_slice(), os::Output::inherit) }
+        else {                                   // gawinc's diagnostics as they are, without its own "built ..." line
+            res = exec(cmd.as_slice(), os::Output::capture_all)
+            mut keep := ""
+            body := if res.out.ends_with("\n") then res.out.substr(0, (res.out.len - 1) as isize) else res.out
+            if body.len > 0 || res.out.len > 0 {
+                for l in body.split(10) {
+                    if l.starts_with("built ") { continue }
+                    keep = "$(keep)$(l)\n"
+                }
+            }
+            if keep.len > 0 { eprint(keep) }
+        }
+        if !res.started { return !!Error(fail("gawinc was not found", "run setup, or set GAWINC to the compiler")) }
+        if res.code != 0 { return !!Error(fail("could not compile $(m.name)")) }
+        exe := "$(out)$(exe_suffix(target))"
+        here := os::cwd() else ""
+        rel := if here.len > 0 then relative(exe, here) else ""
+        status("Finished", if rel.len == 0 then exe else rel)
+        return exe
+    }
+}
+
+func need_gawin(m: &Manifest) -> !!Fail {
+    if m.gawin_req.len == 0 { return }
+    req := semver::parse_req(m.gawin_req) else { return }
+    v := gawinc_version() else {
+        warn("could not ask gawinc for its version; $(m.name) needs gawin $(m.gawin_req)")
+        return
+    }
+    if !req.matches(&v) { return !!Error(fail("$(m.name) needs gawin $(m.gawin_req), but gawinc is $(v.as_str())", "update Gawin (run setup again from a newer checkout)")) }
+}
+
+func main_file(m: &Manifest) -> str, !!Fail {
+    if m.main.len > 0 {
+        p := join(m.dir, m.main)
+        if !exists(p) { return !!Error(fail("\"main\" in $(MANIFEST) names $(m.main), which does not exist")) }
+        return p
+    }
+    a := join(join(m.dir, m.src), "main.gw")
+    if os::is_file(a) { return a }
+    b := join(m.dir, "main.gw")
+    if os::is_file(b) { return b }
+    return ""
+}
+func lib_file(m: &Manifest) -> str {
+    a := join(m.src_dir(), "$(m.name).gw")
+    if os::is_file(a) { return a }
+    b := join(m.dir, "$(m.name).gw")
+    if os::is_file(b) { return b }
+    return ""
+}
+
+func find_project_dir() -> str, !!Fail {
+    mut d := os::cwd() else { return !!Error(fail("cannot read the current folder: $(err)")) }
+    for true {
+        if os::is_file(join(d, MANIFEST)) { return d }
+        p := parent(d)
+        if p.len == 0 || p == d { break }
+        d = p
+    }
+    return !!Error(fail("could not find $(MANIFEST) in this folder or any parent folder", "create a package with `gwpm init` or `gwpm new <name>`"))
+}

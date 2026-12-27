@@ -1,0 +1,19 @@
+func main() {
+    c: core::chars::Char = 0xE9
+    println(c.is_alpha())
+    println(c.to_upper())
+    println(c.to_str())
+    a: u8 = 'q'
+    println(a.to_str())
+    mut s := core::strings::String::from_char(0x41) else { return }
+    s.push_char(0x20AC) else { return }
+    println(s.as_str())
+    o: ?i32 = 3
+    v := o.unpack() else { println(err); 0 }
+    println(v)
+    n: ?i32 = none
+    w := n.unpack() else { println(err); 0 }
+    println(w)
+    println(o.is_none())
+    println(core::unicode::is_whitespace(0x3000))
+}

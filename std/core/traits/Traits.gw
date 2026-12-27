@@ -1,0 +1,41 @@
+module std::core::traits, core::traits, traits
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+//
+// The traits of the core library. A trait is a list of functions: a type has the trait when it has all of them
+// (nothing has to be declared - a type with a matching `as_str()` is a Display). Ask for traits in generics:
+//
+//     func show[type T: Display](value: T) { println(value.as_str()) }
+//     func index[type K: Hash + Display](key: K) -> u64 { ... }
+//
+// or test for one at compile time:
+//
+//     const if T: Display { ... } else { ... }
+//
+// Declare your own the same way: `for Name => { func ... }` for methods, `for static Name => { func ... }` for
+// functions called on the type (`Self` is the type that has the trait).
+
+// can be written as text: println, print and "$(x)" use as_str() for a type that has it (String has it)
+pub for Display => {
+    func as_str() -> str
+}
+
+// can be a HashMap key or HashSet element (with ==); every integer type, bool, char, str and String have it
+pub for Hash => {
+    func hash() -> u64
+}
+
+// has a default value: T::default()
+pub for static Default => {
+    func default() -> Self
+}
+
+// can be cloned via a clone method that returns Self (optionally-accessed errors via ?void(!!E))
+pub for Cloneable => {
+    func clone() -> Self
+}
+
+// can be dropped via .drop()
+pub for Droppable => {
+    func drop() -> void
+}

@@ -1,0 +1,4 @@
+// error: trait 'Priced' in the bound 'T: shop::Priced' of 'g' is private to module 'shop'
+import "../modules/shop"
+func g[type T: shop::Priced](v: T) -> i64 { return 0 }
+func main() { println(g(shop::Item::new("a", 1))) }

@@ -1,0 +1,214 @@
+// decimal text -> f64, correctly rounded (the nearest double, ties to even), with whole numbers of any size
+module gawinc
+import core::vector
+
+func big_mul_add(n: &Vector[u32], f: u64, add: u64) {
+    mut carry := add
+    w := n.as_slice()
+    for i in 0..w.len { x := w[i] as u64 * f + carry; w[i] = (x & 0xFFFFFFFF) as u32; carry = x >> 32 }
+    if carry > 0 { n.push_back(carry as u32) }
+}
+func big_bits(n: &Vector[u32]) -> i64 {
+    w := n.as_slice()
+    if w.len == 0 { return 0 }
+    mut top := w[w.len - 1]
+    mut b: i64 = (w.len as i64 - 1) * 32
+    for top > 0 { b += 1; top = top >> 1 }
+    return b
+}
+func big_shl(n: &Vector[u32], by: i64) -> Vector[u32] {
+    mut r: Vector[u32]
+    for i in 0..by / 32 { r.push_back(0) }
+    s := (by % 32) as u64
+    mut carry: u64 = 0
+    for x in n { v := (x as u64 << s) | carry; r.push_back((v & 0xFFFFFFFF) as u32); carry = v >> 32 }
+    if carry > 0 { r.push_back(carry as u32) }
+    return r
+}
+func big_trim(n: &Vector[u32]) -> usize {          // how many words count
+    w := n.as_slice()
+    mut k := w.len
+    for k > 0 && w[k - 1] == 0 { k -= 1 }
+    return k
+}
+func big_less(a: &Vector[u32], b: &Vector[u32]) -> bool {
+    n := big_trim(a)
+    m := big_trim(b)
+    if n != m { return n < m }
+    x := a.as_slice()
+    y := b.as_slice()
+    mut i := n
+    for i > 0 { i -= 1; if x[i] != y[i] { return x[i] < y[i] } }
+    return false
+}
+func big_sub(a: &Vector[u32], b: &Vector[u32]) {     // a -= b, for a >= b
+    x := a.as_slice()
+    y := b.as_slice()
+    mut borrow: u64 = 0
+    for i in 0..x.len {
+        take_away := (if i < y.len then y[i] as u64 else 0) + borrow
+        v := x[i] as u64
+        if v >= take_away { x[i] = (v - take_away) as u32; borrow = 0 }
+        else { x[i] = (v + 0x100000000 - take_away) as u32; borrow = 1 }
+    }
+}
+
+func bits_to_f64(b: u64) -> f64 { unsafe { return *(&b as ptr[f64]) } }
+func f64_to_bits(d: f64) -> u64 { unsafe { return *(&d as ptr[u64]) } }
+
+// digits, `_`, one `.`, an exponent: what the lexer accepts as a float
+func parse_f64(s: Text) -> f64 {
+    mut n: Vector[u32]
+    mut e: i64 = 0
+    mut fraction := false
+    mut i: usize = 0
+    for i < s.len {
+        c := s.data[i]
+        if c == 'e' || c == 'E' { break }
+        if c == '.' { fraction = true }
+        else if c != '_' { big_mul_add(&n, 10, (c - '0') as u64); if fraction { e -= 1 } }
+        i += 1
+    }
+    if i < s.len {
+        neg := s.data[i + 1] == '-'
+        if neg || s.data[i + 1] == '+' { i += 1 }
+        mut x: i64 = 0
+        for k in i + 1..s.len { if x < 100000 { x = x * 10 + (s.data[k] - '0') as i64 } }
+        e += if neg then -x else x
+    }
+    if big_trim(&n) == 0 { return 0.0 }
+    if e > 400 { return bits_to_f64(0x7FF0000000000000) }
+    if e < -400 - s.len as i64 { return 0.0 }
+    mut d: Vector[u32]
+    d.push_back(1)
+    for k in 0..(if e < 0 then -e else e) { if e > 0 { big_mul_add(&n, 10, 0) } else { big_mul_add(&d, 10, 0) } }
+    // n / d = q * 2^-shift with q of 54 or 55 bits (fewer for numbers below the normal range)
+    mut shift := 54 - (big_bits(&n) - big_bits(&d))
+    if shift > 1075 { shift = 1075 }
+    num := if shift > 0 then big_shl(&n, shift) else big_shl(&n, 0)
+    den := if shift < 0 then big_shl(&d, -shift) else big_shl(&d, 0)
+    mut q: u64 = 0
+    mut bit: i64 = 56
+    for bit > 0 {
+        bit -= 1
+        part := big_shl(&den, bit)
+        if !big_less(&num, &part) { big_sub(&num, &part); q = q | (1 as u64 << bit as u64) }
+    }
+    mut sticky := big_trim(&num) > 0
+    // down to 53 bits
+    mut exp := -shift                                 // the value is q * 2^exp
+    mut drop: u64 = 0
+    for q >> drop >= 0x20000000000000 { drop += 1 }
+    if exp + (drop as i64) < -1074 { drop = (-1074 - exp) as u64 }
+    if drop > 0 {
+        half := 1 as u64 << (drop - 1)
+        rest := q & ((1 as u64 << drop) - 1)
+        q = q >> drop
+        exp += drop as i64
+        if rest > half || (rest == half && (sticky || q & 1 == 1)) { q += 1 }
+        if q == 0x20000000000000 { q = q >> 1; exp += 1 }
+    }
+    if q < 0x10000000000000 { return bits_to_f64(q) }                          // below the normal range
+    biased := exp + 1075
+    if biased >= 2047 { return bits_to_f64(0x7FF0000000000000) }
+    return bits_to_f64((biased as u64 << 52) | (q & 0xFFFFFFFFFFFFF))
+}
+// like printf's %f: six digits after the point
+func fixed6(d: f64) -> Text {
+    neg := d < 0.0
+    x := (if neg then -d else d) * 1000000.0
+    mut n := x as u64
+    r := x - n as f64
+    if r > 0.5 || (r == 0.5 && n & 1 == 1) { n += 1 }
+    mut tail: Text = "$(n % 1000000)"
+    for tail.len < 6 { tail = "0$(tail)" }
+    return "$(if neg then "-" else "")$(n / 1000000).$(tail)"
+}
+
+// ---- binary128 in LLVM's notation 0xL<low 64 bits><high 64 bits>
+func upper_hex(v: u64) -> Text {
+    digits: Text := "0123456789ABCDEF"
+    mut s := Buf { .. }
+    for i in 0..16 { s.byte(digits.data[((v >> ((15 - i) * 4) as u64) & 15) as usize]) }
+    return s.text()
+}
+func quad_bits(hi: u64, lo: u64) -> Text { return "0xL$(upper_hex(lo))$(upper_hex(hi))" }
+const SIGN: u64 := 0x8000000000000000
+func quad_of(d: f64) -> Text {
+    u := f64_to_bits(d)
+    sign := u & SIGN
+    mut e := (u >> 52) & 0x7FF
+    mut m := u & 0xFFFFFFFFFFFFF
+    if e == 0x7FF { return quad_bits(sign | 0x7FFF000000000000 | (if m != 0 then 0x800000000000 as u64 else 0), 0) }
+    if e == 0 && m == 0 { return quad_bits(sign, 0) }
+    mut biased := e as i64 + 16383 - 1023
+    if e == 0 { biased += 1; for m >> 52 == 0 { m = m << 1; biased -= 1 }; m = m & 0xFFFFFFFFFFFFF }
+    e = biased as u64
+    return quad_bits(sign | (e << 48) | (m >> 4), m << 60)
+}
+func quad_text(s: Text, neg: bool) -> Text {
+    sign: u64 = if neg then SIGN else 0
+    mut n: Vector[u32]
+    mut d: Vector[u32]
+    d.push_back(1)
+    mut e: i64 = 0
+    mut fraction := false
+    mut i: usize = 0
+    for i < s.len && s.data[i] != 'e' && s.data[i] != 'E' {
+        if s.data[i] == '.' { fraction = true }
+        else if s.data[i] != '_' { big_mul_add(&n, 10, (s.data[i] - '0') as u64); if fraction { e -= 1 } }
+        i += 1
+    }
+    if i < s.len { e += exponent_at(s, i + 1) }
+    if big_trim(&n) == 0 { return quad_bits(sign, 0) }
+    if e > 5000 { return quad_bits(sign | 0x7FFF000000000000, 0) }
+    if e < -5100 - s.len as i64 { return quad_bits(sign, 0) }
+    for k in 0..(if e < 0 then -e else e) { if e > 0 { big_mul_add(&n, 10, 0) } else { big_mul_add(&d, 10, 0) } }
+    mut shift := 114 - (big_bits(&n) - big_bits(&d))
+    if shift > 16495 { shift = 16495 }
+    num := if shift > 0 then big_shl(&n, shift) else big_shl(&n, 0)
+    mut part := if shift < 0 then big_shl(&d, 115 - shift) else big_shl(&d, 115)
+    mut qh: u64 = 0
+    mut ql: u64 = 0
+    for k in 0..116 {
+        qh = (qh << 1) | (ql >> 63)
+        ql = ql << 1
+        if !big_less(&num, &part) { big_sub(&num, &part); ql = ql | 1 }
+        big_half(&part)
+    }
+    mut sticky := big_trim(&num) > 0
+    mut ex := -shift
+    mut drop: i64 = 0
+    for drop < 15 && qh >> (49 + drop) as u64 != 0 { drop += 1 }
+    if ex + drop < -16494 { drop = -16494 - ex }
+    for k in 0..drop {                          // one bit at a time; the last one decides the rounding
+        b := ql & 1 == 1
+        ql = (ql >> 1) | (qh << 63)
+        qh = qh >> 1
+        ex += 1
+        if k + 1 < drop { sticky = sticky || b }
+        else if b && (sticky || ql & 1 == 1) {
+            ql = ql +% 1
+            if ql == 0 { qh += 1 }
+            if qh >> 49 != 0 { ql = (ql >> 1) | (qh << 63); qh = qh >> 1; ex += 1 }
+        }
+    }
+    if qh >> 48 == 0 { return quad_bits(sign | qh, ql) }
+    biased := ex + 112 + 16383
+    if biased >= 32767 { return quad_bits(sign | 0x7FFF000000000000, 0) }
+    return quad_bits(sign | (biased as u64 << 48) | (qh & 0xFFFFFFFFFFFF), ql)
+}
+func big_half(n: &Vector[u32]) {
+    w := n.as_slice()
+    mut carry: u32 = 0
+    mut i := w.len
+    for i > 0 { i -= 1; x := w[i]; w[i] = (x >> 1) | (carry << 31); carry = x & 1 }
+}
+func exponent_at(s: Text, from: usize) -> i64 {
+    neg := s.data[from] == '-'
+    mut i := if neg || s.data[from] == '+' then from + 1 else from
+    mut x: i64 = 0
+    for i < s.len { if x < 99999 { x = x * 10 + (s.data[i] - '0') as i64 }; i += 1 }
+    if x > 99999 { x = 99999 }
+    return if neg then -x else x
+}

@@ -1,0 +1,12 @@
+// 64- and 32-bit division and remainder with values only known at run time (runtime helpers on 32-bit targets)
+func main() {
+    mut a: u64 = 12923355070828475994
+    mut n: u64 = 10
+    mut x: i64 = -12923355070
+    mut m: i64 = 7
+    mut u: u32 = 4000000001
+    mut v: u32 = 7
+    mut s: i32 = -100
+    mut t: i32 = 7
+    println(a / n, " ", a % n, " ", x / m, " ", x % m, " ", u / v, " ", u % v, " ", s / t, " ", s % t)
+}

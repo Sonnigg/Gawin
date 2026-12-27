@@ -1,0 +1,4 @@
+// the file name differs from the module name: `import fancy_name` finds it by its `module` line
+module fancy_name
+
+pub func hi() -> i32 { return 7 }

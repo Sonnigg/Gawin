@@ -1,0 +1,256 @@
+// Values that are known at compile time.
+module gawinc
+import core::vector
+
+func const_int(c: Const) -> i64 {
+    return match c {
+        Const::Int(i) then i
+        Const::Bool(b) then if b then 1 else 0
+        default then 0
+    }
+}
+func const_f64(c: Const) -> f64 {
+    return match c {
+        Const::Float(f) then f
+        Const::Int(i) then i as f64
+        default then 0.0
+    }
+}
+func is_str(c: Const) -> bool { return match c { Const::Str(s) then true
+    default then false } }
+func is_float(c: Const) -> bool { return match c { Const::Float(f) then true
+    default then false } }
+func text_in(c: Const) -> Text { return match c { Const::Str(s) then s
+    default then "" } }
+
+for *mut c: Compiler => {
+    // the value of an expression, none when it is not a compile-time constant
+    func ceval(i: usize, file: str) -> ?Const, !!Diag {
+        if i == 0 { return none }
+        e := c.ast.ex(i)
+        match e.kind {
+            .int, .char then return Const::Int(e.iv as i64)
+            .float then return Const::Float(parse_f64(e.s))
+            .boolean then return Const::Bool(e.bv)
+            .text then return Const::Str(e.s)
+            .interp then { s := c.ct_string(i, file) else { return !!Error(err) }; return Const::Str(s) }
+            .field then { if e.s == "__name" && e.a != 0 { return Const::Str(c.var_name(e.a)) }; return none }
+            .cast then { r := c.ceval(e.a, file) else { return !!Error(err) }; return r }
+            .ident then { r := c.ceval_name(e, file) else { return !!Error(err) }; return r }
+            .unary then {
+                v := c.ceval(e.a, file) else { return !!Error(err) }
+                a := v else { return none }
+                if e.s == "!" { return Const::Bool(!truthy(a)) }
+                match a {
+                    Const::Int(n) then {
+                        if e.s == "-" { return Const::Int(0 -% n) }
+                        if e.s == "~" { return Const::Int(~n) }
+                    }
+                    Const::Float(f) then { if e.s == "-" { return Const::Float(-f) } }
+                    default then { }
+                }
+                return none
+            }
+            .size_of then { r := c.ceval_type_question(e, file) else { return !!Error(err) }; return r }
+            .binary then {
+                v := c.ceval(e.a, file) else { return !!Error(err) }
+                a := v else { return none }
+                if e.s == "&&" && !truthy(a) { return Const::Bool(false) }
+                if e.s == "||" && truthy(a) { return Const::Bool(true) }
+                w := c.ceval(e.b, file) else { return !!Error(err) }
+                b := w else { return none }
+                if e.s == "&&" || e.s == "||" { return Const::Bool(truthy(b)) }
+                return fold(e.s, a, b)
+            }
+            default then return none
+        }
+        return none
+    }
+    func ceval_name(e: &Expr, file: str) -> ?Const, !!Diag {
+        if c.ct_depth > 100 { return !!Error(diag(file, e.pos, "the constant '$(e.s)' is defined by itself", "one of the constants in this circle needs a value of its own")) }
+        c.ct_depth += 1
+        r := c.ceval_name_in(e, file) else { c.ct_depth -= 1; return !!Error(err) }
+        c.ct_depth -= 1
+        return r
+    }
+    func ceval_name_in(e: &Expr, file: str) -> ?Const, !!Diag {
+        n := e.s
+        if n == "__MYOS" { return Const::Str(c.tg.os) }
+        if n == "__OS_DEFAULT" { return Const::Str(if c.tg.wide_text() then "u16" else "u8") }
+        if n == "__PTR_SIZE" { return Const::Int(c.tg.ptr_bits as i64) }
+        if n == "__ARCH" { return Const::Str(c.tg.arch) }
+        if n == "__TARGET" { return Const::Str(c.tg.name) }
+        // the caller's position when used as a default argument (`line: i32 = __LINE`), else where it is written
+        if n == "__LINE" { return Const::Int(pos_line(if c.call_site_pos != 0 then c.call_site_pos else e.pos) as i64) }
+        if n == "__FILE" { return Const::Str((if c.call_site_pos != 0 then c.call_site_file else file).to_utf8()) }
+        if e.path.len() <= 1 { v := c.ct_ints.get(n); if v { return Const::Int(*v) } }
+        g := c.f().csub.get(n)
+        if g { return g }
+        last: Text = if e.path.len() == 0 then n else e.path.as_slice()[e.path.len() - 1]
+        if e.path.len() >= 2 {                                  // Enum::member
+            en := c.find(&c.enums, all_but_last(n), c.cur_module, c.cur_file) else { return !!Error(err) }
+            if en != 0 {
+                d := c.ast.enums.at(en)
+                mut next: i64 = 0
+                for m in d.members {
+                    if m.value != 0 { v := c.ceval(m.value, d.file) else { return !!Error(err) }; if v { next = const_int(v) } }
+                    if m.name == last { return Const::Int(next) }
+                    next += 1
+                }
+            }
+        }
+        k := c.find(&c.consts, if e.path.len() >= 2 then n else last, c.cur_module, c.cur_file) else { return !!Error(err) }
+        if k == 0 { return none }
+        d := c.ast.consts.at(k)
+        r := c.ceval(d.value, d.file) else { return !!Error(err) }
+        return r
+    }
+    func ceval_type_question(e: &Expr, file: str) -> ?Const, !!Diag {
+        if e.s.len == 0 {                                       // sizeof(Pack)
+            t := c.ast.ty(e.ty)
+            if t.kind == TypeKind::named && t.args.len() == 0 { p := c.lookup_pack(t.name); if p != 0 { return Const::Int(c.types.at(p).items.len() as i64) } }
+            return none
+        }
+        if c.cur == 0 { return none }
+        t := c.resolve_type(e.ty, &c.f().subst, c.cur_module, c.cur_file) else { return none }
+        y := c.types.at(t)
+        if e.s == "__KIND" { return Const::Str(c.kind_name(t)) }
+        if e.s == "__HAS_DROP" { return Const::Bool(c.has_drop(t) && !c.is_counted(t)) }
+        if e.s == "__SENDABLE" { return Const::Bool(c.sendable(t)) }
+        if e.s == "__COPYABLE" { return Const::Bool(!c.has_drop(t) || c.is_counted(t)) }
+        if e.s == "__HAS" { return Const::Bool(e.path.len() > 0 && c.has_method(t, e.path.as_slice()[0])) }
+        if e.s == "__IMPLEMENTS" {                              // __IMPLEMENTS(T, Display + Hash), also written `const if T: Display`
+            mut all := true
+            for n in e.path {
+                id := c.find_trait(n, c.cur_module)
+                if id == 0 { return !!Error(diag(file, e.pos, "unknown trait '$(n)'", "a trait is declared as `for $(n) => { func ... }`")) }
+                c.rec_type(n, e.pos)
+                tr := c.ast.traits.at(id)
+                why := c.hidden_reason(tr.name, tr.is_pub, tr.module_name, tr.file, c.cur_module, file)
+                if why.len > 0 { return !!Error(diag(file, e.pos, "trait '$(tr.name)' is $(why)", c.vis_hint(tr.name, why, tr.module_name, tr.file))) }
+                l := c.lacks(t, id) else { return !!Error(err) }
+                if l.len > 0 { all = false }
+            }
+            return Const::Bool(all)
+        }
+        if e.s == "__SIGNED" { return Const::Bool(y.kind == Kind::int && y.sign && t != c.t_char) }
+        n := if t == c.t_char then 32 else if y.kind == Kind::int || y.kind == Kind::float then y.bits else if y.kind == Kind::boolean then 1 else
+            if y.kind == Kind::text then (if t == c.t_str16 then 16 else 8) else if y.kind == Kind::pointer || y.kind == Kind::function || y.kind == Kind::reference then c.tg.ptr_bits else 0
+        return Const::Int(n as i64)
+    }
+    func kind_name(t: usize) -> Text {
+        y := c.types.at(t)
+        return match y.kind {
+            .unit then "void"
+            .boolean then "bool"
+            .int then if t == c.t_char then "char" else "int"
+            .float then "float"
+            .pointer then "ptr"
+            .reference then "ref"
+            .slice then "slice"
+            .text then "str"
+            .record then if c.struct_infos.at(y.info).is_union then "union" else "struct"
+            .choice then "enum"
+            .array then "array"
+            .never then "never"
+            .nothing then "none"
+            .opt then "optional"
+            .error then "error"
+            .union_of then if c.var_infos.at(y.info).is_err_union then "result" else "variant"
+            .pack then "pack"
+            .function then "func"
+            .dynamic then "dyn"
+        }
+    }
+    func has_method(t0: usize, name: Text) -> bool {           // like a call: `r.as_str()` works on a &String
+        t := if c.types.at(t0).kind == Kind::reference then c.types.at(t0).elem else t0
+        mut sub: Subst
+        f := c.find_method(t, name, false, &sub, false) else 0
+        return f != 0 && !c.ast.fun(f).is_guarded
+    }
+    // the types of a variadic type parameter of the function being compiled, 0 when the name is none
+    func lookup_pack(name: Text) -> usize { t := c.f().subst.get(name); return if t != 0 && c.types.at(t).kind == Kind::pack then t else 0 }
+
+    // `x.__name`: the name of a variable
+    func var_name(i: usize) -> Text {
+        if i == 0 { return "" }
+        e := c.ast.ex(i)
+        return match e.kind {
+            .ident then {
+                if e.path.len() > 1 { return join_path(&e.path) }
+                known := c.f().csub.get("#name:$(e.s)")         // the name of the caller's variable
+                if known { return text_in(known) }
+                e.s
+            }
+            .field then {
+                b: Text = if e.s == "__name" then "" else c.var_name(e.a)
+                if b.len == 0 { return "" }
+                "$(b).$(e.s)"
+            }
+            .addr_of, .deref then c.var_name(e.a)
+            default then ""
+        }
+    }
+    func ct_string(i: usize, file: str) -> Text, !!Diag {
+        if i == 0 { return "" }
+        e := c.ast.ex(i)
+        if e.kind == ExprKind::text { return e.s }
+        if e.kind == ExprKind::interp {
+            mut out: Text = ""
+            for p in e.args { s := c.ct_string(c.named_part(p), file) else { return !!Error(err) }; out = "$(out)$(s)" }
+            return out
+        }
+        v := c.ceval(i, file) else { return !!Error(err) }
+        x := v else { return !!Error(diag(file, e.pos, "this must be a compile-time constant")) }
+        return match x {
+            Const::Int(n) then "$(n)"
+            Const::Str(s) then s
+            Const::Bool(b) then if b then "true" else "false"
+            Const::Float(f) then fixed6(f)
+        }
+    }
+}
+
+func compare(o: Text, less: bool, same: bool) -> ?Const {
+    if o == "==" { return Const::Bool(same) }
+    if o == "!=" { return Const::Bool(!same) }
+    if o == "<" { return Const::Bool(less) }
+    if o == ">" { return Const::Bool(!less && !same) }
+    if o == "<=" { return Const::Bool(less || same) }
+    if o == ">=" { return Const::Bool(!less) }
+    return none
+}
+func fold(o: Text, a: Const, b: Const) -> ?Const {
+    if is_str(a) && is_str(b) {
+        x := text_in(a)
+        y := text_in(b)
+        if o == "+" { return Const::Str("$(x)$(y)") }
+        return if o == "==" || o == "!=" then compare(o, false, x == y) else none
+    }
+    if is_float(a) || is_float(b) {
+        x := const_f64(a)
+        y := const_f64(b)
+        if o == "+" { return Const::Float(x + y) }
+        if o == "-" { return Const::Float(x - y) }
+        if o == "*" { return Const::Float(x * y) }
+        if o == "/" { return Const::Float(x / y) }
+        return compare(o, x < y, x == y)
+    }
+    x := const_int(a)
+    y := const_int(b)
+    if o == "+" { return Const::Int(x +% y) }                   // wraps, as at run time in unchecked code
+    if o == "-" { return Const::Int(x -% y) }
+    if o == "*" { return Const::Int(x *% y) }
+    if o == "/" || o == "%" {
+        if y == 0 || (y == -1 && x == -9223372036854775807 - 1) { return none }
+        return Const::Int(if o == "/" then x / y else x % y)
+    }
+    if o == "&" { return Const::Int(x & y) }
+    if o == "|" { return Const::Int(x | y) }
+    if o == "^" { return Const::Int(x ^ y) }
+    if o == "<<" || o == ">>" {
+        if y < 0 || y > 63 { return none }
+        return Const::Int(if o == "<<" then (x as u64 << y as u64) as i64 else x >> y)
+    }
+    return compare(o, x < y, x == y)
+}

@@ -1,0 +1,101 @@
+module grt
+//@GRT-GW
+// 128-bit integers. LLVM has no instructions for these and would call a C run-time library: gawinc calls these
+// functions for `/` and `%`, and WebAssembly also needs the multiplication and the shifts.
+
+struct DivMod128 { q: u128  r: u128 }
+
+func top_bit128(x: u128) -> i32 {            // how many bits x has
+    hi := (x >> 64) as u64
+    mut v := if hi != 0 then hi else x as u64
+    mut n: i32 = if hi != 0 then 64 else 0
+    for v != 0 { v = v >> 1; n += 1 }
+    return n
+}
+func divmod128(a: u128, b: u128) -> DivMod128 {
+    if b > a { return DivMod128 { q: 0, r: a } }
+    if a <= 18446744073709551615 { return DivMod128 { q: ((a as u64) / (b as u64)) as u128, r: ((a as u64) % (b as u64)) as u128 } }
+    mut n := top_bit128(a) - top_bit128(b)
+    mut d := b << (n as u128)
+    mut r := a
+    mut q: u128 = 0
+    for n >= 0 {                              // one bit of the result after the other
+        q = q << 1
+        if r >= d { r = r -% d; q = q | 1 }
+        d = d >> 1
+        n -= 1
+    }
+    return DivMod128 { q: q, r: r }
+}
+func size128(x: i128) -> u128 { return if x < 0 then 0 -% (x as u128) else x as u128 }
+func udiv128(a: u128, b: u128) -> u128 { return divmod128(a, b).q }
+func urem128(a: u128, b: u128) -> u128 { return divmod128(a, b).r }
+func sdiv128(a: i128, b: i128) -> i128 {
+    q := divmod128(size128(a), size128(b)).q
+    return (if (a < 0) != (b < 0) then 0 -% q else q) as i128
+}
+func srem128(a: i128, b: i128) -> i128 {
+    r := divmod128(size128(a), size128(b)).r
+    return (if a < 0 then 0 -% r else r) as i128
+}
+
+const if __ARCH == "wasm32" {
+    func join128(hi: u64, lo: u64) -> u128 { return (hi as u128) << 64 | (lo as u128) }
+    __ABI func __multi3(a: u128, b: u128) -> u128 {
+        al := a as u64
+        bl := b as u64
+        a0 := al & 0xFFFFFFFF
+        a1 := al >> 32
+        b0 := bl & 0xFFFFFFFF
+        b1 := bl >> 32
+        low := a0 *% b0
+        mid := a1 *% b0 +% (low >> 32)
+        mid2 := a0 *% b1 +% (mid & 0xFFFFFFFF)
+        hi := a1 *% b1 +% (mid >> 32) +% (mid2 >> 32) +% al *% ((b >> 64) as u64) +% ((a >> 64) as u64) *% bl
+        return join128(hi, mid2 << 32 | (low & 0xFFFFFFFF))
+    }
+    __ABI func __ashlti3(a: u128, n: u32) -> u128 {
+        hi := (a >> 64) as u64
+        lo := a as u64
+        s := n as u64
+        if s == 0 { return a }
+        if s >= 64 { return join128(lo << (s - 64), 0) }
+        return join128(hi << s | lo >> (64 - s), lo << s)
+    }
+    __ABI func __lshrti3(a: u128, n: u32) -> u128 {
+        hi := (a >> 64) as u64
+        lo := a as u64
+        s := n as u64
+        if s == 0 { return a }
+        if s >= 64 { return join128(0, hi >> (s - 64)) }
+        return join128(hi >> s, lo >> s | hi << (64 - s))
+    }
+    __ABI func __ashrti3(a: u128, n: u32) -> u128 {
+        hi := (a >> 64) as u64
+        lo := a as u64
+        s := n as u64
+        if s == 0 { return a }
+        if s >= 64 { return join128(((hi as i64) >> 63) as u64, ((hi as i64) >> ((s - 64) as i64)) as u64) }
+        return join128(((hi as i64) >> (s as i64)) as u64, lo >> s | hi << (64 - s))
+    }
+}
+
+func u128_to_str(v: u128) -> str[u8] { return digits128(v, false) }
+func i128_to_str(v: i128) -> str[u8] { return digits128(size128(v), v < 0) }
+func digits128(v: u128, negative: bool) -> str[u8] {
+    p := str_alloc(48)
+    mut back: [40]u8
+    mut n: usize = 0
+    mut left := v
+    for {
+        x := divmod128(left, 10)
+        back[n] = 48 + (x.r as u8)
+        n += 1
+        left = x.q
+        if left == 0 { break }
+    }
+    mut at: usize = 0
+    if negative { p[0] = 45; at = 1 }
+    for n > 0 { n -= 1; p[at] = back[n]; at += 1 }
+    return str_owned(p, at)
+}

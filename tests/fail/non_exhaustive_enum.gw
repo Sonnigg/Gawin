@@ -1,0 +1,9 @@
+// error: non-exhaustive match on 'Color': missing `blue`
+enum Color { red, green, blue }
+func name(c: Color) -> str {
+    return match c {
+        .red then "r"
+        .green then "g"
+    }
+}
+func main() { println(name(Color::red)) }

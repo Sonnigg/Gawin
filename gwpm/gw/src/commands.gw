@@ -1,0 +1,444 @@
+// gwpm: the package commands (init, add, remove, tree, test, outdated, verify, search, info)
+module gwpm
+import plconf
+import semver
+import sha256
+
+func cmd_init(dir: str, given: str, lib: bool) -> !!Fail {
+    make_dirs(dir) else { return !!Error(err) }
+    if os::is_file(join(dir, MANIFEST)) { return !!Error(fail("$(dir) already contains a $(MANIFEST)")) }
+    mut name := given
+    if name.len == 0 {
+        base := file_name(normalize(absolute(dir)))
+        mut n := ""
+        for u in base.to_lower().units() {
+            x := u as u32
+            ok := (x >= 48 && x <= 57) || (x >= 97 && x <= 122)
+            n = if ok then "$(n)$(#ascii(x))" else "$(n)_"
+        }
+        for n.len > 0 && !(n.units()[0] as u32 >= 97 && n.units()[0] as u32 <= 122) { n = n.substr(1, -1) }
+        name = if n.len == 0 then "app" else n
+    }
+    if !valid_name(name) { return !!Error(fail("\"$(name)\" is not a valid package name", "package names are lowercase Gawin module names: letters, digits and _")) }
+    manifest := "# gawin.pl - the manifest of this Gawin package (data only: nothing here is executed)\n" +
+        "my $pkg = {\n" +
+        "    \"name\"         => \"$(name)\",\n" +
+        "    \"version\"      => \"0.1.0\",\n" +
+        "    \"description\"  => \"\",\n" +
+        "    \"license\"      => \"MIT\",\n" +
+        "    \"dependencies\" => no,\n" +
+        "    # dependencies are a list of hashes, for example:\n" +
+        "    # \"dependencies\" => [\n" +
+        "    #     \"json@^2.0\",                                                              # from the registry\n" +
+        "    #     { \"name\" => \"mathx\", \"version\" => \"^1.2\", \"git\" => \"https://github.com/someone/mathx\" },\n" +
+        "    #     { \"name\" => \"util\",  \"path\" => \"../util\" },\n" +
+        "    # ],\n" +
+        "};\n"
+    write_file(join(dir, MANIFEST), manifest) else { return !!Error(err) }
+    src := join(dir, "src")
+    make_dirs(src) else { return !!Error(err) }
+    if lib {
+        f := join(src, "$(name).gw")
+        if !exists(f) {
+            write_file(f, "module $(name)\n\n// `pub` makes a function visible to packages that depend on $(name)\npub func greet(who: str) -> str {\n    return \"Hello, \$(who)!\"\n}\n") else { return !!Error(err) }
+        }
+    } else {
+        f := join(src, "main.gw")
+        if !exists(f) { write_file(f, "func main() {\n    println(\"Hello from $(name)!\")\n}\n") else { return !!Error(err) } }
+    }
+    gi := join(dir, ".gitignore")
+    if !exists(gi) { write_file(gi, "/target\n") else { return !!Error(err) } }
+    status("Created", "$(if lib then "library" else "program") package `$(name)` in $(normalize(absolute(dir)))")
+}
+func #ascii(x: u32) -> str {
+    letters := "0123456789abcdefghijklmnopqrstuvwxyz"
+    i: usize = if x <= 57 then (x - 48) as usize else (x - 97 + 10) as usize
+    return letters.substr(i, (i + 1) as isize)
+}
+
+func deps_value(deps: []Dep) -> plconf::Value {
+    mut v := plconf::new_list()
+    for d in deps { v.push(dep_to_value(&d)) }
+    return v
+}
+
+for mut g: Gwpm => {
+    func cmd_add(args: []str) -> !!Fail {
+        mut d := new_dep()
+        mut spec := ""
+        mut i: usize := 0
+        for i < args.len {
+            a := args[i]
+            takes := a == "--git" || a == "--path" || a == "--version" || a == "--tag" || a == "--branch" || a == "--rev" || a == "--registry"
+            if takes {
+                if i + 1 >= args.len { return !!Error(fail("missing value for $(a)")) }
+                i += 1
+                x := args[i]
+                if a == "--git" { d.git = x } else if a == "--path" { d.path = x } else if a == "--version" { d.req = x }
+                else if a == "--tag" { d.tag = x } else if a == "--branch" { d.branch = x } else if a == "--rev" { d.rev = x }
+                else { d.registry = x }
+            } else if a.starts_with("-") { return !!Error(fail("unknown option $(a) for `gwpm add`")) }
+            else if spec.len == 0 { spec = a }
+            else { return !!Error(fail("`gwpm add` takes one package at a time")) }
+            i += 1
+        }
+        if spec.len == 0 { return !!Error(fail("usage: gwpm add <name>[@<version>] [--git <url> | --path <dir> | --registry <r>] [--version <req>] [--tag|--branch|--rev <ref>]")) }
+        at := spec.find("@")
+        if at != none { d.name = spec.substr(0, at as isize); d.req = spec.substr(at + 1, -1) } else { d.name = spec }
+        pdir := find_project_dir() else { return !!Error(err) }
+        m := load_manifest(pdir) else { return !!Error(err) }
+        if d.name == m.name { return !!Error(fail("a package cannot depend on itself")) }
+        if !valid_name(d.name) { return !!Error(fail("\"$(d.name)\" is not a valid package name")) }
+        if d.req.len > 0 { semver::parse_req(d.req) else { return !!Error(fail(err)) } }
+        if d.path.len > 0 && d.git.len > 0 { return !!Error(fail("give either --path or --git, not both")) }
+        if d.registry.len > 0 && (d.path.len > 0 || d.git.len > 0) { return !!Error(fail("--registry cannot be combined with --git or --path")) }
+        if d.git.len > 0 { check_url(d.git, "the git URL") else { return !!Error(err) } }
+        if d.pin().len > 0 { check_ref(d.pin(), "the ref") else { return !!Error(err) } }
+        if d.pin().len > 0 && d.git.len == 0 { return !!Error(fail("--tag, --branch and --rev need --git")) }
+        cache_lock()
+        replaced := add_write(&m, &d) else { cache_unlock(); return !!Error(err) }
+        got := g.add_resolve(&m, pdir, d) else {
+            cache_unlock()
+            write_file(m.file, m.text) else { }
+            note("$(MANIFEST) was left unchanged")
+            return !!Error(err)
+        }
+        cache_unlock()
+        shown := if got.len > 0 then got else d.req
+        status(if replaced then "Updated" else "Added", "$(d.name) $(shown) to $(MANIFEST)")
+    }
+    // resolves after the manifest was written; returns the requirement text that was recorded
+    func add_resolve(m: &Manifest, pdir: str, given: Dep) -> str, !!Fail {
+        mut d := given
+        nm := load_manifest(pdir) else { return !!Error(err) }
+        mut ro := resolve_opts()
+        ro.only.push_back(d.name)
+        g.resolve_project(&nm, &ro) else { return !!Error(err) }
+        ci := g.res.chosen_index(d.name) else { return !!Error(fail("internal error: $(d.name) was not resolved")) }
+        got := g.res.chosen.as_slice()[ci].version
+        if d.req.len == 0 && d.path.len == 0 && d.pin().len == 0 {     // record a caret requirement for the version we got
+            d.req = if got.major > 0 then "^$(got.major).$(got.minor)" else "^0.$(got.minor).$(got.patch)"
+            add_write(m, &d) else { return !!Error(err) }
+            nm2 := load_manifest(pdir) else { return !!Error(err) }
+            g.resolve_project(&nm2, &resolve_opts()) else { return !!Error(err) }
+            return d.req
+        }
+        return if d.req.len == 0 then got.as_str() else d.req
+    }
+
+    func cmd_remove(names: []str) -> !!Fail {
+        if names.len == 0 { return !!Error(fail("usage: gwpm remove <name>...")) }
+        pdir := find_project_dir() else { return !!Error(err) }
+        m := load_manifest(pdir) else { return !!Error(err) }
+        mut keep := deps_vec()
+        mut gone := strs()
+        for o in m.deps.as_slice() {
+            mut hit := false
+            for n in names { if n == o.name { hit = true } }
+            if hit { if !contains_str(&gone, o.name) { gone.push_back(o.name) } } else { keep.push_back(o) }
+        }
+        for n in names { if !contains_str(&gone, n) { return !!Error(fail("$(m.name) does not depend on \"$(n)\"")) } }
+        dv := deps_value(keep.as_slice())
+        write_file(m.file, with_dependencies(&m, &dv)) else { return !!Error(err) }
+        nm := load_manifest(pdir) else {
+            write_file(m.file, m.text) else { }
+            note("$(MANIFEST) was left unchanged")
+            return !!Error(err)
+        }
+        g.resolve_project(&nm, &resolve_opts()) else {
+            write_file(m.file, m.text) else { }
+            note("$(MANIFEST) was left unchanged")
+            return !!Error(err)
+        }
+        core::sort::sort(gone.as_slice())
+        for n in gone.as_slice() { status("Removed", "$(n) from $(MANIFEST)") }
+    }
+}
+
+// writes the manifest with `d` added (or replacing the dependency of the same name); true when it replaced one
+func add_write(m: &Manifest, d: &Dep) -> bool, !!Fail {
+    mut deps := plconf::new_list()
+    mut replaced := false
+    for o in m.deps.as_slice() {
+        if o.name == d.name { deps.push(dep_to_value(d)); replaced = true } else { deps.push(dep_to_value(&o)) }
+    }
+    if !replaced { deps.push(dep_to_value(d)) }
+    write_file(m.file, with_dependencies(m, &deps)) else { return !!Error(err) }
+    return replaced
+}
+
+func source_label(p: &Package) -> str {
+    if p.source.starts_with("path+") { return "($(p.source.substr(5, -1)))" }
+    if p.source.starts_with("registry+") {
+        r := p.source.substr(9, -1)
+        return if r == DEFAULT_REGISTRY then "" else "(registry $(r))"
+    }
+    rev := if p.rev.len == 0 then "" else " @ $(p.rev.substr(0, 10))"
+    return "($(p.source.substr(4, -1))$(rev))"
+}
+
+for g: Gwpm => {
+    func print_tree() {
+        println(g.res.root.name, " ", g.res.root.version.as_str())
+        mut shown := strs()
+        n := g.res.root.deps.len()
+        for k in 0..n {
+            last := k + 1 == n
+            print(if last then "└── " else "├── ")
+            g.tree_rec(g.res.root.deps.as_slice()[k].name, if last then "    " else "│   ", &shown)
+        }
+    }
+    func tree_rec(n: str, pre: str, mut shown: &core::vector::Vector[str]) {
+        ci := g.res.chosen_index(n) else { return }
+        p := &g.res.chosen.as_slice()[ci]
+        src := source_label(p)
+        dup := contains_str(shown, n)
+        if !dup { shown.push_back(n) }
+        println(n, " ", p.version.as_str(), if src.len == 0 then "" else " $(src)", if dup && p.deps.len() > 0 then " (*)" else "")
+        if dup { return }
+        k := p.deps.len()
+        for i in 0..k {
+            last := i + 1 == k
+            print(pre, if last then "└── " else "├── ")
+            g.tree_rec(p.deps.as_slice()[i], if last then "$(pre)    " else "$(pre)│   ", shown)
+        }
+    }
+
+    func cmd_test(o: &BuildOpts) -> i32, !!Fail {
+        m := &g.res.root
+        g.check_gawin_version() else { return !!Error(err) }
+        tdir := join(m.dir, "tests")
+        if !os::is_dir(tdir) { note("no tests/ folder; nothing to test"); return 0 }
+        mut files := strs()
+        entries := os::list_dir(tdir) else { return !!Error(fail("cannot list $(tdir): $(err)")) }
+        for e in entries.as_slice() { if !e.is_dir && extension(e.name) == ".gw" { files.push_back(join(tdir, e.name)) } }
+        core::sort::sort(files.as_slice())
+        if files.len() == 0 { note("no .gw files in tests/"); return 0 }
+        mut passed := 0
+        mut failed := 0
+        for f in files.as_slice() {
+            mut cmd := strs()
+            cmd.push_back(find_gawinc())
+            cmd.push_back("run")
+            if o.opt.len > 0 { cmd.push_back(o.opt) }
+            for x in g.include_args().as_slice() { cmd.push_back(x) }
+            for x in o.extra.as_slice() { cmd.push_back(x) }
+            cmd.push_back(f)
+            res := exec(cmd.as_slice(), os::Output::capture_all)
+            if !res.started { return !!Error(fail("gawinc was not found", "run setup, or set GAWINC to the compiler")) }
+            expect := join(parent(f), "$(stem(f)).out")
+            mut ok := res.code == 0
+            mut why := if ok then "" else "exit status $(res.code)"
+            if ok && os::is_file(expect) {
+                want := read_file(expect) else { return !!Error(err) }
+                if no_cr(want) != no_cr(res.out) { ok = false; why = "output differs from $(file_name(expect))" }
+            }
+            eprintln("test ", file_name(f), " ... ", if ok then "$(c("32"))ok" else "$(c("31"))FAILED", c("0"))
+            if !ok {
+                failed += 1
+                eprintln("    ", why)
+                for l in lines(res.out).as_slice() { eprintln("    | ", l) }
+            } else { passed += 1 }
+        }
+        eprintln("\n", passed, " passed, ", failed, " failed")
+        return if failed > 0 then 1 else 0
+    }
+}
+
+for mut g: Gwpm => {
+    func cmd_outdated(m: &Manifest) -> !!Fail {
+        cache_lock()
+        g.outdated(m) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+    }
+    func outdated(m: &Manifest) -> !!Fail {
+        g.resolve_project(m, &resolve_opts()) else { return !!Error(err) }
+        mut rows_name := strs()
+        mut rows_cur := strs()
+        mut rows_comp := strs()
+        mut rows_latest := strs()
+        mut rows_kind := strs()
+        nchosen := g.res.chosen.len()
+        for pi in 0..nchosen {
+            n := g.res.chosen.as_slice()[pi].name
+            cur := g.res.chosen.as_slice()[pi].version.as_str()
+            si := g.res.source_index(n) else { continue }
+            kind := g.res.sources.as_slice()[si].kind
+            if kind == "path" || g.res.sources.as_slice()[si].dep.pin().len > 0 { continue }
+            if !offline {
+                if kind == "registry" {
+                    reg := g.registry(g.res.sources.as_slice()[si].registry)
+                    g.reg_refresh(reg) else { return !!Error(err) }
+                } else {
+                    ri := g.repo(g.res.sources.as_slice()[si].url) else { return !!Error(err) }
+                    g.ensure(ri, true) else { return !!Error(err) }
+                }
+            }
+            g.res.refresh_only.push_back(n)
+            g.res.sources.as_slice()[si].loaded = false
+            g.load(si) else { return !!Error(err) }
+            mut reqs := strs()
+            mut direct := false
+            for d in m.deps.as_slice() { if d.name == n { reqs.push_back(d.req); direct = true } }
+            for op in g.res.chosen.as_slice() { for d in op.manifest.deps.as_slice() { if d.name == n { reqs.push_back(d.req) } } }
+            mut best := semver::zero()
+            mut comp := semver::zero()
+            mut have_best := false
+            mut have_comp := false
+            nc := g.res.sources.as_slice()[si].cands.len()
+            for ci in 0..nc {
+                if kind == "git" && !g.res.sources.as_slice()[si].cands.as_slice()[ci].from_tag { g.manifest_deps(si, ci) else { return !!Error(err) } }
+                c := &g.res.sources.as_slice()[si].cands.as_slice()[ci]
+                if c.bad || c.yanked || c.version.pre.len > 0 { continue }
+                if !have_best || semver::less(&best, &c.version) { best = c.version; have_best = true }
+                mut ok := true
+                for rq in reqs.as_slice() { if !req_of(rq).matches(&c.version) { ok = false } }
+                if ok && (!have_comp || semver::less(&comp, &c.version)) { comp = c.version; have_comp = true }
+            }
+            cs := if have_comp then comp.as_str() else "-"
+            ls := if have_best then best.as_str() else "-"
+            if cs == cur && ls == cur { continue }
+            rows_name.push_back(n)
+            rows_cur.push_back(cur)
+            rows_comp.push_back(cs)
+            rows_latest.push_back(ls)
+            rows_kind.push_back(if direct then "direct" else "indirect")
+        }
+        if rows_name.len() == 0 { status("Up to date", "every dependency is on its newest version"); return }
+        mut w: usize := 7
+        for x in rows_name.as_slice() { if x.len > w { w = x.len } }
+        println(pad_right("package", w + 2), pad_right("current", 12), pad_right("compatible", 13), pad_right("latest", 12), "kind")
+        for i in 0..rows_name.len() {
+            println(pad_right(rows_name.as_slice()[i], w + 2), pad_right(rows_cur.as_slice()[i], 12), pad_right(rows_comp.as_slice()[i], 13),
+                    pad_right(rows_latest.as_slice()[i], 12), rows_kind.as_slice()[i])
+        }
+        note("`gwpm update` moves to the compatible versions; a newer latest version needs a new requirement in $(MANIFEST)")
+    }
+
+    func cmd_verify(m: &Manifest) -> i32, !!Fail {
+        cache_lock()
+        r := g.verify(m) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+        return r
+    }
+    func verify(m: &Manifest) -> i32, !!Fail {
+        lk := read_lock(m.dir) else { return !!Error(err) }
+        if lk.len() == 0 { note("no $(LOCK); nothing to verify"); return 0 }
+        mut names := strs()
+        for l in lk.as_slice() { names.push_back(l.name) }
+        core::sort::sort(names.as_slice())
+        mut bad := 0
+        mut ok := 0
+        for n in names.as_slice() {
+            li := find_lock(&lk, n) else { continue }
+            l := &lk.as_slice()[li]
+            if l.source.starts_with("path+") { continue }
+            mut url := if l.source.starts_with("git+") then l.source.substr(4, -1) else ""
+            if l.source.starts_with("registry+") {
+                loc := l.source.substr(9, -1)
+                reg := g.registry(loc)
+                ei := g.reg_find(reg, n) else { return !!Error(err) }
+                e := ei else { report("$(n) is not in the registry $(loc)", ""); bad += 1; continue }
+                url = g.entries.as_slice()[e].git
+                for v in g.entries.as_slice()[e].versions.as_slice() {
+                    if v.rev == l.rev && l.checksum.len > 0 && v.checksum != l.checksum {
+                        report("$(n) $(l.version): the registry checksum $(v.checksum) differs from $(LOCK)", "")
+                        bad += 1
+                    }
+                }
+            }
+            if url.len == 0 || !is_sha(l.rev) { report("$(n): the lock entry has no usable source or rev", "run `gwpm install`"); bad += 1; continue }
+            ri := g.repo(url) else { return !!Error(err) }
+            mut dir := join(join(join(join(gawin_home(), "git"), "checkouts"), url_key(g.repo_url(ri))), l.rev.substr(0, 16))
+            if !os::is_file(join(dir, ".gwpm-ok")) {
+                g.ensure(ri, false) else { return !!Error(err) }
+                co := g.checkout(ri, l.rev) else { return !!Error(err) }
+                dir = co.dir
+            }
+            sum := sha256::tree(dir) else { return !!Error(fail(err)) }
+            if l.checksum.len > 0 && sum != l.checksum {
+                report("$(n) $(l.version): the files in $(dir) do not match $(LOCK)\n    expected $(l.checksum)\n    found    $(sum)", "delete that folder and run `gwpm install` to download it again")
+                bad += 1
+            } else {
+                ok += 1
+                if verbose { status("Verified", "$(n) $(l.version) $(sum)") }
+            }
+        }
+        if bad > 0 { eprintln(bad, " package(s) failed verification"); return 1 }
+        status("Verified", "$(ok) package$(if ok == 1 then "" else "s") against $(LOCK)")
+        return 0
+    }
+
+    func cmd_search(loc_in: str, words: []str) -> !!Fail {
+        cache_lock()
+        g.search(loc_in, words) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+    }
+    func search(loc_in: str, words: []str) -> !!Fail {
+        loc := need_registry(loc_in, "`gwpm search`") else { return !!Error(err) }
+        r := g.registry(loc)
+        g.reg_refresh(r) else { return !!Error(err) }
+        g.reg_ensure_loaded(r) else { return !!Error(err) }
+        mut heads := strs()
+        mut descs := strs()
+        names := g.reg_names(r) else { return !!Error(err) }
+        for n in names.as_slice() {
+            ei := g.reg_find(r, n) else { return !!Error(err) }
+            e := ei else { continue }
+            en := &g.entries.as_slice()[e]
+            mut hay := lower("$(n) $(en.description)")
+            for k in en.keywords.as_slice() { hay = "$(hay) $(lower(k))" }
+            mut all := true
+            for w in words { if hay.find(lower(w)) == none { all = false } }
+            if !all { continue }
+            mut latest := "-"
+            for v in en.versions.as_slice() { if latest == "-" && !v.yanked && v.version.pre.len == 0 { latest = v.version.as_str() } }
+            if en.legacy { latest = "(git tags)" }
+            heads.push_back("$(n) $(latest)")
+            descs.push_back(en.description)
+        }
+        if heads.len() == 0 { note("nothing in $(loc) matches"); return }
+        mut w: usize := 0
+        for h in heads.as_slice() { if h.len > w { w = h.len } }
+        for i in 0..heads.len() { println(pad_right(heads.as_slice()[i], w + 2), descs.as_slice()[i]) }
+    }
+
+    func cmd_info(loc_in: str, name: str) -> !!Fail {
+        cache_lock()
+        g.info(loc_in, name) else { cache_unlock(); return !!Error(err) }
+        cache_unlock()
+    }
+    func info(loc_in: str, name: str) -> !!Fail {
+        loc := need_registry(loc_in, "`gwpm info`") else { return !!Error(err) }
+        r := g.registry(loc)
+        g.reg_refresh(r) else { return !!Error(err) }
+        ei := g.reg_find(r, name) else { return !!Error(err) }
+        e := ei else { return !!Error(fail("package \"$(name)\" is not in the registry $(loc)", "search with `gwpm search <words>`")) }
+        en := &g.entries.as_slice()[e]
+        println(en.name, if en.description.len == 0 then "" else " - $(en.description)")
+        println("git:      ", en.git)
+        if en.license.len > 0 { println("license:  ", en.license) }
+        if en.homepage.len > 0 { println("homepage: ", en.homepage) }
+        if en.keywords.len() > 0 {
+            mut k := "keywords:"
+            for x in en.keywords.as_slice() { k = "$(k) $(x)" }
+            println(k)
+        }
+        if en.legacy { println("versions: the tags of the repository"); return }
+        println("versions:")
+        for v in en.versions.as_slice() {
+            println("  ", v.version.as_str(), if v.yanked then "  (yanked)" else "", if v.published.len == 0 then "" else "  $(v.published)")
+        }
+        for v in en.versions.as_slice() {
+            if v.yanked { continue }
+            if v.deps.len() == 0 { println("dependencies of ", v.version.as_str(), ": none") }
+            else {
+                println("dependencies of ", v.version.as_str(), ":")
+                for d in v.deps.as_slice() {
+                    println("  ", d.name, " ", if d.req.len == 0 then "*" else d.req, if d.git.len == 0 then "" else " ($(d.git))")
+                }
+            }
+            break
+        }
+    }
+}

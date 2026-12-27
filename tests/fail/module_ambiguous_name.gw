@@ -1,0 +1,8 @@
+// error: 'Point' is ambiguous: several modules declare it
+// help: write `samename_a::Point` or `samename_b::Point`
+import "../modules/samename_a"
+import "../modules/samename_b"
+
+func main() {
+    p: Point = samename_a::make()
+}

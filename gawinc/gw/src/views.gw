@@ -1,0 +1,641 @@
+// Views that got old. A reference, a slice or the text of a String looks into memory that belongs to another variable. When that
+// variable moves away, or a `*mut` method makes it move its memory (push_back), the view looks at memory that is no longer
+// there: using it afterwards is an error.
+//
+// Where a view looks to is a Source: a local and the way from it, one step after the other: `.name` a field, `[]` an element,
+// `*` memory that the value before it owns. `p.items.as_slice()[0]` is p with `.items*[]`. A change of `.items` makes everything
+// old that starts with `.items` and has a `*` after it; a reference to p.items itself, or a view into p.names, stays good.
+//
+// What a function changes and what its result looks into come from its source text (changes, gives), without types: a method
+// name stands for every method of that name, unless the type of the receiver is written down. A result that comes out of an
+// `unsafe` block is not followed: its author promises that it stays where it is.
+module gawinc
+import core::vector
+
+struct Source { root: usize  path: Text }
+struct SourceList { items: Vector[Source] }
+struct Change { pos: u32  moved: bool  name: Text  how: str }           // why a view is old
+struct Held { src: usize  old: usize }                                  // the arguments of a call that is being made
+struct ViewUse { id: usize  pos: u32 }                                  // pos 0: it got a new value
+struct Jump { depth: usize  id: usize  old: usize  again: bool }        // old at a `break` or `continue` of the loop at this depth
+
+struct Known { name: Text  path: Text  ty: usize }                      // a name in the text of a function
+struct Way { ok: bool  path: Text  ty: usize }
+struct Edge { id: usize  name: Text  path: Text }
+struct Summary { own: Vector[Text]  edges: Vector[Edge] }
+struct Scan { f: usize  global: Text  names: Vector[Known]  own: Vector[Text]  edges: Vector[Edge]  gives: Vector[Text]  unchecked: i32 }
+struct PathList { items: Vector[Text] }
+
+const MAX_PATH := 48
+const GLOBAL_ROOT := 1000000000
+
+func add_path(v: &Vector[Text], p: Text) { if !has_text(v, p) { v.push_back(p) } }
+// is what lies at `seen` gone when the value at `path` changes?
+func makes_old(path: Text, seen: Text) -> bool {
+    if !seen.starts_with(path) { return false }
+    rest := cut(seen, path.len, seen.len)
+    if rest.len == 0 || (path.len > 0 && rest.data[0] != '.' && rest.data[0] != '[' && rest.data[0] != '*') { return false }
+    return rest.contains("*")
+}
+func add_id(v: &Vector[usize], x: usize) { for y in v { if x == y { return } }; v.push_back(x) }
+func one_path(p: Text) -> Vector[Text] { mut r: Vector[Text]; r.push_back(p); return r }
+
+for *mut c: Compiler => {
+    // the std handles raw memory itself
+    func follows_views() -> bool { return c.cur != 0 && !c.is_std(c.cur_file) }
+
+    // the iterators of std hold raw pointers into the collection
+    func is_iterator(name: Text, file: str) -> bool {
+        if !c.is_std(file) { return false }
+        ms := c.methods.get("next") else { return false }
+        for i in ms { f := c.ast.fun(i); if f.recv_type != 0 && c.type_word(f.recv_type) == name { return true } }
+        return false
+    }
+    // ---- which types can hold a view
+    func holds_view(t: usize) -> bool {
+        if t == 0 { return false }
+        y := c.y(t)
+        if y.kind == Kind::reference || y.kind == Kind::slice { return true }
+        if y.kind == Kind::opt || y.kind == Kind::array || y.kind == Kind::pointer { return c.holds_view(y.elem) }
+        if y.kind != Kind::record && y.kind != Kind::union_of { return false }
+        known := c.view_types.get(t)
+        if known { return *known }
+        c.view_types.insert(t, false)                          // (recursion guard)
+        mut r := false
+        if y.kind == Kind::record { d := c.ast.structs.at(c.si(t).decl); r = c.is_iterator(d.name, d.file); c.ll(t); if !c.failed { for f in c.si(t).fields { if !r && c.holds_view(f.ty) { r = true } } } }
+        else { c.ensure_var(t); if !c.failed { for x in c.vi(t).cases { for p in x.payload { if !r && c.holds_view(p) { r = true } } } } }
+        c.view_types.insert(t, r)
+        return r
+    }
+
+    // ---- lists of sources (they never change: a variable that gets other sources gets another list)
+    func new_sources(v: Vector[Source]) -> usize { return if v.len() == 0 then 0 else c.source_lists.push(SourceList { items: v }) }
+    func join_sources(a: usize, b: usize) -> usize {
+        if a == b || b == 0 { return a }
+        if a == 0 { return b }
+        mut r: Vector[Source]
+        for x in c.source_lists.at(a).items { r.push_back(x) }
+        for x in c.source_lists.at(b).items { c.add_source(&r, x.root, x.path) }
+        return if r.len() == c.source_lists.at(a).items.len() then a else c.new_sources(r)
+    }
+    func add_source(out: &Vector[Source], root: usize, path: Text) {
+        for x in out { if x.root == root && x.path == path { return } }
+        out.push_back(Source { root: root, path: if path.len > MAX_PATH then cut(path, 0, MAX_PATH) else path })
+    }
+    func add_list(out: &Vector[Source], list: usize, step: Text) { if list != 0 { for x in c.source_lists.at(list).items { c.add_source(out, x.root, "$(x.path)$(step)") } } }
+
+    // a global that is no constant: its number, above those of all locals
+    func global_root(name: Text) -> usize {
+        mut clash: Vector[Text]
+        id := c.consts.resolve(name, c.cur_module, c.cur_file, &clash)
+        return if id != 0 && c.ast.consts.at(id).is_var then GLOBAL_ROOT + id else 0
+    }
+    // ---- where does an expression look to?
+    // the place that it names: x, x.a[i], *r, and what a method hands out
+    func place_sources(i: usize, step: Text, out: &Vector[Source]) {
+        if i == 0 { return }
+        e := c.e(i)
+        match e.kind {
+            .ident then {
+                if e.path.len() > 1 { return }
+                id := c.find_local(e.s)
+                if id == 0 { g := c.global_root(e.s); if g != 0 { c.add_source(out, g, step) }; return }
+                l := c.loc(id)
+                c.add_list(out, l.src, step)
+                if l.src == 0 || !c.is_view(l.t) { c.add_source(out, id, step) }
+            }
+            .field then c.place_sources(e.a, ".$(e.s)$(step)", out)
+            .index then { t := c.place_type(e.a); c.place_sources(e.a, if t != 0 && c.own_slice(t) != 0 then "*[]$(step)" else "[]$(step)", out) }
+            .deref, .addr_of, .cast then c.place_sources(e.a, step, out)
+            .else_handler then c.place_sources(e.a, step, out)
+            .call then c.call_sources(i, step, out)
+            default then c.value_sources(i, step, out)
+        }
+    }
+    // what its value looks into
+    func value_sources(i: usize, step: Text, out: &Vector[Source]) {
+        if i == 0 { return }
+        e := c.e(i)
+        match e.kind {
+            .ident then {
+                id := if e.path.len() > 1 then 0 else c.find_local(e.s)
+                if id == 0 { return }
+                l := c.loc(id)
+                c.add_list(out, l.src, step)
+                if l.src == 0 && c.is_view(l.t) { c.add_source(out, id, step) }
+            }
+            .addr_of then c.place_sources(e.a, step, out)
+            .field, .index, .deref, .cast then {               // a view that lies in x: where x's views look to
+                r := c.root_of(e.a)
+                if r != 0 && c.ekind(r) == ExprKind::ident { id := c.find_local(c.e(r).s); if id != 0 { c.add_list(out, c.loc(id).src, step) } }
+                else if r != 0 { c.value_sources(r, step, out) }
+            }
+            .call then c.call_sources(i, step, out)
+            .else_handler then { c.value_sources(e.a, step, out); c.value_sources(e.b, step, out); c.value_sources(c.block_last(e.block), step, out) }
+            .if_else then { c.value_sources(e.b, step, out); c.value_sources(e.c, step, out) }
+            .match_on then { for a in e.arms { c.value_sources(a.body, step, out); c.value_sources(c.block_last(a.block), step, out) } }
+            .block then c.value_sources(c.block_last(e.block), step, out)
+            .struct_lit, .array_lit then { for a in e.args { c.value_sources(a, step, out) } }
+            default then { }
+        }
+    }
+    func call_sources(i: usize, step: Text, out: &Vector[Source]) {
+        e := c.e(i)
+        x := c.e(e.a)
+        known := c.call_ids.get(i)
+        id: usize := if known then *known else 0
+        method := x.kind == ExprKind::field && x.a != 0
+        if id == 0 {                                           // opt.value(), E::Pair(x)
+            if method { c.value_sources(x.a, step, out) }
+            for a in e.args { c.value_sources(a, step, out) }
+            return
+        }
+        f := c.ast.fun(id)
+        if method && f.has_receiver && !f.recv_static {
+            if c.gives_view(id) { for p in c.gives(id, f.recv_name) { c.place_sources(x.a, "$(p)$(step)", out) } }
+            else { c.value_sources(x.a, step, out) }
+        }
+        for k, p in f.params {
+            mut a := k
+            if e.names.len() > 0 { a = 0; for a < e.names.len() && e.names.as_slice()[a] != p.name { a += 1 }; if a == e.names.len() { a = k } }
+            if a >= e.args.len() || p.variadic { continue }
+            n := e.args.as_slice()[a]
+            mut mine: Vector[Source]
+            t := c.place_type(n)
+            if t != 0 && c.own_slice(t) != 0 { for q in c.gives(id, p.name) { c.place_sources(n, "*$(q)$(step)", out) }; continue }
+            c.value_sources(n, step, &mine)
+            if mine.len() == 0 { continue }
+            if c.is_std(f.file) { if !method { for s in mine { c.add_source(out, s.root, s.path) } }; continue }
+            for q in c.gives(id, p.name) { c.value_sources(n, "$(q)$(step)", out) }
+        }
+    }
+    // the sources of a value that was just made from expression i, as a list
+    func sources_of(i: usize, t: usize) -> usize {
+        if i == 0 || c.failed || !c.follows_views() { return 0 }
+        k := c.k(t)
+        if !(if k == Kind::text then c.loose_text(i) else c.holds_view(t)) { return 0 }
+        mut r: Vector[Source]
+        c.value_sources(i, "", &r)
+        return c.new_sources(r)
+    }
+    // a text that has no owner: String.as_str(), a part of one
+    func loose_text(i: usize) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        match e.kind {
+            .ident then { id := if e.path.len() > 1 then 0 else c.find_local(e.s); return id != 0 && c.loc(id).src != 0 }
+            .call then {
+                known := c.call_ids.get(i)
+                id: usize := if known then *known else 0
+                if id == 0 { return false }
+                x := c.e(e.a)
+                f := c.ast.fun(id)
+                if x.kind != ExprKind::field || x.a == 0 || !f.has_receiver { return false }
+                if c.returns_bare_str(id) { return true }
+                return c.is_std(f.file) && (f.name == "substr" || f.name == "trim") && c.loose_text(x.a)
+            }
+            .else_handler then return c.loose_text(e.a)
+            .if_else then return c.loose_text(e.b) || c.loose_text(e.c)
+            .block then return c.loose_text(c.block_last(e.block))
+            default then return false
+        }
+    }
+
+    // ---- variables
+    func watch(id: usize, src: usize, i: usize) {
+        l := c.loc(id)
+        *mut l.src = src
+        *mut l.old = 0
+        if src != 0 { *mut c.f().watching = true; if i != 0 { *mut l.src_text = if c.ekind(i) == ExprKind::else_handler then "" else c.place_text(i) } }
+        c.f().uses.push_back(ViewUse { id: id, pos: 0 })
+    }
+    // `list.push_back(view)`, `x.part = view`: x holds one more
+    func add_view_to(place: usize, src: usize) {
+        if src == 0 || place == 0 { return }
+        r := c.root_of(place)
+        if r == 0 || c.ekind(r) != ExprKind::ident { return }
+        id := c.find_local(c.e(r).s)
+        if id == 0 || c.is_view(c.loc(id).t) || !c.holds_view(c.loc(id).t) { return }
+        l := c.loc(id)
+        mut others: Vector[Source]
+        for x in c.source_lists.at(src).items { if x.root != id { others.push_back(x) } }
+        all := c.join_sources(l.src, c.new_sources(others))
+        *mut l.src = all
+        if all != 0 { *mut c.f().watching = true }
+    }
+    func make_old(list: usize, root: usize, path: Text, all: bool) -> bool {
+        for x in c.source_lists.at(list).items { if x.root == root && (all || makes_old(path, x.path)) { return true } }
+        return false
+    }
+    func looked_into(root: usize) -> bool {
+        for s in c.f().scopes { for id in s.ids { l := c.loc(id); if l.src != 0 && l.old == 0 { for x in c.source_lists.at(l.src).items { if x.root == root { return true } } } } }
+        for h in c.held { if h.src != 0 && h.old == 0 { for x in c.source_lists.at(h.src).items { if x.root == root { return true } } } }
+        return false
+    }
+    // the value at `path` of the local `root` changed (all: it moved away as a whole)
+    func note_change(root: usize, path: Text, all: bool, pos: u32, how: str) {
+        mut why: usize = 0
+        for s in c.f().scopes {
+            for id in s.ids {
+                l := c.loc(id)
+                if l.src == 0 || l.old != 0 || !c.make_old(l.src, root, path, all) { continue }
+                if why == 0 { why = c.view_changes.push(Change { pos: pos, moved: all, name: c.local_name(root), how: how }) }
+                *mut l.old = why
+            }
+        }
+        hs := c.held.as_slice()
+        for i in 0..hs.len {
+            h := hs[i]
+            if h.src == 0 || h.old != 0 || !c.make_old(h.src, root, path, all) { continue }
+            if why == 0 { why = c.view_changes.push(Change { pos: pos, moved: all, name: c.local_name(root), how: how }) }
+            hs[i].old = why
+        }
+    }
+    func local_name(id: usize) -> Text {
+        if id > GLOBAL_ROOT { return c.ast.consts.at(id - GLOBAL_ROOT).name }
+        for s in c.f().scopes { for i, x in s.ids { if x == id { return s.names.as_slice()[i] } } }
+        return "?"
+    }
+    func note_moved(id: usize, pos: u32) { if c.follows_views() && c.f().watching { c.note_change(id, "", true, pos, "") } }
+    func note_assigned(place: usize, t: usize, pos: u32) {
+        if !c.follows_views() || !c.f().watching { return }
+        k := c.k(t)
+        if k != Kind::record && k != Kind::union_of && k != Kind::opt && k != Kind::array && k != Kind::dynamic { return }
+        mut at: Vector[Source]
+        c.place_sources(place, "", &at)
+        for x in at { c.note_change(x.root, x.path, false, pos, "$(c.place_text(place)) = ...") }
+    }
+    // the function `id` ran, and `name` (its receiver or a parameter) was the expression `i`
+    func note_run(id: usize, name: Text, i: usize, pos: u32, recv: usize) {
+        mut at: Vector[Source]
+        c.place_sources(i, "", &at)
+        for x in at {
+            if !c.looked_into(x.root) { continue }
+            f := c.ast.fun(id)
+            how := if recv != 0 then "$(c.place_text(recv)).$(f.name)$(if f.params.len() == 0 then "()" else "(...)")" else "$(f.name)(...)"
+            for p in c.changes(id, name) { c.note_change(x.root, "$(x.path)$(p)", false, pos, how) }
+        }
+    }
+    // the function `id` ran: did it change a global that some view looks into?
+    func note_globals(id: usize, pos: u32, recv: usize) {
+        f := c.ast.fun(id)
+        if c.is_std(f.file) { return }
+        mut roots: Vector[usize]
+        for s in c.f().scopes { for i in s.ids { l := c.loc(i); if l.src != 0 && l.old == 0 { for x in c.source_lists.at(l.src).items { if x.root > GLOBAL_ROOT { add_id(&roots, x.root) } } } } }
+        for h in c.held { if h.src != 0 && h.old == 0 { for x in c.source_lists.at(h.src).items { if x.root > GLOBAL_ROOT { add_id(&roots, x.root) } } } }
+        for r in roots {
+            how := if recv != 0 then "$(c.place_text(recv)).$(f.name)(...)" else "$(f.name)$(if f.params.len() == 0 then "()" else "(...)")"
+            for p in c.changes(id, "\x02$(c.ast.consts.at(r - GLOBAL_ROOT).name)") { c.note_change(r, p, false, pos, how) }
+        }
+    }
+    // the call of `id` was made: what its receiver and its arguments look at may have moved
+    func note_effects(id: usize, recv: usize, args: &Vector[usize], held: usize, pos: u32) {
+        f := c.ast.fun(id)
+        method := recv != 0 && f.has_receiver && !f.recv_static
+        if method && (f.recv_mut || c.is_std(f.file)) && !c.is_view(c.place_type(recv)) { for i, h in c.held { if i >= held { c.add_view_to(recv, h.src) } } }
+        if !c.f().watching { return }
+        c.note_globals(id, pos, if method then recv else 0)
+        if method && (f.recv_mut || c.is_std(f.file) || c.is_reference_param(f.recv_type)) { c.note_run(id, f.recv_name, recv, pos, recv) }
+        for i, a in args { if a != 0 && c.is_reference_param(f.params.as_slice()[i].ty) { c.note_run(id, f.params.as_slice()[i].name, a, pos, if method then recv else 0) } }
+    }
+    func hold(i: usize, t: usize) { c.held.push_back(Held { src: c.sources_of(i, t), old: 0 }); if c.held.as_slice()[c.held.len() - 1].src != 0 { *mut c.f().watching = true } }
+    func let_go(n: usize) { mut keep: Vector[Held]; for i, h in c.held { if i < n { keep.push_back(h) } }; c.held = keep }
+
+    func why_old(w: &Change) -> str {
+        return if w.moved then "'$(w.name)', which was moved in line $(pos_line(w.pos))" else "'$(w.name)', and '$(w.how)' in line $(pos_line(w.pos)) may have moved what it looks at"
+    }
+    func copy_hint(id: usize) -> str {
+        text := c.loc(id).src_text
+        k := c.k(c.loc(id).t)
+        if k != Kind::reference && k != Kind::slice && k != Kind::text { return "make it again after the change" }
+        if text.len == 0 || text.starts_with(".") { return "take it again after the change, or keep a copy of its own from before it: $(c.local_name(id)).to_own()" }
+        return "take it again after the change, or keep a copy of its own: $(text).to_own()"
+    }
+    // a variable is used
+    func check_view(name: Text, id: usize, pos: u32) {
+        l := c.loc(id)
+        if l.src == 0 || c.marked_unsafe() { return }
+        c.f().uses.push_back(ViewUse { id: id, pos: pos })
+        if l.old == 0 || name.starts_with("\x01") { return }
+        c.fail(pos, "'$(name)' looks into $(c.why_old(c.view_changes.at(l.old)))", c.copy_hint(id))
+    }
+    func check_held(n: usize, pos: u32) {
+        for i, h in c.held {
+            if i < n || h.old == 0 || c.failed || c.marked_unsafe() { continue }
+            c.fail(pos, "an argument of this call looks into $(c.why_old(c.view_changes.at(h.old)))", "pass a copy of its own: .to_own()")
+        }
+    }
+
+    // ---- loops
+    // what a `for x in e` goes through is looked at again in every round: a variable without a name, 0 when nothing can change it
+    func watch_loop(e: usize, went: usize, pos: u32) -> usize {
+        if c.failed || !c.follows_views() { return 0 }
+        own := c.k(went) == Kind::record && c.ekind(e) != ExprKind::call          // `for x in v`: v's memory
+        mut r: Vector[Source]
+        if c.ekind(e) == ExprKind::call { c.add_list(&r, c.sources_of(e, went), "") } else { c.place_sources(e, if own then "*" else "", &r) }
+        if r.len() == 0 { return 0 }
+        id := c.decl_local("\x01loop", c.t_bool, false, pos)
+        *mut c.loc(id).used = true
+        c.watch(id, c.new_sources(r), e)
+        k := c.k(went)
+        *mut c.loc(id).src_text = if k == Kind::slice || k == Kind::text then c.place_text(e) else if own && c.method_in(went, "as_slice") then "$(c.place_text(e)).as_slice()" else ""
+        return id
+    }
+    func method_in(t: usize, name: Text) -> bool { mut s := Subst { .. }; r := c.method(t, name, false, &s) != 0; return r && !c.failed }
+    func watch_element(id: usize, over: usize, pos: u32) {     // the start of a round
+        if over == 0 { return }
+        c.f().uses.push_back(ViewUse { id: over, pos: pos })
+        t := c.loc(id).t
+        if !c.holds_view(t) && (!c.has_drop(t) || c.is_counted(t)) { return }
+        mut r: Vector[Source]
+        c.add_list(&r, c.loc(over).src, "[]")
+        c.watch(id, c.new_sources(r), 0)
+    }
+    func watch_part(id: usize, of: usize) {                    // `Case(x) then`: x is a part of the value `of`
+        t := c.loc(id).t
+        if c.failed || !c.follows_views() { return }
+        mut r: Vector[Source]
+        if c.holds_view(t) { c.value_sources(of, "", &r) } else if c.has_drop(t) && !c.is_counted(t) { c.place_sources(of, "*", &r) }
+        if r.len() > 0 { c.watch(id, c.new_sources(r), of) }
+    }
+    func note_jump(again: bool) {                              // break, continue: what is old there is so after the loop, or in the next round
+        f := c.f()
+        n := f.loops.len()
+        if !f.watching || n == 0 { return }
+        for s in f.scopes { for id in s.ids { l := c.loc(id); if l.old != 0 && l.loop_depth < n { f.jumps.push_back(Jump { depth: n, id: id, old: l.old, again: again }) } } }
+    }
+    // the end of a loop's body. `first`: the number of uses, `snap`: the state, both from before the loop
+    func end_round(first: usize, snap: &Vector[MoveState], left: bool) {
+        f := c.f()
+        if c.failed || !f.watching { return }
+        n := f.loops.len() + 1
+        if left { for p in snap { l := c.loc(p.id); *mut l.old = p.old } }
+        for j in f.jumps { if j.depth == n && j.again && c.loc(j.id).old == 0 { *mut c.loc(j.id).old = j.old } }
+        mut seen: Vector[usize]
+        for i in first..f.uses.len() {
+            u := f.uses.as_slice()[i]
+            mut again := false
+            for x in seen { if x == u.id { again = true } }
+            if again { continue }
+            seen.push_back(u.id)
+            l := c.loc(u.id)
+            if u.pos == 0 || l.old == 0 || l.loop_depth >= n { continue }
+            w := c.view_changes.at(l.old)
+            if l.name.starts_with("\x01") || c.local_name(u.id).starts_with("\x01") {
+                c.fail(w.pos, "$(if w.moved then "'$(w.name)' is moved" else "'$(w.how)' changes '$(w.name)'") while the loop goes through it", "$(if l.src_text.len > 0 then "go through a copy: `for ... in $(l.src_text).to_own()`" else "collect what to change in a list first"), make the changes after the loop, or leave the loop (break) after this")
+            } else { c.fail(u.pos, "in the next round of the loop, '$(c.local_name(u.id))' looks into $(c.why_old(w))", c.copy_hint(u.id)) }
+            return
+        }
+        mut rest: Vector[Jump]
+        for j in f.jumps { if j.depth != n { rest.push_back(j) } else if c.loc(j.id).old == 0 { *mut c.loc(j.id).old = j.old } }
+        *mut f.jumps = rest
+        c.merge_views(snap)
+    }
+    func merge_views(other: &Vector[MoveState]) { for p in other { l := c.loc(p.id); j := c.join_sources(l.src, p.src); *mut l.src = j; if l.old == 0 { *mut l.old = p.old } } }
+
+    // ---- what the text of a function says
+    func base_type(t0: usize) -> usize { mut t := t0; for t != 0 && (c.ast.ty(t).kind == TypeKind::reference || c.ast.ty(t).kind == TypeKind::pointer || c.ast.ty(t).kind == TypeKind::opt) { t = c.ast.ty(t).inner }; return t }
+    func type_word(t0: usize) -> Text { t := c.base_type(t0); return if t != 0 && c.ast.ty(t).kind == TypeKind::named then last_name(c.ast.ty(t).name) else "" }
+    // the function's result is a view: &T, []T, ?&T, or a text without an owner
+    func gives_view(id: usize) -> bool {
+        mut t := c.ast.fun(id).ret
+        for t != 0 && c.ast.ty(t).kind == TypeKind::opt { t = c.ast.ty(t).inner }
+        if t == 0 { return false }
+        k := c.ast.ty(t).kind
+        return k == TypeKind::reference || k == TypeKind::slice || (k == TypeKind::named && (c.returns_bare_str(id) || (c.is_std(c.ast.fun(id).file) && c.is_iterator(last_name(c.ast.ty(t).name), c.ast.fun(id).file))))
+    }
+    func field_decl(f: &FuncDecl, t: usize, name: Text) -> usize {
+        w := c.type_word(t)
+        if w.len == 0 || w == "str" { return 0 }
+        mut clash: Vector[Text]
+        id := c.structs.resolve(w, f.module_name, f.file, &clash)
+        if id == 0 { return 0 }
+        for x in c.ast.structs.at(id).fields { if x.name == name { return x.ty } }
+        return 0
+    }
+    // the methods that `recv.name()` may mean, when recv has the written type t (0: unknown)
+    func methods_for(name: Text, t: usize) -> Vector[usize] {
+        mut r: Vector[usize]
+        w := c.type_word(t)
+        ms := c.methods.get(name) else { return r }
+        for i in ms {
+            f := c.ast.fun(i)
+            if f.recv_static { continue }
+            o := c.type_word(f.recv_type)
+            if w.len > 0 && o.len > 0 && w != o && c.is_struct_word(w) && c.is_struct_word(o) { continue }
+            r.push_back(i)
+        }
+        return r
+    }
+    func is_struct_word(w: Text) -> bool { return w.len > 1 && is_upper(w.data[0]) && !c.aliases.has(w, c.cur_module, c.cur_file) }
+    // the way from one of the known names to expression i
+    func way_to(s: &Scan, i: usize) -> Way {
+        if i == 0 { return Way { .. } }
+        e := c.e(i)
+        match e.kind {
+            .ident then {
+                if e.path.len() > 1 { return Way { .. } }
+                mut k := s.names.len()
+                for k > 0 { k -= 1; n := &s.names.as_slice()[k]; if n.name == e.s { return Way { ok: n.path != "?", path: n.path, ty: n.ty } } }
+                return Way { .. }
+            }
+            .field then {
+                if e.a == 0 { return Way { .. } }
+                b := c.way_to(s, e.a)
+                return if b.ok then Way { ok: true, path: "$(b.path).$(e.s)", ty: c.field_decl(c.ast.fun(s.f), b.ty, e.s) } else b
+            }
+            .index then {
+                b := c.way_to(s, e.a)
+                if !b.ok { return b }
+                t := c.base_type(b.ty)
+                return Way { ok: true, path: "$(b.path)[]", ty: if t != 0 && (c.ast.ty(t).kind == TypeKind::slice || c.ast.ty(t).kind == TypeKind::array) then c.ast.ty(t).inner else 0 }
+            }
+            .deref, .addr_of, .else_handler then return c.way_to(s, e.a)
+            .call then {
+                x := c.e(e.a)
+                if x.kind != ExprKind::field || x.a == 0 { return Way { .. } }
+                b := c.way_to(s, x.a)
+                if !b.ok { return b }
+                for id in c.methods_for(x.s, b.ty) {
+                    if !c.gives_view(id) { continue }
+                    ps := c.gives(id, c.ast.fun(id).recv_name)
+                    if ps.len() > 0 {
+                        mut t: usize = 0
+                        if x.s == "as_slice" && b.ty != 0 { bt := c.base_type(b.ty); if bt != 0 && c.ast.ty(bt).args.len() == 1 { t = c.ast.add_type(TypeExpr { kind: TypeKind::slice, inner: c.ast.ty(bt).args.as_slice()[0], .. }) } }
+                        else if c.ast.fun(id).generics.len() == 0 && !c.is_std(c.ast.fun(id).file) { t = c.ast.fun(id).ret }
+                        return Way { ok: true, path: "$(b.path)$(ps.as_slice()[0])", ty: t }
+                    }
+                }
+                return Way { .. }
+            }
+            default then return Way { .. }
+        }
+    }
+    // can what lies at a place of this written type own memory? (0: unknown)
+    func may_own(t: usize) -> bool {
+        if t == 0 { return true }
+        y := c.ast.ty(t)
+        if y.kind == TypeKind::slice || y.kind == TypeKind::reference { return false }
+        if y.kind != TypeKind::named { return true }
+        w := last_name(y.name)
+        return !(is_prim(w) || w == "str" || w == "Text" || c.enums.has(w, c.cur_module, c.cur_file))
+    }
+    func scan_let(s: &Scan, name: Text, w: Way) { s.names.push_back(Known { name: name, path: if w.ok then w.path else "?", ty: w.ty }) }
+    func scan_expr(s: &Scan, i: usize) {
+        if i == 0 { return }
+        e := c.e(i)
+        if e.kind == ExprKind::call && e.a != 0 {
+            x := c.e(e.a)
+            method := x.kind == ExprKind::field && x.a != 0
+            mut fns: Vector[usize]
+            n: Text = if method then x.s else if x.kind != ExprKind::ident then "" else if x.path.len() == 0 then x.s else x.path.as_slice()[x.path.len() - 1]
+            if method {
+                b := c.way_to(s, x.a)
+                fns = c.methods_for(n, b.ty)
+                if b.ok { for id in fns { f := c.ast.fun(id); if f.recv_mut || c.is_std(f.file) || (f.recv_type != 0 && c.ast.ty(f.recv_type).kind == TypeKind::reference) { s.edges.push_back(Edge { id: id, name: f.recv_name, path: b.path }) } } }
+            } else { fs := c.funcs.get(n); if fs { for id in fs { fns.push_back(id) } } }
+            if s.global.len > 0 { for id in fns { if !c.is_std(c.ast.fun(id).file) { s.edges.push_back(Edge { id: id, name: s.global, path: "" }) } } }
+            for k, a in e.args {
+                w := c.way_to(s, a)
+                if !w.ok { continue }
+                if !method && (n == "free" || n == "free_grt" || n == "realloc" || n == "realloc_grt") { add_path(&s.own, w.path); continue }
+                for id in fns { ps := c.ast.fun(id).params.as_slice(); if k < ps.len && c.is_reference_param(ps[k].ty) { s.edges.push_back(Edge { id: id, name: ps[k].name, path: w.path }) } }
+            }
+        }
+        if e.kind == ExprKind::return_value { c.scan_result(s, e.a) }
+        if e.kind == ExprKind::block && e.is_unsafe { *mut s.unchecked += 1 }
+        c.scan_expr(s, e.a)
+        c.scan_expr(s, e.b)
+        c.scan_expr(s, e.c)
+        for a in e.args { c.scan_expr(s, a) }
+        c.scan_block(s, e.block)
+        for a in e.arms { c.scan_expr(s, a.body); c.scan_block(s, a.block) }
+        if e.kind == ExprKind::block && e.is_unsafe { *mut s.unchecked -= 1 }
+    }
+    func is_reference_param(t: usize) -> bool { return t != 0 && c.ast.ty(t).kind == TypeKind::reference }
+    func scan_result(s: &Scan, i: usize) {
+        if i == 0 || s.unchecked > 0 { return }
+        e := c.e(i)
+        match e.kind {
+            .if_else then { c.scan_result(s, e.b); c.scan_result(s, e.c) }
+            .match_on then { for a in e.arms { c.scan_result(s, a.body); c.scan_result(s, c.block_last(a.block)) } }
+            .block then { if !e.is_unsafe { c.scan_result(s, c.block_last(e.block)) } }
+            .struct_lit then { for a in e.args { c.scan_result(s, a) } }
+            default then { w := c.way_to(s, i); if w.ok { add_path(&s.gives, w.path) } }
+        }
+    }
+    func scan_stmt(s: &Scan, i: usize) {
+        if i == 0 { return }
+        x := c.ast.st(i)
+        c.scan_stmt(s, x.init)
+        c.scan_expr(s, x.e)
+        c.scan_expr(s, x.e2)
+        if x.kind == StmtKind::let { c.scan_let(s, x.name, c.way_to(s, x.e)) }
+        if x.kind == StmtKind::give_back { c.scan_result(s, x.e) }
+        if x.kind == StmtKind::assign && x.op == "=" && c.ekind(x.e) != ExprKind::ident { w := c.way_to(s, x.e); if w.ok && c.may_own(w.ty) { add_path(&s.own, w.path) } }
+        n := s.names.len()
+        if x.is_unsafe { *mut s.unchecked += 1 }
+        if x.kind == StmtKind::for_in {
+            w := c.way_to(s, x.e)
+            if x.name2.len > 0 { c.scan_let(s, x.name, Way { .. }) }
+            c.scan_let(s, if x.name2.len > 0 then x.name2 else x.name, if w.ok then Way { ok: true, path: "$(w.path)*[]", ty: 0 } else w)
+        }
+        c.scan_block(s, x.body)
+        c.scan_block(s, x.else_body)
+        c.scan_stmt(s, x.else_if)
+        c.scan_stmt(s, x.step)
+        if x.is_unsafe { *mut s.unchecked -= 1 }
+        if x.kind == StmtKind::for_in { c.forget_names(s, n) }
+    }
+    func forget_names(s: &Scan, n: usize) {
+        if s.names.len() == n { return }
+        mut keep: Vector[Known]
+        for i, k in s.names { if i < n { keep.push_back(k) } }
+        *mut s.names = keep
+    }
+    func scan_block(s: &Scan, b: usize) {
+        if b == 0 { return }
+        n := s.names.len()
+        for i in c.ast.bl(b).stmts { c.scan_stmt(s, i) }
+        c.forget_names(s, n)
+    }
+    func scan_function(id: usize, name: Text) -> Scan {
+        f := c.ast.fun(id)
+        mut s := Scan { f: id, global: if name.starts_with("\x02") then name else "", unchecked: if f.is_unsafe then 1 else 0, .. }
+        mut t: usize = 0
+        if f.has_receiver && f.recv_name == name { t = f.recv_type }
+        for p in f.params { if p.name == name { t = p.ty } }
+        s.names.push_back(Known { name: if s.global.len > 0 then cut(name, 1, name.len) else name, path: "", ty: t })
+        if f.body == 0 { return s }
+        ss := c.ast.bl(f.body).stmts.as_slice()
+        for k in 0..ss.len {
+            c.scan_stmt(&s, ss[k])
+            if k + 1 == ss.len && f.ret != 0 && c.ast.st(ss[k]).kind == StmtKind::expr { c.scan_result(&s, c.ast.st(ss[k]).e) }
+        }
+        return s
+    }
+    // what the result of the function looks into, as ways from its receiver or parameter `name`
+    func gives(id: usize, name: Text) -> Vector[Text] {
+        f := c.ast.fun(id)
+        if c.is_std(f.file) { return one_path("*") }
+        key: Text = "$(id):$(name)"
+        known := c.gives_cache.get(key)
+        if known { return known.items.clone() }
+        c.gives_cache.insert(key, PathList { .. })                // (recursion guard)
+        s := c.scan_function(id, name)
+        c.gives_cache.insert(key, PathList { items: s.gives.clone() })
+        return s.gives.clone()
+    }
+    func summary(id: usize, name: Text) -> usize {
+        key: Text = "$(id):$(name)"
+        known := c.summary_ids.get(key)
+        if known { return *known }
+        mut s := c.scan_function(id, name)
+        r := c.summaries.push(Summary { own: s.own.clone(), edges: take(&s.edges) })
+        c.summary_ids.insert(key, r)
+        return r
+    }
+    // a method of std that changes its receiver, also when it does not say so (String.push)
+    func std_moves(id: usize) -> bool {
+        f := c.ast.fun(id)
+        if f.recv_mut { return c.mutates_receiver(id) }
+        known := c.std_moves_cache.get(id)
+        if known { return *known }
+        c.std_moves_cache.insert(id, false)                    // (recursion guard)
+        mut r := false
+        s := c.summary(id, f.recv_name)
+        for x in c.summaries.at(s).edges { g := c.ast.fun(x.id); if g.has_receiver && g.recv_name == x.name && c.is_std(g.file) && c.std_moves(x.id) { r = true } }
+        c.std_moves_cache.insert(id, r)
+        return r
+    }
+    // which parts of `name`, its receiver or a parameter, may move their memory when the function runs?
+    func changes(id: usize, name: Text) -> Vector[Text] {
+        key: Text = "$(id):$(name)"
+        known := c.changes_cache.get(key)
+        if known { return known.items.clone() }
+        mut r: Vector[Text]
+        mut todo: Vector[Edge]
+        mut done: core::map::HashMap[Text, bool]
+        todo.push_back(Edge { id: id, name: name, path: "" })
+        mut at: usize := 0
+        for at < todo.len() {
+            x := todo.as_slice()[at]
+            at += 1
+            k: Text = "$(x.id):$(x.name):$(x.path)"
+            if done.contains(k) { continue }
+            done.insert(k, true)
+            f := c.ast.fun(x.id)
+            if x.path.len > MAX_PATH { add_path(&r, cut(x.path, 0, MAX_PATH)); continue }
+            if c.is_std(f.file) {
+                if f.has_receiver && f.recv_name == x.name { if c.std_moves(x.id) { add_path(&r, x.path) } }
+                else if c.writes_through(x.id, x.name) { add_path(&r, x.path) }
+                continue
+            }
+            s := c.summary(x.id, x.name)
+            for p in c.summaries.at(s).own { add_path(&r, "$(x.path)$(p)") }
+            for y in c.summaries.at(s).edges { todo.push_back(Edge { id: y.id, name: y.name, path: "$(x.path)$(y.path)" }) }
+        }
+        c.changes_cache.insert(key, PathList { items: r.clone() })
+        return r
+    }
+}

@@ -1,0 +1,7 @@
+// integer overflow is checked at run time
+func add(a: i32, b: i32) -> i32 { return a + b }
+func main() {
+    println(add(2147483000, 600))
+    println(add(2147483000, 1000))
+    println("not reached")
+}

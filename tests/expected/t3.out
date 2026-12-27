@@ -1,0 +1,13 @@
+a is none: false, b is none: true
+found
+v = 1
+w = -1
+unwrap_or: 7
+half = 5
+error: odd number
+quarter = 3
+quarter = 5
+areas: 12 12 0
+green
+i64 mul: 21000000000 -9000000000
+m = 5

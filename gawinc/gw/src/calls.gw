@@ -1,0 +1,982 @@
+// Code generation: calls - which function a name means, visibility, generic arguments, defaults, the methods every type has.
+module gawinc
+import core::vector
+
+for *mut c: Compiler => {
+    // ---- which function a path means: the current module's, then the prelude's (core before grt), then any other module's
+    func module_fits(m: Text, want: Text) -> bool { return want.len == 0 || m == want || (m.len > want.len && m.ends_with(":$(want)")) }
+    func lookup_func(path: Text) -> usize {
+        name := last_name(path)
+        want := main_name(&c.other_names, norm_mod(all_but_last(path)))
+        found := c.func_in(name, want)
+        if found != 0 || want.len == 0 { return found }
+        other := tail_name(&c.other_names, want)
+        return if other.len > 0 then c.func_in(name, other) else 0
+    }
+    func func_in(name: Text, want: Text) -> usize {
+        same := c.funcs.get(name) else { return 0 }
+        if name.starts_with("#") { for i in same { f := c.ast.fun(i); if c.module_fits(f.module_name, want) && (f.file == c.vf() || c.canon(f.file) == c.canon(c.vf())) { return i } } }
+        mut any: usize = 0
+        mut prelude: usize = 0
+        for i in same {
+            m := c.ast.fun(i).module_name
+            if want.len > 0 && !c.module_fits(m, want) { continue }
+            if want.len == 0 && m == c.cur_module { return i }
+            if m == "grt" || m == "core" || m.starts_with("core::") { if prelude == 0 || (c.ast.fun(prelude).module_name == "grt" && m != "grt") { prelude = i } }
+            else if any == 0 { any = i }
+        }
+        return if prelude != 0 then prelude else any
+    }
+    func func_names() -> Vector[Text] { return sorted_keys(&c.funcs) }
+
+    // ---- visibility
+    func can_see_field(d: &StructDecl, f: &FieldDecl) -> bool {
+        if c.cur == 0 { return true }
+        if f.name.starts_with("#") { return d.file == c.vf() || c.canon(d.file) == c.canon(c.vf()) }
+        return f.is_pub || d.module_name == "grt" || d.module_name == c.vm()
+    }
+    func check_const_visible(id: usize, pos: u32) {
+        if c.cur == 0 { return }
+        d := c.ast.consts.at(id)
+        why := c.hidden_reason(d.name, d.is_pub, d.module_name, d.file, c.vm(), c.vf())
+        if why.len == 0 || (!d.name.starts_with("#") && d.module_name.len == 0 && c.vm().len == 0) { return }
+        c.fail(pos, "$(if d.is_var then "global" else "constant") '$(d.name)' is $(why)", c.vis_hint(d.name, why, d.module_name, d.file))
+    }
+    // a method that fulfils a `pub` trait the receiver type has is as visible as the trait
+    func fulfils_pub_trait(f: &FuncDecl, t: usize) -> bool {
+        if t == 0 || !f.has_receiver { return false }
+        for n in sorted_keys(&c.traits) {
+            same := c.traits.get(n) else { continue }
+            for i in same {
+                tr := c.ast.traits.at(i)
+                if !tr.is_pub { continue }
+                mut named := false
+                for m in (if f.recv_static then &tr.statics else &tr.methods) { if c.ast.fun(m).name == f.name { named = true } }
+                if !named { continue }
+                l := c.lacks(t, i) else { c.raise(err); return false }
+                if l.len == 0 { return true }
+            }
+        }
+        return false
+    }
+    func check_visible(id: usize, pos: u32, recv: usize) {
+        if id == 0 || c.cur == 0 || c.failed { return }
+        c.check_guarded_func(id, pos)
+        c.check_guarded_type(recv, pos)
+        if c.failed { return }
+        f := c.ast.fun(id)
+        by_name := !(f.has_receiver && !f.recv_static)         // x.method(): the value came from somewhere, no import needed
+        why := c.hidden_reason(f.name, f.is_pub, f.module_name, f.file, c.vm(), c.vf(), by_name)
+        if why.len == 0 { return }
+        private := f.name.starts_with("#")
+        if !private && f.module_name.len == 0 && c.vm().len == 0 { return }
+        if !private && !why.starts_with("in module") && c.fulfils_pub_trait(f, recv) { return }
+        c.fail(pos, "function '$(f.name)' is $(why)", c.vis_hint(f.name, why, f.module_name, f.file))
+    }
+
+    // ---- the types of expressions, without generating code; 0 when it is not known
+    func peek_type(i: usize) -> usize {
+        if i == 0 || c.failed { return 0 }
+        r := c.peek(i)
+        return if c.caught() then 0 else r
+    }
+    func peek(i: usize) -> usize {
+        e := c.e(i)
+        match e.kind {
+            .ident then {
+                if e.path.len() > 1 { return 0 }
+                l := c.find_local(e.s)
+                if l != 0 { return c.loc(l).t }
+                k := c.look_up(&c.consts, e.s)
+                if k == 0 { return 0 }
+                d := c.ast.consts.at(k)
+                return if d.is_var && d.ty != 0 then c.plain(d.ty, d.module_name, d.file) else 0
+            }
+            .cast then return c.rt(e.ty)
+            .unary then return if e.s == "!" then c.t_bool else c.peek_type(e.a)
+            .binary then {
+                if is_comparison(e.s) || e.s == "&&" || e.s == "||" { return c.t_bool }
+                a := c.peek_type(e.a)
+                return if a != 0 then a else c.peek_type(e.b)
+            }
+            .call then {
+                x := c.e(e.a)
+                if x.kind != ExprKind::ident || x.path.len() != 1 { return 0 }
+                id := c.lookup_func(x.path.as_slice()[0])
+                if id == 0 { return 0 }
+                f := c.ast.fun(id)
+                if f.generics.len() > 0 || f.has_receiver || f.ret == 0 { return 0 }
+                nothing := Subst { .. }
+                return c.ret_type_of(id, &nothing, f.module_name, f.file)
+            }
+            .if_else then { a := c.peek_type(e.b); return if a != 0 then a else c.peek_type(e.c) }
+            .block then return c.peek_type(c.block_last(e.block))
+            default then return 0
+        }
+    }
+    func type_of_expr(i: usize, pos: u32) -> usize, !!Diag {
+        e := c.e(i)
+        if e.kind == ExprKind::ident && e.path.len() <= 1 {
+            mut k := c.typeof_scopes.len()
+            for k > 0 { k -= 1; t := c.typeof_scopes.as_slice()[k].get(e.s); if t != 0 { return t } }
+            ss := c.f().scopes.as_slice()
+            k = ss.len
+            for k > 0 { k -= 1; id := ss[k].find(e.s); if id != 0 { return c.loc(id).t } }
+        }
+        if e.kind == ExprKind::field && e.a != 0 {
+            mut b := c.type_of_expr(e.a, pos) else { return !!Error(err) }
+            for c.k(b) == Kind::reference || c.k(b) == Kind::pointer { b = c.y(b).elem }
+            k := c.k(b)
+            if k == Kind::record { t := c.field_type(b, e.s); if t != 0 { return t } }
+            if (k == Kind::text || k == Kind::slice) && e.s == "len" { return c.t_usize }
+            if k == Kind::text && e.s == "data" { return c.slice_of(c.y(b).elem) }
+        }
+        t := c.peek_type(i)
+        if t != 0 { return t }
+        return !!Error(diag(if c.cur == 0 then "?" else c.cur_file, pos, "cannot determine the type of this expression for typeof()"))
+    }
+
+    // ---- the arguments of generic functions
+    // what the names in a parameter's type stand for when it is given a value of type `act`
+    func unify(pat: usize, act: usize, out: &Subst, gens: &Vector[GenericParam], file: str) -> bool {
+        if pat == 0 { return true }
+        p := c.ast.ty(pat)
+        y := c.y(act)
+        match p.kind {
+            .binder then return c.bind(p.name, act, out)
+            .constant then return c.unify(p.inner, act, out, gens, file)
+            .pointer then return y.kind == Kind::pointer && c.unify(p.inner, y.elem, out, gens, file)
+            .reference then return c.unify(p.inner, if y.kind == Kind::reference then y.elem else act, out, gens, file)
+            .slice then {
+                own := c.own_slice(act)
+                if own != 0 { return c.unify(p.inner, own, out, gens, file) }
+                return (y.kind == Kind::slice || y.kind == Kind::array || y.kind == Kind::text) && c.unify(p.inner, y.elem, out, gens, file)
+            }
+            .opt then return c.unify(p.inner, if y.kind == Kind::opt then y.elem else act, out, gens, file)
+            .array then return y.kind == Kind::array && c.unify(p.inner, y.elem, out, gens, file)
+            .function then {
+                if y.kind != Kind::function || y.items.len() != p.args.len() { return false }
+                for i, a in p.args { if !c.unify(a, y.items.as_slice()[i], out, gens, file) { return false } }
+                return p.inner == 0 || c.unify(p.inner, y.elem, out, gens, file)
+            }
+            .dynamic then return y.kind == Kind::dynamic && (y.name == p.name || c.ast.traits.at(y.decl).name == p.name)
+            .named then {
+                if p.args.len() > 0 && c.has_binders(pat) { return c.match_receiver(pat, act, out, "", file, 0) else { c.raise(err); false } }
+                if p.args.len() == 0 { for g in gens { if g.name == p.name { return c.bind(p.name, act, out) } } }
+                if y.kind == Kind::record {
+                    si := c.si(act)
+                    d := c.ast.structs.at(si.decl)
+                    if p.name.ends_with(d.name) {
+                        for i, a in p.args {
+                            if i >= d.generics.len() { break }
+                            t := si.subst.get(d.generics.as_slice()[i].name)
+                            if t != 0 && !c.unify(a, t, out, gens, file) { return false }
+                        }
+                    }
+                }
+                return true                                    // a concrete type: assigning checks it later
+            }
+            default then return true
+        }
+    }
+    // static functions of a generic type called without type arguments: `Duo::new(1, 2)` uses `for static Duo[default, default]`
+    func find_default_static(type_name: Text, name: Text) -> usize {
+        same := c.methods.get(name) else { return 0 }
+        for i in same {
+            f := c.ast.fun(i)
+            if !f.recv_static || f.recv_type == 0 { continue }
+            r := c.ast.ty(f.recv_type)
+            if r.kind == TypeKind::named && last_name(r.name) == type_name && (c.all_default(f.recv_type) || r.args.len() == 0) { return i }
+        }
+        return 0
+    }
+    // the value of a const generic parameter or a const-for variable used in code
+    func ct_ident(i: usize, hint: usize) -> ?Val {
+        e := c.e(i)
+        if e.path.len() > 1 { return none }
+        n := c.ct_ints.get(e.s)
+        if n { return val("$(*n)", if hint != 0 && c.k(hint) == Kind::int then hint else c.t_usize) }
+        if c.cur == 0 { return none }
+        cv := c.f().csub.get(e.s)
+        v := cv else { return none }
+        mut t: usize = 0
+        if c.f().decl != 0 { for g in c.ast.fun(c.f().decl).generics { if g.is_const && g.name == e.s { t = c.rt(g.const_type) } } }
+        if t == 0 { t = match v { Const::Float(x) then c.t_f64
+            Const::Bool(x) then c.t_bool
+            Const::Str(x) then c.t_str
+            default then c.t_i32 } }
+        if c.failed { return none }
+        match v { Const::Str(s) then return c.str_lit_of(s, if c.k(t) == Kind::text then t else c.t_str)
+            default then { } }
+        if c.k(t) == Kind::float { return val(c.fhex(const_f64(v), t), t) }
+        if c.k(t) == Kind::boolean { return val(if truthy(v) then "true" else "false", c.t_bool) }
+        return val("$(match v { Const::Float(x) then x as i64
+            default then const_int(v) })", t)
+    }
+    // a type written where the parser saw an expression: `Point`, `core::Point`, `Vector[i32]`, `&T`, `ptr[u8]`; 0 when it is none
+    func expr_as_type(i: usize) -> usize {
+        if i == 0 { return 0 }
+        x := c.e(i)
+        if x.kind == ExprKind::type_value { return x.ty }
+        if x.kind == ExprKind::ident { return c.ast.add_type(TypeExpr { name: if x.path.len() == 0 then x.s else join_path(&x.path), pos: x.pos, .. }) }
+        if x.kind == ExprKind::index {
+            base := c.expr_as_type(x.a)
+            if base == 0 || c.ast.ty(base).kind != TypeKind::named { return 0 }
+            n := c.ast.ty(base).name
+            first := c.expr_as_type(x.b)
+            if first == 0 { return 0 }
+            if n == "ptr" || n == "slice" { return c.ast.add_type(TypeExpr { kind: if n == "ptr" then TypeKind::pointer else TypeKind::slice, inner: first, pos: x.pos, .. }) }
+            c.ast.ty(base).args.push_back(first)
+            for a in x.args { t := c.expr_as_type(a); if t == 0 { return 0 }; c.ast.ty(base).args.push_back(t) }
+            return base
+        }
+        if x.kind == ExprKind::addr_of || (x.kind == ExprKind::unary && x.s == "&") {
+            t := c.expr_as_type(x.a)
+            return if t == 0 then 0 else c.ast.add_type(TypeExpr { kind: TypeKind::reference, inner: t, pos: x.pos, .. })
+        }
+        return 0
+    }
+    // f[ ... ]: the function that is named, 0 when it is none
+    func indexed_func(i: usize) -> usize {
+        x := c.e(i)
+        if x.kind != ExprKind::index || x.a == 0 { return 0 }
+        b := c.e(x.a)
+        if b.kind != ExprKind::ident || c.find_local(b.s) != 0 { return 0 }
+        return c.lookup_func(if b.path.len() == 0 then b.s else join_path(&b.path))
+    }
+    func type_args(i: usize, id: usize, names: &Vector[Text], out: &Subst) {
+        x := c.e(i)
+        mut items: Vector[usize]
+        items.push_back(x.b)
+        for a in x.args { items.push_back(a) }
+        for k, a in items {
+            if k >= names.len() { break }
+            t := c.expr_as_type(a)
+            if t == 0 { c.fail(c.epos(a), "expected a type as a type argument of '$(c.ast.fun(id).name)'"); return }
+            out.set(names.as_slice()[k], c.rt(t))
+            if c.failed { return }
+        }
+    }
+    // f[c](args) with const generic parameters, f[T, U](args) with type arguments
+    func generic_call(i: usize, hint: usize) -> ?Val {
+        e := c.e(i)
+        id := c.indexed_func(e.a)
+        if id == 0 { return none }
+        x := c.e(e.a)
+        f := c.ast.fun(id)
+        mut tps: Vector[Text]
+        for g in f.generics {
+            if g.is_const {
+                cv := c.ce(x.b, c.cur_file)
+                v := cv else { return c.bad_val(c.epos(x.b), "the value of const parameter '$(g.name)' must be known at compile time") }
+                c.check_visible(id, e.pos, 0)
+                if c.rec_more() { c.rec_func(id, c.epos(x.a), f.name) }
+                c.pending_csub.set(g.name, v)
+                return c.finish_call(id, &Subst { .. }, 0, none, &e.args, &e.names, e.pos, hint)
+            }
+            if !g.variadic { tps.push_back(g.name) }
+        }
+        if tps.len() == 0 { return c.bad_val(e.pos, "'$(f.name)' has no generic parameters, so it cannot be called as $(f.name)[...](...)") }
+        if x.args.len() + 1 > tps.len() { return c.bad_val(e.pos, "'$(f.name)' takes $(tps.len()) type argument(s), found $(x.args.len() + 1)") }
+        mut sub := Subst { .. }
+        c.type_args(e.a, id, &tps, &sub)
+        c.check_visible(id, e.pos, 0)
+        if c.rec_more() { c.rec_func(id, c.epos(x.a), f.name) }
+        return c.finish_call(id, &sub, 0, none, &e.args, &e.names, e.pos, hint)
+    }
+    // f[T, U] without a call: the address of that instance of a generic function (a function pointer value)
+    func generic_func_value(i: usize) -> ?Val {
+        id := c.indexed_func(i)
+        if id == 0 { return none }
+        f := c.ast.fun(id)
+        x := c.e(i)
+        if f.generics.len() == 0 { return none }
+        mut tps: Vector[Text]
+        for g in f.generics { if g.is_const || g.variadic { return none }; tps.push_back(g.name) }
+        if x.args.len() + 1 != tps.len() { return c.bad_val(x.pos, "'$(f.name)' takes $(tps.len()) type argument(s), found $(x.args.len() + 1)", "a function pointer needs every type argument: $(f.name)[...]") }
+        mut sub := Subst { .. }
+        c.type_args(i, id, &tps, &sub)
+        if f.has_receiver { return c.bad_val(x.pos, "a method cannot be used as a function pointer", "wrap it in a plain function") }
+        c.check_visible(id, x.pos, 0)
+        c.rec_func(id, x.pos, f.name)
+        if c.failed { return none }
+        c.check_bounds(&f.generics, &sub, f.module_name, f.file, c.cur_file, x.pos, "'$(f.name)'") else { c.raise(err) }
+        mut ps: Vector[usize]
+        for p in f.params {
+            if p.variadic { return c.bad_val(x.pos, "the variadic function '$(f.name)' cannot be used as a function pointer") }
+            ps.push_back(c.res(p.ty, &sub, f.module_name, f.file))
+        }
+        ret := c.ret_type_of(id, &sub, f.module_name, f.file)
+        if c.failed { return none }
+        t := c.fn_ty(ps, ret, f.cc)
+        s := c.request_instance(id, &sub, 0, &Consts { .. })
+        return val(if c.uses_c_abi(id) then sym(s) else c.abi_thunk(s, t), t)
+    }
+
+    // ---- a call of a known function
+    // an argument that the callee only looks at (__FORMAT, the runtime): a temporary with a drop is dropped after the statement
+    func borrow_temp(i: usize, v: Val) {
+        k := c.ekind(i)
+        if v.t == 0 || !c.has_drop(v.t) || k == ExprKind::ident || k == ExprKind::field || k == ExprKind::index { return }
+        if c.is_counted(v.t) && !c.fresh(i) { return }         // a copy of a place: nothing to release
+        c.temp_drops.push_back(TempDrop { t: v.t, addr: c.spill(v) })
+    }
+    func note_extern(id: usize, pts: &Vector[usize]) {
+        f := c.ast.fun(id)
+        if f.import_lib.len == 0 || c.failed { return }
+        word := c.tg.ptr_bits as i64 / 8
+        x86 := c.tg.arch == "x86"
+        mut bytes: i64 = 0
+        for t in pts {
+            y := c.y(t)
+            if is_aggregate(y.kind) { bytes += if x86 then round_up(c.lay(t).size, 4) else word }                    // by value on the stack
+            else { bytes += larger(4, if y.kind == Kind::int || y.kind == Kind::float then y.bits as i64 / 8 else word) }
+        }
+        nothing := Subst { .. }
+        ret := c.ret_type_of(id, &nothing, f.module_name, f.file)
+        if c.abi_sig(ret, pts, f.cc).sret { bytes += word }     // the hidden result pointer
+        if c.trying { return }
+        for i in c.imports { if i.name == f.name && i.lib == f.import_lib { return } }
+        c.imports.push_back(ImportSym { lib: f.import_lib, name: f.name, arg_bytes: round_up(bytes, 4) })
+    }
+    // a soft error passed as an argument whose type is still open: pass the value
+    func plain_value(v: Val, pos: u32) -> Val { return if !c.failed && c.is_soft(v.t) then c.unwrap_soft(v, pos) else v }
+    func finish_call(id: usize, sub0: &Subst, recv_t: usize, recv: ?Val, args: &Vector[usize], names: &Vector[Text], pos: u32, hint: usize) -> Val {
+        c.typeof_scopes.push_back(Subst { .. })
+        r := c.finish_call_in(id, sub0, recv_t, recv, args, names, pos)
+        mut keep: Vector[Subst]
+        n := c.typeof_scopes.len() - 1
+        for i in 0..n { keep.push_back(take(&c.typeof_scopes.as_slice()[i])) }
+        c.typeof_scopes = keep
+        return if c.failed then val("undef", c.t_never) else r
+    }
+    func finish_call_in(id: usize, sub0: &Subst, recv_t: usize, recv: ?Val, args: &Vector[usize], names: &Vector[Text], pos: u32) -> Val {
+        f := c.ast.fun(id)
+        mut sub := sub0.copy()
+        ps := f.params.as_slice()
+        count := ps.len
+        held := c.held.len()
+        recv_e := c.pending_recv                               // (the arguments may contain calls as well)
+        c.pending_recv = 0
+        looking := c.follows_views()
+        mut csub := take(&c.pending_csub)
+        if c.failed { return val("undef", c.t_never) }
+        var_param := count > 0 && ps[count - 1].variadic
+        mut extras: Vector[usize]                              // arguments collected by a variadic `args: Types...` parameter
+        mut ordered: Vector[usize]
+        mut vals: Vector[Val]
+        mut have: Vector[bool]
+        for i in 0..count { ordered.push_back(0); vals.push_back(Val { .. }); have.push_back(false) }
+        ord := ordered.as_slice()
+        mut at: usize = 0
+        for i, a in args {
+            n := names.as_slice()[i]
+            if n.len > 0 {
+                mut k: usize = 0
+                for k < count && ps[k].name != n { k += 1 }
+                if k == count {
+                    mut all: Vector[Text]
+                    for p in f.params { all.push_back(p.name) }
+                    return c.bad_val(pos, "function '$(f.name)' has no parameter '$(n)'", did_you_mean(n, &all))
+                }
+                if ord[k] != 0 { return c.bad_val(pos, "parameter '$(n)' is given twice") }
+                ord[k] = a
+            } else if var_param && at >= count - 1 { extras.push_back(a) }
+            else {
+                if at >= count { return c.bad_val(c.epos(a), "too many arguments in call to '$(f.name)' (it takes $(count))") }
+                ord[at] = a
+                at += 1
+            }
+        }
+        for g in f.generics {                                  // const generic parameters: explicit (f[3](x)), else their default
+            if !g.is_const { continue }
+            given := csub.get(g.name)
+            if given { continue }
+            if g.const_default == 0 { return c.bad_val(pos, "missing value for const parameter '$(g.name)' of '$(f.name)'", "write it as $(f.name)[value](...)") }
+            cv := c.ce(g.const_default, f.file)
+            v := cv else { return c.bad_val(pos, "default of const parameter '$(g.name)' is not a compile-time constant") }
+            csub.set(g.name, v)
+        }
+        if f.has_receiver && recv_t != 0 { c.typeof_scopes.as_slice()[c.typeof_scopes.len() - 1].set(f.recv_name, recv_t) }
+        if recv_t != 0 && f.recv_type != 0 && sub.names.len() == 0 { c.match_receiver(f.recv_type, recv_t, &sub, f.module_name, f.file, 0) else { c.raise(err); false } }
+        looks := c.borrows(id)
+        mut pack_t: usize = 0
+        mut pack_v := Val { .. }
+        mut extra_vals: Vector[Val]
+        if var_param {
+            pt := c.ast.ty(ps[count - 1].ty)
+            pack_name: Text = if pt.kind == TypeKind::named then pt.name else ""
+            mut bound := sub.get(pack_name)
+            known := bound != 0
+            if known && c.k(bound) != Kind::pack { bound = 0 }
+            mut tys: Vector[usize]
+            for i, x in extras {
+                h := if bound != 0 && i < c.y(bound).items.len() then c.y(bound).items.as_slice()[i] else 0
+                c.borrowing = looks
+                mut v := c.expr(x, h)
+                at_x := c.epos(x)
+                if h == 0 { v = c.plain_value(v, at_x) } else { v = c.conv(v, h, at_x) }
+                if c.failed { return v }
+                if looks { c.borrow_temp(x, v) }
+                if v.t == c.t_void || v.t == c.t_none { return c.bad_val(at_x, "cannot pass a value of type '$(c.show(v.t))' here") }
+                tys.push_back(v.t)
+                extra_vals.push_back(v)
+            }
+            if bound != 0 && c.y(bound).items.len() != extras.len() { return c.bad_val(pos, "'$(f.name)' expects $(c.y(bound).items.len()) value(s) for '$(ps[count - 1].name)', found $(extras.len())") }
+            pack_t = c.pack_of(tys)
+            if pack_name.len > 0 && !known { sub.set(pack_name, pack_t) }
+            mut cur: Text = if extra_vals.len() == 0 then "zeroinitializer" else "undef"
+            for i, v in extra_vals { cur = c.insert_value(cur, pack_t, v.v, v.t, i) }
+            pack_v = val(cur, pack_t)
+        }
+        vs := vals.as_slice()
+        for i in 0..count {
+            if (var_param && i == count - 1) || ord[i] == 0 { continue }
+            want := c.try_type(ps[i].ty, &sub, f.module_name, f.file)
+            c.borrowing = looks
+            mut v := c.expr(ord[i], want)
+            if want == 0 { v = c.plain_value(v, c.epos(ord[i])) }
+            if c.failed { return v }
+            if looks { c.borrow_temp(ord[i], v) }
+            if want == 0 { c.unify(ps[i].ty, v.t, &sub, &f.generics, f.file) }
+            if looking { c.hold(ord[i], v.t) }
+            vs[i] = v
+            have.as_slice()[i] = true
+        }
+        if c.failed { return val("undef", c.t_never) }
+        c.check_bounds(&f.generics, &sub, f.module_name, f.file, c.cur_file, pos, "'$(f.name)'") else { c.raise(err) }          // [type T: Display]
+        mut gens: Vector[GenericParam]
+        for p in f.params { c.bounded_binders(p.ty, &gens) }                                                                  // d: Duo[type T: Display]
+        if gens.len() > 0 && !c.failed { c.check_bounds(&gens, &sub, f.module_name, f.file, c.cur_file, pos, "'$(f.name)'") else { c.raise(err) } }
+        mut pts: Vector[usize]
+        for i in 0..count {
+            if var_param && i == count - 1 { pts.push_back(pack_t); vs[i] = pack_v; continue }
+            t := c.res(ps[i].ty, &sub, f.module_name, f.file)
+            if c.failed { return val("undef", c.t_never) }
+            pts.push_back(t)
+            if !have.as_slice()[i] {
+                if ps[i].default_value == 0 { return c.bad_val(pos, "missing argument '$(ps[i].name)' in call to '$(f.name)'") }
+                c.see_as(f.module_name, f.file)
+                old_pos := c.call_site_pos
+                old_file := c.call_site_file
+                c.call_site_pos = pos                          // __LINE / __FILE in a default: the caller's
+                c.call_site_file = c.cur_file
+                vs[i] = c.expr(ps[i].default_value, t)
+                c.call_site_pos = old_pos
+                c.call_site_file = old_file
+                c.see_as_before()
+            }
+            el := if c.k(t) == Kind::slice then c.own_slice(vs[i].t) else 0
+            if el != 0 && c.y(t).elem == el { x := vs[i]; vs[i] = c.own_as_slice(x, el); c.view_inner.insert(vs[i].v, x) }          // an own slice where a slice is wanted
+            v := c.conv(vs[i], t, if ord[i] != 0 then c.epos(ord[i]) else pos)
+            if ord[i] != 0 && !c.failed && c.k(t) == Kind::reference {
+                fixed := c.fixed_of(v)
+                if fixed.len > 0 && c.writes_through(id, ps[i].name) { c.fixed_arg(fixed, f.name, c.epos(ord[i])) }
+            }
+            vs[i] = v
+            if c.failed { return v }
+            if ord[i] != 0 && !looks {
+                w := c.view_inner.get(v.v)
+                // a new string passed as a slice: the callee only looks at it, so it is released after the statement
+                if w { x := *w; if c.fresh(ord[i]) { c.temp_drops.push_back(TempDrop { t: x.t, addr: c.spill(x) }) } }
+                else { c.consume(ord[i], v) }                  // the runtime and __FORMAT functions borrow
+            }
+        }
+        if !looks { for i, x in extras { c.consume(x, extra_vals.as_slice()[i]) } }
+        for g in f.generics {
+            if g.is_const || sub.get(g.name) != 0 { continue }
+            if g.variadic { nothing: Vector[usize]; sub.set(g.name, c.pack_of(nothing)); continue }
+            if g.default_type == 0 { return c.bad_val(pos, "cannot infer generic parameter '$(g.name)' of '$(f.name)'") }
+            sub.set(g.name, c.res(g.default_type, &sub, f.module_name, f.file))
+        }
+        ret := c.ret_type_of(id, &sub, f.module_name, f.file)
+        c.note_thread(id, args)
+        // `p.__name` in the callee: pass the names of the caller's variables (one instance per set of names)
+        for i in 0..count { if c.uses_name(id, ps[i].name) { csub.set("#name:$(ps[i].name)", Const::Str(c.var_name(ord[i]))) } }
+        if f.has_receiver && c.uses_name(id, f.recv_name) { csub.set("#name:$(f.recv_name)", Const::Str(c.var_name(recv_e))) }
+        if c.failed { return val("undef", c.t_never) }
+        if looking {
+            c.note_effects(id, recv_e, &ordered, held, pos)
+            c.check_held(held, pos)
+            c.let_go(held)
+            c.done_call = id
+            if c.failed { return val("undef", c.t_never) }
+        }
+        s := c.request_instance(id, &sub, recv_t, &csub)
+        mut a: Text = ""
+        if recv { a = if recv_t != 0 && c.k(recv_t) == Kind::record then "ptr $(recv.v)" else "$(c.ll(recv.t)) $(recv.v)" }
+        for i in 0..count { a = "$(a)$(comma(a))$(c.ll(pts.as_slice()[i])) $(vs[i].v)" }
+        cc := c.cc_name(f.cc)
+        if f.is_extern { c.note_extern(id, &pts) }
+        if c.uses_c_abi(id) && recv == none { if c.abi_sig(ret, &pts, f.cc).lowered { return c.abi_call(cc, sym(s), ret, &pts, &vals, f.cc) } }
+        if ret == c.t_void { c.emit("call $(cc)void $(sym(s))($(a))"); return val("", c.t_void) }
+        if ret == c.t_never { c.emit("call $(cc)void $(sym(s))($(a))"); c.term("unreachable"); return val("undef", c.t_never) }          // panic, exit, ...
+        r := c.new_tmp()
+        c.emit("$(r) = call $(cc)$(c.ll(ret)) $(sym(s))($(a))")
+        return val(r, ret)
+    }
+    // a call without arguments (iterators, as_str, ...)
+    func call_plain(id: usize, sub: &Subst, recv_t: usize, recv: Val, pos: u32) -> Val {
+        args: Vector[usize]
+        names: Vector[Text]
+        return c.finish_call(id, sub, recv_t, recv, &args, &names, pos, 0)
+    }
+
+    // ---- the forms of calls
+    func call(i: usize, hint: usize) -> Val {
+        c.done_call = 0
+        r := c.call_inner(i, hint)
+        if c.done_call != 0 { c.call_ids.insert(i, c.done_call) } else { c.call_ids.remove(i) }
+        return r
+    }
+    func call_inner(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        x := c.e(e.a)
+        g := c.generic_call(i, hint)
+        if g { return g }
+        if c.failed { return val("undef", c.t_never) }
+        if x.kind == ExprKind::ident && x.path.len() <= 1 {
+            l := c.find_local(x.s)
+            if l != 0 {
+                if c.k(c.loc(l).t) == Kind::function { return c.call_indirect(c.expr(e.a), &e.args, &e.names, e.pos) }
+                return c.method_call(i, c.ast.add_expr(Expr { kind: ExprKind::field, a: e.a, s: "__call", pos: x.pos, .. }), hint)          // value(...): the type's call operator `func ()`
+            }
+        }
+        if x.kind == ExprKind::field && x.a != 0 {
+            b := c.e(x.a)
+            is_type := b.kind == ExprKind::ident && c.find_local(b.s) == 0 &&
+                (c.enums.has(b.s, c.cur_module, c.cur_file) || c.structs.has(b.s, c.cur_module, c.cur_file) || is_prim(b.s) || c.aliases.has(b.s, c.cur_module, c.cur_file))
+            if !is_type { return c.method_call(i, e.a, hint) }
+            t: Text = if b.path.len() >= 2 then join_path(&b.path) else b.s
+            return c.static_call(last_name(b.s), t, 0, x.s, i, hint)            // Type.static()
+        }
+        if x.kind != ExprKind::ident {
+            fv := c.expr(e.a)
+            if c.failed { return fv }
+            if c.k(fv.t) == Kind::function { return c.call_indirect(fv, &e.args, &e.names, e.pos) }
+            return c.bad_val(e.pos, "expression is not callable")
+        }
+        if c.find_local(x.s) == 0 { v := c.variant_ctor(e.a, &e.args, hint, e.pos); if v { return v }; if c.failed { return val("undef", c.t_never) } }
+        if x.path.len() == 1 && c.find_local(x.s) == 0 {
+            if is_prim(x.s) { return c.conv_call(i, x.s) }
+            if x.s == "__DROP_IN_PLACE" { return c.drop_in_place(i) }
+            if x.s == "__OWN" { return c.own_call(i) }
+        }
+        all: Text = if x.path.len() == 0 then x.s else join_path(&x.path)
+        if x.path.len() >= 2 {
+            t := all_but_last(all)
+            type_param := x.path.len() == 2 && c.cur != 0 && c.f().subst.get(t) != 0          // T::default() in a generic
+            if x.ty != 0 || type_param || c.structs.has(t, c.cur_module, c.cur_file) || c.enums.has(t, c.cur_module, c.cur_file) || c.aliases.has(t, c.cur_module, c.cur_file) || is_prim(last_name(t)) {
+                return c.static_call(last_name(t), t, x.ty, last_name(all), i, hint)
+            }
+        }
+        id := c.lookup_func(all)
+        if id == 0 {                                           // a global (or constant) that holds a function
+            g := c.look_up(&c.consts, all)
+            if g != 0 && !c.failed { fv := c.expr(e.a); if c.failed { return fv }; if c.k(fv.t) == Kind::function { return c.call_indirect(fv, &e.args, &e.names, e.pos) } }
+            if c.failed { return val("undef", c.t_never) }
+        }
+        if id == 0 && x.path.len() >= 2 { c.missing_in_module(&x.path, e.pos) }
+        if id == 0 { names := c.func_names(); return c.bad_val(e.pos, "cannot find function '$(x.s)' in this scope", did_you_mean(x.s, &names)) }
+        c.check_visible(id, e.pos, 0)
+        c.rec_func(id, x.pos, last_name(all))
+        f := c.ast.fun(id)
+        nothing := Subst { .. }
+        if f.is_format && f.params.len() > 0 && f.params.as_slice()[f.params.len() - 1].variadic {          // __FORMAT: print("a $(x) b") passes "a ", x, " b" - no string is built
+            mut args: Vector[usize]
+            mut names: Vector[Text]
+            for k, a in e.args {
+                n := e.names.as_slice()[k]
+                if c.ekind(a) == ExprKind::interp && n.len == 0 { for part in c.e(a).args { args.push_back(c.named_part(part)); names.push_back("") } }
+                else { args.push_back(a); names.push_back(n) }
+            }
+            return c.finish_call(id, &nothing, 0, none, &args, &names, e.pos, hint)
+        }
+        return c.finish_call(id, &nothing, 0, none, &e.args, &e.names, e.pos, hint)
+    }
+    func named_type(name: Text) -> usize { return c.ast.add_type(TypeExpr { name: name, .. }) }
+    // u8(x), f64(n), ...
+    func conv_call(i: usize, name: Text) -> Val {
+        e := c.e(i)
+        if e.args.len() != 1 { return c.bad_val(e.pos, "conversion '$(name)(...)' takes exactly one argument") }
+        to := c.plain(c.named_type(name), c.cur_module, c.cur_file)
+        a := e.args.as_slice()[0]
+        x := c.e(a)
+        if x.kind == ExprKind::text && c.k(to) == Kind::int {  // u8("+"): the code of a one-character string
+            if x.s.len == 1 { return val("$(x.s.data[0])", to) }
+            return c.bad_val(e.pos, "single-character string expected in '$(name)(...)'")
+        }
+        v := c.expr(a, if c.is_literal_like(a) && (c.k(to) == Kind::int || c.k(to) == Kind::float) then to else 0)
+        return c.cast(v, to, e.pos)
+    }
+    // __DROP_IN_PLACE(place): run the drop of what the place holds, without moving it out
+    func drop_in_place(i: usize) -> Val {
+        e := c.e(i)
+        if e.args.len() != 1 { return c.bad_val(e.pos, "__DROP_IN_PLACE takes one place, e.g. __DROP_IN_PLACE(buf[i])") }
+        if !c.unsafe_ok() { return c.bad_val(e.pos, "__DROP_IN_PLACE needs an 'unsafe' block", "the place must not be used again afterwards") }
+        l := c.try_place(e.args.as_slice()[0])
+        if !l.ok { return c.bad_val(e.pos, "__DROP_IN_PLACE needs a place (a variable, field or element), not a value") }
+        if c.has_drop(l.t) { c.call_drop(l.t, l.addr, e.pos) }
+        return val("", c.t_void)
+    }
+    // Type::name(...). `path`: the type as written; `ty`: with its type arguments, 0 without
+    func static_call(name: Text, path: Text, ty: usize, member: Text, i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        mut t: usize = 0
+        mut explicit_args := false
+        at := c.epos(e.a)
+        type_at := if c.ekind(e.a) == ExprKind::field && c.e(e.a).a != 0 then c.epos(c.e(e.a).a) else at
+        if ty != 0 { t = c.rt(ty); explicit_args = c.ast.ty(ty).args.len() > 0 }
+        else {
+            sd := c.look_up(&c.structs, path)
+            vd := c.look_up(&c.variants, path)
+            if c.failed { return val("undef", c.t_never) }
+            gens := if sd != 0 then &c.ast.structs.at(sd).generics else &c.ast.variants.at(vd).generics
+            mut all_default := true
+            for g in gens { if g.default_type == 0 { all_default = false } }
+            if gens.len() > 0 && !all_default {
+                id := c.find_default_static(name, member)
+                if id == 0 { return c.bad_val(e.pos, "'$(name)' is generic: write its type arguments, e.g. $(name)[...]::$(member)(...)") }
+                c.check_visible(id, e.pos, 0)
+                c.rec_type(name, type_at)
+                c.rec_func(id, at, member)
+                return c.finish_call(id, &Subst { .. }, 0, none, &e.args, &e.names, e.pos, hint)
+            }
+            t = c.res(c.named_type(path), &c.f().subst, c.cur_module, c.cur_file)
+        }
+        if c.failed { return val("undef", c.t_never) }
+        mut sub := Subst { .. }
+        id := c.method(t, member, true, &sub, explicit_args)
+        if id == 0 && c.trying && c.never_a_method(t, member, true, e.pos) && c.stand_ins.contains(t) { return c.bad_val(e.pos, "no type here has a static function '$(member)'", c.like_a_method(member)) }
+        if id == 0 { return c.bad_val(e.pos, "type '$(c.show(t))' has no static function '$(member)'", c.why_no_method(t, member, true)) }
+        c.check_visible(id, e.pos, 0)
+        c.check_guarded_type(t, e.pos)
+        c.rec_type(name, type_at)
+        c.rec_func(id, at, member)
+        return c.finish_call(id, &sub, t, none, &e.args, &e.names, e.pos, hint)
+    }
+    func method_call(i: usize, callee: usize, hint: usize) -> Val {
+        e := c.e(i)
+        x := c.e(callee)
+        name := x.s
+        mut l := c.try_place(x.a)
+        mut have := l.ok
+        mut rv := Val { .. }
+        mut t := l.t
+        if !have { rv = c.expr(x.a); t = rv.t }
+        if c.failed { return val("undef", c.t_never) }
+        if l.atomic { v := c.atomic_method(l, name, &e.args, e.pos); if v { c.rec_builtin(name, x.pos, v.t); return v }; if c.failed { return val("undef", c.t_never) } }
+        if c.is_soft(t) && name != "is_ok" && name != "is_error" { rv = c.unwrap_soft(if have then c.load(l) else rv, e.pos); t = rv.t; have = false }
+        if c.k(t) == Kind::pointer && (name == "volatile_read" || name == "volatile_write") { v := c.builtin_method(t, if have then l else Place { .. }, rv, name, &e.args, e.pos); if v { return v } }
+        if c.k(t) == Kind::reference && c.k(c.y(t).elem) == Kind::dynamic {
+            pv := if have then c.load(l) else rv
+            fixed: Text = if have then l.fixed else c.fixed_of(rv)
+            t = c.y(t).elem
+            have = true
+            l = Place { addr: pv.v, t: t, ok: true, by_ref: true, fixed: fixed, .. }
+        }
+        if c.k(t) == Kind::dynamic {
+            if have && !l.is_mut { c.check_dyn_receiver(name, e.args.len(), &l, e.pos) }
+            dv := if have then c.load(l) else rv
+            if !have && c.fresh(x.a) { c.temp_drops.push_back(TempDrop { t: t, addr: c.spill(rv) }) }          // make().area(): the box is a temporary
+            r := c.dyn_call(t, dv, name, &e.args, &e.names, e.pos)
+            if !c.failed && c.follows_views() && c.f().watching { for m in c.functions_named(name, false) { f := c.ast.fun(m); if f.recv_mut && f.params.len() == e.args.len() { c.note_run(m, f.recv_name, x.a, e.pos, x.a) } } }
+            return r
+        }
+        mut ms := Subst { .. }
+        mut id := c.method(t, name, false, &ms)
+        // through references and typed pointers when the method belongs to what they point at
+        for id == 0 && !c.failed && (c.k(t) == Kind::reference || (c.k(t) == Kind::pointer && c.y(t).elem != c.t_void)) {
+            if c.k(t) == Kind::pointer { c.require_unsafe(e.pos, "calling a method through a raw pointer") }
+            pv := if have then c.load(l) else rv
+            by_ref := c.k(t) == Kind::reference
+            fixed: Text = if !by_ref then "" else if have then l.fixed else c.fixed_of(rv)
+            t = c.y(t).elem
+            have = true
+            l = Place { addr: pv.v, t: t, is_mut: !by_ref, ok: true, by_ref: by_ref, fixed: fixed, .. }
+            ms = Subst { .. }
+            id = c.method(t, name, false, &ms)
+            if id == 0 { break }
+        }
+        if c.failed { return val("undef", c.t_never) }
+        if id == 0 {
+            r := c.method_of_every_type(i, callee, t, if have then l else Place { .. }, rv)
+            c.rec_builtin(name, x.pos, r.t)
+            return r
+        }
+        c.check_visible(id, e.pos, t)
+        c.rec_func(id, x.pos, name)
+        mut arg := Val { .. }
+        if c.k(t) == Kind::record {
+            addr := if have then l.addr else c.spill(rv)
+            arg = val(addr, t)
+            if !have && c.has_drop(t) && name != "drop" && (!c.is_counted(t) || c.fresh(x.a)) { c.temp_drops.push_back(TempDrop { t: t, addr: addr }) }
+        } else {
+            arg = if have then c.load(l) else rv
+            if !have && c.is_counted(t) && c.fresh(x.a) { c.temp_drops.push_back(TempDrop { t: t, addr: c.spill(rv) }) }          // s.to_upper().trim(): the receiver is a temporary
+        }
+        if c.k(t) == Kind::record && have && !l.is_mut && c.ast.fun(id).recv_mut && c.mutates_receiver(id) { c.check_mut_call(id, &l, e.pos) }
+        if c.k(t) == Kind::reference {
+            fixed: Text = if have then l.fixed else c.fixed_of(rv)
+            if fixed.len > 0 && c.writes_through(id, c.ast.fun(id).recv_name) { c.check_fixed(fixed, e.pos) }
+        }
+        if c.failed { return val("undef", c.t_never) }
+        c.pending_recv = x.a
+        r := c.finish_call(id, &ms, t, arg, &e.args, &e.names, e.pos, hint)
+        c.note_method_view(id, x.a, t, r)
+        if r.t != 0 && c.k(r.t) == Kind::reference && have { c.fixed_refs.insert(r.v, l.fixed) }          // a part of a variable without `mut`
+        return r
+    }
+    // the type has no such method: those that the language gives to every type (l.ok: the receiver is this place, else it is rv)
+    func method_of_every_type(i: usize, callee: usize, t: usize, l: Place, rv: Val) -> Val {
+        e := c.e(i)
+        x := c.e(callee)
+        name := x.s
+        k := c.k(t)
+        if name == "len" && e.args.len() == 0 && (k == Kind::slice || k == Kind::text || k == Kind::array) {
+            if k == Kind::array { return c.mk_int(c.y(t).n, c.t_usize) }
+            return val(c.extract(if l.ok then c.load(l) else rv, 1), c.t_usize)
+        }
+        if k == Kind::opt || k == Kind::union_of { v := c.ext_method(t, if l.ok then c.load(l) else rv, name, &e.args, e.pos); if v { return v } }
+        b := c.builtin_method(t, l, rv, name, &e.args, e.pos)
+        if b {
+            made := name == "to_str" || name == "to_utf8" || name == "to_utf16"          // these return new strings
+            if !made && c.is_counted(b.t) { c.retain_value(b) }                          // the others: a copy (opt.value(), s.at(i))
+            if !l.ok && c.is_counted(t) && c.fresh(x.a) && b.v != rv.v { c.temp_drops.push_back(TempDrop { t: t, addr: c.spill(rv) }) }
+            return b
+        }
+        if c.failed { return val("undef", c.t_never) }
+        ft := c.field_type(t, name)                            // a field holding a function pointer: vtbl.Release(this)
+        if ft != 0 && c.k(ft) == Kind::function { return c.call_indirect(c.expr(callee), &e.args, &e.names, e.pos) }
+        names := c.method_names(t) else { c.raise(err); return val("undef", c.t_never) }
+        why := c.why_no_method(t, name, false)
+        if c.trying && c.never_a_method(t, name, false, e.pos) && c.stand_ins.contains(t) { return c.bad_val(e.pos, "no type here has a method '$(name)'", c.like_a_method(name)) }
+        return c.bad_val(e.pos, "type '$(c.show(t))' has no method '$(name)'", if why.len > 0 then why else did_you_mean(name, &names))
+    }
+    func builtin_method(t: usize, l: Place, rv: Val, name: Text, args: &Vector[usize], pos: u32) -> ?Val {
+        k := c.k(t)
+        n := args.len()
+        if name == "clone" && n == 0 && c.is_copy_type(t) { return if l.ok then c.load(l) else rv }
+        if name == "to_str" && n == 0 {
+            s8 := c.str_of(if l.ok then c.load(l) else rv, pos)
+            r := if c.t_str == c.t_str16 && s8.t == c.t_str8 then c.call_rt("widen", [s8], pos) else s8
+            if r.v != s8.v { c.release_value(s8) }
+            return r
+        }
+        if (k == Kind::text || k == Kind::slice) && n == 0 && name == "length" { return val(c.extract(if l.ok then c.load(l) else rv, 1), c.t_usize) }
+        // volatile memory access through a raw pointer (memory-mapped hardware registers): never merged, reordered or removed
+        if k == Kind::pointer && (name == "volatile_read" || name == "volatile_write") {
+            el := c.y(t).elem
+            if el == c.t_void { return c.bad_val(pos, "'$(name)' needs a typed pointer, found '$(c.show(t))'", "cast it first, e.g. `p as ptr[u32]`") }
+            c.require_unsafe(pos, "volatile access through a raw pointer")
+            pv := if l.ok then c.load(l) else rv
+            if name == "volatile_read" {
+                if n > 0 { return c.bad_val(pos, "volatile_read() takes no arguments") }
+                r := c.new_tmp()
+                c.emit("$(r) = load volatile $(c.ll(el)), ptr $(pv.v)")
+                return val(r, el)
+            }
+            if n != 1 { return c.bad_val(pos, "volatile_write(value) takes exactly one argument") }
+            v := c.expr_as(args.as_slice()[0], el, pos)
+            c.emit("store volatile $(c.ll(el)) $(v.v), ptr $(pv.v)")
+            return val("", c.t_void)
+        }
+        if k == Kind::text && n == 0 {
+            if name == "to_utf8" { v := if l.ok then c.load(l) else rv; r := c.narrow(v, pos); if r.v == v.v { c.retain_value(r) }; return r }          // always a new reference
+            if name == "to_utf16" { v := if l.ok then c.load(l) else rv; r := if v.t == c.t_str16 then v else c.call_rt("widen", [v], pos); if r.v == v.v { c.retain_value(r) }; return r }
+            if name == "is_empty" {
+                v := if l.ok then c.load(l) else rv
+                len := c.new_tmp()
+                r := c.new_tmp()
+                c.emit("$(len) = extractvalue $(c.ll(t)) $(v.v), 1")
+                c.emit("$(r) = icmp eq $(c.p()) $(len), 0")
+                return val(r, c.t_bool)
+            }
+        }
+        return none
+    }
+
+    // ---- narrowing of optionals:  if opt { opt is a T here }
+    func is_opt_local(i: usize) -> bool {
+        e := c.e(i)
+        if e.kind != ExprKind::ident || e.path.len() > 1 { return false }
+        ss := c.f().scopes.as_slice()
+        mut k := ss.len
+        for k > 0 { k -= 1; id := ss[k].find(e.s); if id != 0 { return c.k(c.loc(id).t) == Kind::opt && !c.loc(id).is_mut } }
+        return false
+    }
+    // the optional that a condition is about; it has a value when the condition is `then_side`
+    func narrow_for(i: usize, then_side: &bool) -> Text {
+        if i == 0 { return "" }
+        e := c.e(i)
+        if e.kind == ExprKind::ident && c.is_opt_local(i) { *mut then_side = true; return e.s }
+        if e.kind == ExprKind::binary && (e.s == "!=" || e.s == "==") {
+            o := if c.ekind(e.a) == ExprKind::nothing then e.b else if c.ekind(e.b) == ExprKind::nothing then e.a else 0
+            if o != 0 && c.is_opt_local(o) { *mut then_side = e.s == "!="; return c.e(o).s }
+        }
+        if e.kind == ExprKind::call && e.args.len() == 0 {
+            x := c.e(e.a)
+            if x.kind == ExprKind::field && x.a != 0 && c.is_opt_local(x.a) {
+                if x.s == "not_none" || x.s == "is_some" { *mut then_side = true; return c.e(x.a).s }
+                if x.s == "is_none" { *mut then_side = false; return c.e(x.a).s }
+            }
+        }
+        if e.kind == ExprKind::unary && e.s == "!" { n := c.narrow_for(e.a, then_side); if n.len > 0 { *mut then_side = !*then_side }; return n }
+        return ""
+    }
+    // the optional locals that are known to hold a value when the condition is true (then_side) or false
+    func narrow_names(i: usize, then_side: bool) -> Vector[Text] {
+        mut r: Vector[Text]
+        if i == 0 || c.failed { return r }
+        e := c.e(i)
+        if e.kind == ExprKind::binary && e.s == (if then_side then "&&" else "||") {
+            r = c.narrow_names(e.a, then_side)
+            for n in c.narrow_names(e.b, then_side) { add_new(&r, n) }
+            return r
+        }
+        if e.kind == ExprKind::unary && e.s == "!" { return c.narrow_names(e.a, !then_side) }
+        mut side := false
+        n := c.narrow_for(i, &side)
+        if n.len > 0 && side == then_side { r.push_back(n) }
+        return r
+    }
+    func narrow_local(id: usize, name: Text, pos: u32) {
+        l := c.loc(id)
+        src := l.src
+        old := l.old
+        shown := l.src_text
+        *mut l.used = true
+        inner := c.opt_val(c.load_at(l.addr, l.t))
+        n := c.decl_local(name, inner.t, false, pos)
+        *mut c.loc(n).used = true
+        c.store(inner, c.loc(n).addr)
+        mut parts: Vector[usize]
+        c.watch(n, src, 0)
+        *mut c.loc(n).old = old
+        *mut c.loc(n).src_text = shown
+        parts.push_back(n)
+        c.bind_parts(id, &parts, "inside an optional")
+    }
+    func apply_narrow(name: Text, pos: u32) {
+        if c.failed { return }
+        mut id: usize = 0
+        ss := c.f().scopes.as_slice()
+        mut k := ss.len
+        for k > 0 && id == 0 { k -= 1; id = ss[k].find(name) }
+        if id == 0 || c.k(c.loc(id).t) != Kind::opt { return }
+        c.narrow_local(id, name, pos)
+    }
+    // for the rest of the enclosing block: the optional keeps its place (and its drop) under a hidden name
+    func apply_narrow_after(name: Text, pos: u32) {
+        if c.f().terminated || c.failed { return }
+        ss := c.f().scopes.as_slice()
+        s := &ss[ss.len - 1]
+        id := s.find(name)
+        if id == 0 { c.apply_narrow(name, pos); return }
+        if c.k(c.loc(id).t) != Kind::opt { return }
+        s.rename(name, "\x01$(name)#$(c.loc(id).seq)")
+        c.narrow_local(id, name, pos)
+    }
+
+    // ---- == of structs, variants, arrays and optionals: part by part
+    func eq_supported(t: usize) -> bool {
+        match c.k(t) {
+            .int, .float, .boolean, .choice, .pointer, .reference, .text, .function then return true
+            .opt, .array then return c.eq_supported(c.y(t).elem)
+            .record then { c.ll(t); if c.failed || c.si(t).is_union { return false }; for f in c.si(t).fields { if !c.eq_supported(f.ty) { return false } }; return true }
+            .union_of then { c.ensure_var(t); for x in c.vi(t).cases { for p in x.payload { if !c.eq_supported(p) { return false } } }; return true }
+            default then return false
+        }
+    }
+    func and_(a: Text, b: Text) -> Text { n := c.new_tmp(); c.emit("$(n) = and i1 $(a), $(b)"); return n }
+    func eq_values(a: Val, b: Val, pos: u32) -> Text {
+        t := a.t
+        k := c.k(t)
+        if c.failed { return "undef" }
+        if k == Kind::record || k == Kind::array {
+            if k == Kind::record { c.ll(t) }
+            pa := c.spill(a)
+            pb := c.spill(b)
+            mut acc: Text = "true"
+            n := if k == Kind::record then c.si(t).fields.len() else c.y(t).n as usize
+            for i in 0..n {
+                ft := if k == Kind::record then c.si(t).fields.as_slice()[i].ty else c.y(t).elem
+                fa := if k == Kind::record then c.field_ptr(t, pa, i) else c.new_tmp()
+                fb := if k == Kind::record then c.field_ptr(t, pb, i) else c.new_tmp()
+                if k == Kind::array {
+                    l := c.ll(t)
+                    c.emit("$(fa) = getelementptr inbounds $(l), ptr $(pa), i32 0, i32 $(i)")
+                    c.emit("$(fb) = getelementptr inbounds $(l), ptr $(pb), i32 0, i32 $(i)")
+                }
+                va := c.load_at(fa, ft)
+                vb := c.load_at(fb, ft)
+                r := c.eq_values(va, vb, pos)
+                acc = c.and_(acc, r)
+            }
+            return acc
+        }
+        if k == Kind::opt {
+            ha := c.opt_has(a)
+            hb := c.opt_has(b)
+            same := c.new_tmp()
+            c.emit("$(same) = icmp eq i1 $(ha), $(hb)")
+            slot := c.alloca_(c.t_bool, "eq")
+            c.store(val(same, c.t_bool), slot)
+            both := c.new_tmp()
+            yes := c.new_lbl("oeq")
+            end := c.new_lbl("oeqe")
+            c.emit("$(both) = and i1 $(ha), $(hb)")
+            c.br_if(both, yes, end)
+            c.label(yes)
+            va := c.opt_val(a)
+            vb := c.opt_val(b)
+            r := c.eq_values(va, vb, pos)
+            c.store(val(r, c.t_bool), slot)
+            c.br(end)
+            c.label(end)
+            return c.load_at(slot, c.t_bool).v
+        }
+        if k == Kind::union_of {
+            c.ensure_var(t)
+            cases := c.vi(t).cases.as_slice()
+            ta := c.tag_of(a)
+            tb := c.tag_of(b)
+            same := c.new_tmp()
+            c.emit("$(same) = icmp eq i32 $(ta), $(tb)")
+            mut any := false
+            for x in c.vi(t).cases { if x.payload.len() > 0 { any = true } }
+            if !any { return same }
+            pa := c.spill(a)
+            pb := c.spill(b)
+            slot := c.alloca_(c.t_bool, "eq")
+            c.store(val("false", c.t_bool), slot)
+            end := c.new_lbl("veqe")
+            compare_ := c.new_lbl("veqc")
+            c.br_if(same, compare_, end)
+            c.label(compare_)
+            ppa := c.payload_ptr(t, pa)
+            ppb := c.payload_ptr(t, pb)
+            for i in 0..cases.len {
+                yes := c.new_lbl("veqy")
+                no := c.new_lbl("veqn")
+                is := c.tag_is(ta, i)
+                c.br_if(is, yes, no)
+                c.label(yes)
+                mut acc: Text = "true"
+                for n in 0..cases[i].payload.len() {
+                    va := c.payload_at(t, i, ppa, n)
+                    vb := c.payload_at(t, i, ppb, n)
+                    r := c.eq_values(va, vb, pos)
+                    acc = c.and_(acc, r)
+                }
+                c.store(val(acc, c.t_bool), slot)
+                c.br(end)
+                c.label(no)
+            }
+            c.br(end)
+            c.label(end)
+            return c.load_at(slot, c.t_bool).v
+        }
+        return c.binop("==", a, b, pos).v
+    }
+}

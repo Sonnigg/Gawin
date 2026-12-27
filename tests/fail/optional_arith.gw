@@ -1,0 +1,2 @@
+// error: operator '+' is not defined for '?i32'
+func main() { a: ?i32 = 3; println(a + 1) }

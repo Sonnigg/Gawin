@@ -1,0 +1,6 @@
+func main() {
+    n := 3
+    const for i := 0; i < n {     // error: the condition of a const for must be a compile-time constant
+        println(i)
+    }
+}

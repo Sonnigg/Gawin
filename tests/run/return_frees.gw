@@ -1,0 +1,19 @@
+// `return` without a value frees what the function still holds, also in a function that only returns errors
+struct L { src: str  out: str }
+for *mut l: L => {
+    func push(t: str) { l.out = t }
+    func a(k: i32) -> !!str { s := l.src; if k == 1 { return }; if k == 2 { return !!Error("x") }; l.push(s) }
+    func b(k: i32) { s := l.src; if k == 1 { return }; if k == 2 { return none }; l.push(s) }
+    func c(k: i32) -> !!str { s := l.src; if k == 1 { l.push(s.substr(0, 1)); return }; l.push(s) }
+    func d(k: i32) -> !!str { _s := l.src; l.a(k) else { return !!Error(err) }; return }
+}
+func t(f: i32, k: i32) {
+    mut l := L { src: "text $(f)", out: "" }
+    if f == 0 { l.a(k) else { } }
+    if f == 1 { l.b(k) }
+    if f == 2 { l.c(k) else { } }
+    if f == 3 { l.d(k) else { } }
+}
+func main() {
+    for f in 0..4 { for k in 0..3 { a := grt::live_allocations(); t(f, k); print(grt::live_allocations() - a, " ") }; println("left") }
+}

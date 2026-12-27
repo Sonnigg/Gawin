@@ -1,0 +1,51 @@
+// function pointer types: [cc] func(T, ...) -> R, functions as values, calls through variables, arrays and struct fields
+func add(a: i32, b: i32) -> i32 { return a + b }
+func mul(a: i32, b: i32) -> i32 { return a * b }
+stdcall func cb(x: u32) -> u32 { return x + 1 }
+
+type BinOp = func(i32, i32) -> i32
+
+func apply(op: BinOp, x: i32, y: i32) -> i32 { return op(x, y) }
+
+struct Vtbl {
+    pub:
+    run: func(ptr[Obj], i32) -> i32
+    name: func() -> str
+}
+struct Obj { vt: ptr[Vtbl], base: i32 }
+func obj_run(self: ptr[Obj], x: i32) -> i32 { unsafe { return self[0].base + x } }
+func obj_name() -> str { return "obj" }
+
+for o: ptr[Obj] => {
+    unsafe func run(x: i32) -> i32 { return o.vt.run(o, x) }
+}
+
+mut chosen: func(i32) -> i32          // a global, called like a function
+func triple(x: i32) -> i32 { return x * 3 }
+func negative(x: i32) -> i32 { return -x }
+
+func main() {
+    println(apply(add, 3, 4))
+    println(apply(mul, 3, 4))
+    mut f: BinOp = add
+    println(f(10, 5))
+    f = mul
+    println(f(10, 5))
+    g := cb
+    println(g(41))
+    println(g(1) == cb(1))
+    ops: [2]BinOp = [add, mul]
+    println(ops[1](6, 7))
+    mut vt := Vtbl { run: obj_run, name: obj_name }
+    mut o := Obj { vt: &vt as ptr[Vtbl], base: 100 }
+    println(vt.name())
+    unsafe {
+        p := &o as ptr[Obj]
+        println(p.run(5))
+        println(o.vt.run(p, 7))
+    }
+    chosen = triple
+    print(chosen(14), " ")
+    chosen = negative
+    println(chosen(14))
+}

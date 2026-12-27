@@ -1,0 +1,21 @@
+// 128-bit integers: constants above 2^63, arithmetic, `/` and `%`, printing
+const BIG: u128 = 18446744073709551615
+func hi(x: u128) -> u64 { return (x >> 64) as u64 }
+func main(args: []str) {
+    one := if args.len > 9999 then 2 as i128 else 1 as i128       // not known while compiling
+    a: u128 = 18446744073709551615
+    b: i128 = -18446744073709551615
+    println(hi(a), " ", hi(a + 1), " ", hi(BIG), " ", b, " $(b)")
+    n := one * 1000000007 * 998244353 * 1000003
+    println("$(n) $(n / 77777777777777) $(n % 1000003) $(n % 1000)")
+    println("$(-n / 77777777777777) $(n / -77777777777777) $(-n % 1000) $(-n / -n)")
+    top := (one as u128) << 127
+    println("$(top) $(top / 3) $(top % 3) $(top / (top - 1)) $(top % (top - 1)) $(top / (a + 1))")
+    println((one << 126) *% 3, " ", (one * -5) >> 1, " ", (one << 100) >> 37, " ", top >> 64)
+    c := (one as u128) * 12345678901234567890
+    println(c *% c, " ", c *% c *% c)
+    println((n as u128 ^ top) / (c + 1), " ", n / one, " ", (one - 1) / n)
+    least := (one << 126) *% 2
+    println(least / (one + 1), " ", (0 as i128) / n)
+    println(least / -one)
+}

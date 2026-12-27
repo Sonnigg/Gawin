@@ -1,0 +1,8 @@
+// error: 't' looks into 'g', and 'add()' in line 7 may have moved what it looks at
+import core::vector
+mut g: Vector[i32]
+func add() { more(1) }
+func more(x: i32) { g.push_back(x) }
+func main() { g.push_back(1)
+    t := g.as_slice(); add()
+    println(t[0]) }

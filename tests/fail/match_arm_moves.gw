@@ -1,0 +1,11 @@
+// error: 'v' may have been moved on some paths
+func mk() -> core::vector::Vector[str] { return core::vector::Vector[str]::new(2) else { panic("oom") } }
+func take(v: core::vector::Vector[str]) -> i32 { return v.len() as i32 }
+func main() {
+    v := mk()
+    match 1 {
+        0 then { take(v) }
+        default then { }
+    }
+    println(v.len())
+}

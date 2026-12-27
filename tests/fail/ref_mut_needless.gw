@@ -1,0 +1,3 @@
+// error: '*mut' is for changing something through a reference
+struct P { x: i32 }
+func main() { mut p := P { x: 0 }; *mut p.x = 1 }

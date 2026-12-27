@@ -1,0 +1,330 @@
+// gwpm: output, errors, files, paths, processes and the checks for values from manifests and registries
+module gwpm
+import plconf
+import semver
+
+pub const VERSION := "0.3.0"
+pub const DEFAULT_REGISTRY := "https://github.com/Sonnigg/gawin-registry"
+pub const MANIFEST := "gawin.pl"
+pub const LOCK := "gawin.lock"
+
+mut verbose: bool = false
+mut quiet: bool = false
+mut offline: bool = false
+mut locked: bool = false
+mut self_dir: str = ""
+mut color_mode: i32 = -1                 // -1: not decided yet, 0: off, 1: on
+
+// ================================================================ errors
+pub struct Fail {
+    pub:
+    msg: str
+    hint: str
+}
+func fail(msg: str, hint: str = "") -> Fail { return Fail { msg: msg, hint: hint } }
+func from_pl(e: plconf::Error) -> Fail { return Fail { msg: "$(e.where()): $(e.msg)", hint: e.hint } }
+
+// ================================================================ output
+func use_color() -> bool {
+    if color_mode >= 0 { return color_mode == 1 }
+    nc := os::getenv("NO_COLOR") else ""
+    fc := os::getenv("GAWIN_COLOR") else ""
+    color_mode = if nc.len > 0 || fc == "0" then 0 else if fc == "1" || os::is_terminal(2) then 1 else 0
+    return color_mode == 1
+}
+func c(code: str) -> str { return if use_color() then "\x1b[$(code)m" else "" }
+
+func status(verb: str, msg: str) {
+    if quiet { return }
+    mut v := verb
+    for v.len < 12 { v = " $(v)" }
+    eprintln(c("1;32"), v, c("0"), " ", msg)
+}
+func note(msg: str) { if !quiet { eprintln(c("1;36"), "        note", c("0"), " ", msg) } }
+func warn(msg: str) { eprintln(c("1;33"), "warning", c("0"), ": ", msg) }
+func report(msg: str, hint: str) {
+    eprintln(c("1;31"), "error", c("0"), c("1"), ": ", msg, c("0"))
+    if hint.len > 0 { eprintln(c("1;34"), "   = ", c("0"), c("1;36"), "help", c("0"), ": ", hint) }
+}
+
+// ================================================================ text
+func lower(s: str) -> str { return s.to_lower() }
+// the non-empty lines of s, trimmed
+func lines(s: str) -> core::vector::Vector[str] {
+    mut out := core::vector::Vector[str]::new(8) else { panic("out of memory") }
+    for l in s.split(10) { t := l.trim(); if t.len > 0 { out.push_back(t) } }
+    return out
+}
+func no_cr(s: str) -> str { return s.replace("\r", "") }
+func starts(s: str, prefix: str) -> bool { return s.starts_with(prefix) }
+func strs() -> core::vector::Vector[str] { return core::vector::Vector[str]::new(4) else { panic("out of memory") } }
+func contains_str(v: &core::vector::Vector[str], x: str) -> bool {
+    for s in v.as_slice() { if s == x { return true } }
+    return false
+}
+func pad_right(s: str, n: usize) -> str {
+    mut out := s
+    for out.len < n { out = "$(out) " }
+    return out
+}
+func is_digit(u: u32) -> bool { return u >= 48 && u <= 57 }
+func to_int(s: str) -> i64 { return s.to_int() else 0 }
+
+// ================================================================ paths
+func is_win() -> bool {
+    const if __MYOS == "Windows" { return true }
+    return false
+}
+func is_sep(u: u32) -> bool { return u == 47 || (is_win() && u == 92) }
+func is_absolute(p: str) -> bool {
+    if p.len == 0 { return false }
+    u0 := p.units()[0] as u32
+    if is_sep(u0) { return true }
+    return is_win() && p.len >= 2 && p.units()[1] as u32 == 58               // C:
+}
+// an absolute path without . and .. parts and with one separator between parts
+func absolute(p: str) -> str {
+    base := os::cwd() else ""
+    full := if is_absolute(p) then p else os::path_join(base, p)
+    return normalize(full)
+}
+func normalize(p: str) -> str {
+    sepc := os::sep()
+    mut prefix := ""
+    mut rest := p
+    if is_win() && p.len >= 2 && p.units()[1] as u32 == 58 { prefix = p.substr(0, 2); rest = p.substr(2, -1) }
+    rooted := rest.len > 0 && is_sep(rest.units()[0] as u32)
+    mut parts := strs()
+    mut start: usize := 0
+    units := rest.units()
+    for i in 0..(units.len + 1) {
+        if i == units.len || is_sep(units[i] as u32) {
+            part := rest.substr(start, i as isize)
+            start = i + 1
+            if part.len == 0 || part == "." { continue }
+            if part == ".." {
+                if parts.len() > 0 && parts.as_slice()[parts.len() - 1] != ".." {
+                    mut keep := strs()
+                    items := parts.as_slice()
+                    for k in 0..(items.len - 1) { keep.push_back(items[k]) }
+                    parts = keep
+                    continue
+                }
+                if rooted { continue }
+            }
+            parts.push_back(part)
+        }
+    }
+    mut out := if rooted then "$(prefix)$(sepc)" else prefix
+    items := parts.as_slice()
+    for k in 0..items.len { out = if k == 0 then "$(out)$(items[k])" else "$(out)$(sepc)$(items[k])" }
+    if out.len == 0 { return "." }
+    return out
+}
+func split_path(p: str) -> core::vector::Vector[str] {
+    mut parts := strs()
+    mut start: usize := 0
+    units := p.units()
+    for i in 0..(units.len + 1) {
+        if i == units.len || is_sep(units[i] as u32) {
+            part := p.substr(start, i as isize)
+            start = i + 1
+            if part.len > 0 { parts.push_back(part) }
+        }
+    }
+    return parts
+}
+// target relative to base (both made absolute); "" when there is no relative path (another drive)
+func relative(target: str, base: str) -> str {
+    t := absolute(target)
+    b := absolute(base)
+    if is_win() && t.len >= 2 && b.len >= 2 && lower(t.substr(0, 2)) != lower(b.substr(0, 2)) { return "" }
+    tp := split_path(t)
+    bp := split_path(b)
+    ta := tp.as_slice()
+    ba := bp.as_slice()
+    mut k: usize := 0
+    for k < ta.len && k < ba.len && (ta[k] == ba[k] || (is_win() && lower(ta[k]) == lower(ba[k]))) { k += 1 }
+    mut out := ""
+    for _i in k..ba.len { out = if out.len == 0 then ".." else "$(out)$(os::sep()).." }
+    for i in k..ta.len { out = if out.len == 0 then ta[i] else "$(out)$(os::sep())$(ta[i])" }
+    if out.len == 0 { return "." }
+    return out
+}
+// '/' separators (as gwpm writes paths into lock files and registry entries)
+func generic(p: str) -> str {
+    if is_win() { return p.replace("\\", "/") }
+    return p
+}
+func join(a: str, b: str) -> str { return os::path_join(a, b) }
+func exists(p: str) -> bool { return os::is_dir(p) || os::is_file(p) }
+func file_name(p: str) -> str { return os::base_name(p) }
+func parent(p: str) -> str { return os::dir_name(p) }
+func extension(p: str) -> str {
+    n := file_name(p)
+    dot := n.rfind(".") else { return "" }
+    return n.substr(dot, -1)
+}
+func stem(p: str) -> str {
+    n := file_name(p)
+    dot := n.rfind(".") else { return n }
+    return n.substr(0, dot as isize)
+}
+
+// ================================================================ files
+func read_file(p: str) -> str, !!Fail {
+    return os::read_text(p) else { return !!Error(fail("cannot read $(p)")) }
+}
+// writes through a temporary file, so a reader never sees half a file
+func write_file(p: str, text: str) -> !!Fail {
+    dir := parent(p)
+    if dir.len > 0 { os::make_dirs(dir) else { return !!Error(fail("cannot create $(dir): $(err)")) } }
+    tmp := "$(p).tmp"
+    os::write_text(tmp, text) else { return !!Error(fail("cannot write $(p) ($(err))")) }
+    os::rename(tmp, p) else {
+        os::remove_file(p) else { }
+        os::rename(tmp, p) else { return !!Error(fail("cannot write $(p) ($(err))")) }
+    }
+}
+func make_dirs(p: str) -> !!Fail { os::make_dirs(p) else { return !!Error(fail("cannot create $(p): $(err)")) } }
+func remove_all(p: str) { os::remove_all(p) else { } }
+func rename(a: str, b: str) -> !!Fail { os::rename(a, b) else { return !!Error(fail("cannot move $(a) to $(b): $(err)")) } }
+
+// ================================================================ processes
+pub struct Result {
+    pub:
+    code: i32
+    out: str
+    started: bool
+}
+func display(argv: []str) -> str {
+    mut s := ""
+    for a in argv {
+        mut plain := a.len > 0
+        for u in a.units() {
+            x := u as u32
+            if x == 32 || x == 9 || x == 34 || x == 39 || x == 92 || x == 36 || x == 96 || x == 38 || x == 124 || x == 59 || x == 60 || x == 62 || x == 40 || x == 41 || x == 42 || x == 63 || x == 33 || x == 37 { plain = false }
+        }
+        piece := if plain then a else "'$(a)'"
+        s = if s.len == 0 then piece else "$(s) $(piece)"
+    }
+    return s
+}
+func exec(argv: []str, mode: os::Output, cwd: str = "") -> Result {
+    if verbose { eprintln("+ ", if cwd.len == 0 then "" else "(in $(cwd)) ", display(argv)) }
+    r := os::run(argv, mode, cwd) else {
+        if verbose { eprintln("  (", err, ")") }
+        return Result { code: -1, out: "", started: false }
+    }
+    return Result { code: r.code, out: r.out, started: true }
+}
+func git(args: []str, mode: os::Output = os::Output::capture, cwd: str = "") -> Result, !!Fail {
+    mut v := strs()
+    v.push_back("git")
+    for a in args { v.push_back(a) }
+    r := exec(v.as_slice(), mode, cwd)
+    if !r.started { return !!Error(fail("git is needed but was not found", "install git and make sure it is on PATH")) }
+    return r
+}
+func sleep_ms(ms: u64) { os::sleep_ms(ms) }
+
+// YYYY-MM-DD (UTC)
+func today() -> str {
+    days := (os::unix_time_ns() / 1000000000 / 86400) as i64
+    z := days + 719468
+    era := (if z >= 0 then z else z - 146096) / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := if mp < 10 then mp + 3 else mp - 9
+    year := if m <= 2 then y + 1 else y
+    mm := if m < 10 then "0$(m)" else "$(m)"
+    dd := if d < 10 then "0$(d)" else "$(d)"
+    return "$(year)-$(mm)-$(dd)"
+}
+
+func gawin_home() -> str {
+    h := os::getenv("GAWIN_HOME") else ""
+    if h.len > 0 { return h }
+    home := os::getenv(if is_win() then "USERPROFILE" else "HOME") else ""
+    if home.len > 0 { return join(home, ".gawin") }
+    tmp := os::getenv("TEMP") else "."
+    return join(if is_win() then tmp else "/tmp", "gawin-home")
+}
+
+func host_target() -> str {
+    const if __MYOS == "Windows" {
+        const if __ARCH == "aarch64" { return "windows-arm64" }
+        const if __ARCH == "x86" { return "windows-x86" }
+        const if __ARCH == "arm" { return "windows-arm32" }
+        return "windows-x64"
+    }
+    const if __ARCH == "aarch64" { return "linux-arm64" }
+    const if __ARCH == "arm" { return "linux-arm32" }
+    const if __ARCH == "x86" { return "linux-x86" }
+    return "linux-x64"
+}
+func known_target(t: str) -> bool {
+    for k in ["linux-x64", "linux-x86", "linux-arm64", "linux-arm32", "windows-x64", "windows-x86", "windows-arm64", "windows-arm32", "browser-wasm32", "none-x64", "none-arm64"] { if k == t { return true } }
+    return false
+}
+func exe_suffix(target: str) -> str { return if target.starts_with("windows") then ".exe" else if target.starts_with("browser") then ".wasm" else if target.starts_with("none") then ".elf" else "" }
+
+func find_gawinc() -> str {
+    e := os::getenv("GAWINC") else ""
+    if e.len > 0 { return e }
+    n := if is_win() then "gawinc.exe" else "gawinc"
+    for d in [self_dir, join(join(self_dir, ".."), "gawinc"), join(join(join(self_dir, ".."), ".."), "gawinc"), join(join(self_dir, ".."), "bin")] {
+        p := join(d, n)
+        if os::is_file(p) { return normalize(p) }
+    }
+    return "gawinc"                       // on PATH
+}
+mut gawinc_version_done: bool = false
+mut gawinc_version_text: str = ""
+func gawinc_version() -> ?semver::Version {
+    if !gawinc_version_done {
+        gawinc_version_done = true
+        r := exec([find_gawinc(), "--version"], os::Output::capture)
+        if r.code == 0 {
+            t := r.out.trim()
+            sp := t.find(" ")
+            if sp != none { gawinc_version_text = t.substr(sp + 1, -1).trim() }
+        }
+    }
+    if gawinc_version_text.len == 0 { return none }
+    p := semver::parse(gawinc_version_text) else { return none }
+    return p.version
+}
+
+// ================================================================ safety checks for values from manifests and registries
+func check_url(url: str, what: str) -> !!Fail {
+    if url.len == 0 { return !!Error(fail("$(what) is empty")) }
+    if url.units()[0] as u32 == 45 { return !!Error(fail("$(what) \"$(url)\" starts with '-'", "a git URL or folder cannot start with '-'")) }
+    for u in url.units() { if (u as u32) < 32 || u as u32 == 127 { return !!Error(fail("$(what) contains a control character")) } }
+    l := lower(url)
+    for bad in ["ext::", "fd::"] { if l.starts_with(bad) { return !!Error(fail("$(what) \"$(url)\" uses the $(bad) transport, which gwpm does not allow")) } }
+}
+func check_ref(r: str, what: str) -> !!Fail {
+    if r.len == 0 || r.units()[0] as u32 == 45 || r.contains("..") { return !!Error(fail("$(what) \"$(r)\" is not a valid git ref")) }
+    for u in r.units() {
+        x := u as u32
+        if x <= 32 || x == 127 || x == 126 || x == 94 || x == 58 || x == 92 || x == 63 || x == 42 || x == 91 { return !!Error(fail("$(what) \"$(r)\" is not a valid git ref")) }
+    }
+}
+func is_sha(s: str) -> bool {
+    if s.len < 7 || s.len > 64 { return false }
+    for u in s.units() { x := u as u32; if !((x >= 48 && x <= 57) || (x >= 97 && x <= 102)) { return false } }
+    return true
+}
+func is_checksum(s: str) -> bool { return s.len == 71 && s.starts_with("sha256-") && is_sha(s.substr(7, -1)) }
+func valid_name(n: str) -> bool {
+    if n.len == 0 || n.len > 64 { return false }
+    u0 := n.units()[0] as u32
+    if !(u0 >= 97 && u0 <= 122) { return false }
+    for u in n.units() { x := u as u32; if !((x >= 97 && x <= 122) || (x >= 48 && x <= 57) || x == 95) { return false } }
+    return true
+}

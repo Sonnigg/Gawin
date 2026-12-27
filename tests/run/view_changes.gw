@@ -1,0 +1,82 @@
+// views (references, slices) next to changes that do not touch what they look at: none of this is an error
+import core::vector
+import core::map
+
+struct Token { text: str  n: i32 }
+struct Parser { tokens: Vector[Token]  notes: Vector[str]  pos: usize }
+for *mut p: Parser => {
+    func step() { p.pos += 1 }
+    func note(s: str) { p.notes.push_back(s) }
+    func next() -> &Token { t := p.current(); p.step(); p.note(t.text); return t }
+}
+for p: Parser => {
+    func current() -> &Token { return &p.tokens.as_slice()[p.pos] }
+    func all() -> []Token { return p.tokens.as_slice() }
+}
+func total(v: &Vector[i32]) -> i32 { mut t := 0; for x in v { t += x }; return t }
+func remove_first(v: &Vector[i32], what: i32) -> bool {
+    for i, x in v { if x == what { v.as_slice()[i] = 0; return true } }
+    return false
+}
+func longest(a: []i32, b: []i32) -> []i32 { return if a.len > b.len then a else b }
+
+func main() {
+    mut p := Parser { .. }
+    p.tokens.push_back(Token { text: "a", n: 1 })
+    p.tokens.push_back(Token { text: "b", n: 2 })
+    t := p.current()
+    p.step()                                       // changes p.pos only
+    p.note("x")                                    // and p.notes only
+    println(t.text, p.next().text, p.all().len)
+    p.pos = 0
+    u := p.next()
+    println(u.text, " ", p.notes.len())
+
+    mut v: Vector[i32]
+    for i in 0..5 { v.push_back(i) }
+    r := &v                                        // looks at v itself, not into its memory
+    v.push_back(5)
+    println(r.len(), " ", total(r))
+    s := v.as_slice()
+    s[0] = 10                                      // an element of the same memory
+    println(s[0], " ", total(&v), " ", remove_first(&v, 3), " ", s[3])
+    n := s.len                                     // a number is no view
+    first := s[0]
+    v.push_back(6)
+    println(n, " ", first)
+
+    for x in v { if x == 4 { v.push_back(100); break } }          // the loop does not go on
+    for x in v { if x == 100 { v.push_back(7); println("found"); return_early(&v); break } }
+    mut w := v.as_slice()
+    for i in 0..3 { w = v.as_slice(); if w[0] == 10 { v.push_back(i) } }          // taken again in every round
+    w = v.as_slice()
+    if w.len > 100 { v.push_back(1); println("no"); w = v.as_slice() }
+    println(w.len)
+    k := v.as_slice()
+    if k.len > 100 { v.push_back(1); return }
+    println(k.len)
+    for i in 0..2 { a := v.as_slice(); if a.len == 0 { v.push_back(1); continue }; print(a[i], " ") }
+    println()
+
+    mut m: HashMap[str, Vector[i32]]
+    m.insert("one", v.clone())
+    e := m.get("one") else { m.insert("one", v.clone()); return }
+    e.push_back(1)                                 // changes the vector in the map, not the map
+    println(e.len() - v.len())
+    has := if m.get("two") then true else false
+    m.insert("two", v.clone())
+    println(has, " ", m.len())
+
+    mut b: Vector[i32]
+    b.push_back(1)
+    c := longest(v.as_slice(), b.as_slice())
+    println(c.len == v.len())
+    v.push_back(1)
+    b.push_back(2)
+    line := "x y z"
+    for part in line.split(' ') { print(part, ";") }
+    mut text := line.trim()
+    text = "$(text)!"
+    println(text)
+}
+func return_early(v: &Vector[i32]) { if v.len() > 3 { return }; v.push_back(1) }

@@ -1,0 +1,4 @@
+// error: struct 'Cart' is private to module 'shop'
+// help: mark it `pub` in shop.gw to use it from other modules
+import "../modules/shop"
+func main() { c := shop::Cart { total: 1 } }

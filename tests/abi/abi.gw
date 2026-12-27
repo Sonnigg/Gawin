@@ -1,0 +1,105 @@
+// The Gawin side of the C ABI test (tools/test_abi.py): calls the functions of tests/abi/abi.cpp, which clang compiles
+// for the same target, passing and returning structs by value; C calls Gawin back through function pointers and an
+// exported function; a COM-style object is called through its vtable (`comcall`).
+struct B1 { a: u8 }
+struct B3 { a: u8, b: u8, c: u8 }
+struct P2 { x: i32, y: i32 }
+struct F2 { w: f32, h: f32 }
+struct F3 { x: f32, y: f32, z: f32 }
+struct D2 { x: f64, y: f64 }
+struct D4 { a: f64, b: f64, c: f64, d: f64 }
+struct M1 { a: i32, b: f32 }
+struct M2 { d: f64, n: i64 }
+struct M3 { a: i64, b: f32, c: f32 }
+struct Rect { l: i32, t: i32, r: i32, b: i32 }
+struct Big { a: i64, b: i64, c: i64 }
+struct Nest { p: P2, z: i32 }
+struct Arr { b: [5]u8 }
+__PACK[1] struct Pk { a: u8, b: i32 }
+
+extern func b1_inc(v: B1) -> B1
+extern func b3_rev(v: B3) -> B3
+extern func p2_swap(v: P2) -> P2
+extern func f2_scale(v: F2, k: f32) -> F2
+extern func f3_sum(a: F3, b: F3) -> F3
+extern func d2_add(a: D2, k: f64) -> D2
+extern func d4_rev(v: D4) -> D4
+extern func m1_mix(v: M1) -> M1
+extern func m2_mix(v: M2) -> M2
+extern func m3_mix(v: M3) -> M3
+extern func rect_grow(v: Rect, d: i32) -> Rect
+extern func big_sum(a: Big, b: Big) -> Big
+extern func nest_mix(v: Nest) -> Nest
+extern func arr_rev(v: Arr) -> Arr
+extern func pk_mix(v: Pk) -> Pk
+extern func many(a: P2, b: F2, c: Big, d: i32, e: D2, f: M3, g: Rect, h: f64, i: B3, j: D4) -> i64
+extern func call_cb(cb: func(P2, F2) -> P2, a: P2, b: F2) -> P2
+extern func call_big(cb: func(Big, i32) -> Big, a: Big) -> Big
+extern func call_export() -> M3
+
+// called by C
+__ABI func gw_export(a: P2, b: D2) -> M3 {
+    return M3 { a: (a.x * 100 + a.y) as i64, b: b.x as f32, c: b.y as f32 }
+}
+func cb_p2(a: P2, b: F2) -> P2 { return P2 { x: a.x + b.w as i32, y: a.y + b.h as i32 } }
+func cb_big(a: Big, k: i32) -> Big { return Big { a: a.a * k as i64, b: a.b * k as i64, c: a.c * k as i64 } }
+
+// a COM-style interface
+struct IShape { lpVtbl: ptr[IShapeVtbl] }
+struct IShapeVtbl {
+    pos: comcall func(ptr[IShape]) -> P2
+    size: comcall func(ptr[IShape]) -> F2
+    big: comcall func(ptr[IShape]) -> Big
+    take: comcall func(ptr[IShape], P2, F2, Big) -> i32
+}
+extern func get_shape() -> ptr[IShape]
+
+func main() {
+    println("b1 ", b1_inc(B1 { a: 41 }).a)
+    r3 := b3_rev(B3 { a: 1, b: 2, c: 3 })
+    println("b3 ", r3.a, r3.b, r3.c)
+    p := p2_swap(P2 { x: 1, y: 2 })
+    println("p2 ", p.x, " ", p.y)
+    f := f2_scale(F2 { w: 1.5, h: 2.5 }, 2.0)
+    println("f2 ", f.w, " ", f.h)
+    f3 := f3_sum(F3 { x: 1.0, y: 2.0, z: 3.0 }, F3 { x: 0.5, y: 0.25, z: 0.125 })
+    println("f3 ", f3.x, " ", f3.y, " ", f3.z)
+    d := d2_add(D2 { x: 1.0, y: 2.0 }, 0.5)
+    println("d2 ", d.x, " ", d.y)
+    d4 := d4_rev(D4 { a: 1.0, b: 2.0, c: 3.0, d: 4.0 })
+    println("d4 ", d4.a, " ", d4.b, " ", d4.c, " ", d4.d)
+    m1 := m1_mix(M1 { a: 21, b: 1.25 })
+    println("m1 ", m1.a, " ", m1.b)
+    m2 := m2_mix(M2 { d: 2.5, n: 41 })
+    println("m2 ", m2.d, " ", m2.n)
+    m3 := m3_mix(M3 { a: 9, b: 1.5, c: 2.5 })
+    println("m3 ", m3.a, " ", m3.b, " ", m3.c)
+    rc := rect_grow(Rect { l: 10, t: 20, r: 30, b: 40 }, 5)
+    println("rect ", rc.l, " ", rc.t, " ", rc.r, " ", rc.b)
+    bg := big_sum(Big { a: 1, b: 2, c: 3 }, Big { a: 10, b: 20, c: 30 })
+    println("big ", bg.a, " ", bg.b, " ", bg.c)
+    n := nest_mix(Nest { p: P2 { x: 1, y: 2 }, z: 3 })
+    println("nest ", n.p.x, " ", n.p.y, " ", n.z)
+    ar := arr_rev(Arr { b: [1, 2, 3, 4, 5] })
+    println("arr ", ar.b[0], ar.b[1], ar.b[2], ar.b[3], ar.b[4])
+    pk := pk_mix(Pk { a: 7, b: 12 })
+    println("pk ", pk.a, " ", pk.b)
+    println("many ", many(P2 { x: 1, y: 2 }, F2 { w: 3.0, h: 4.0 }, Big { a: 5, b: 6, c: 7 }, 8, D2 { x: 9.0, y: 10.0 },
+                          M3 { a: 11, b: 12.0, c: 13.0 }, Rect { l: 14, t: 15, r: 16, b: 17 }, 18.0, B3 { a: 19, b: 20, c: 21 },
+                          D4 { a: 22.0, b: 23.0, c: 24.0, d: 25.0 }))
+    cb := call_cb(cb_p2, P2 { x: 1, y: 2 }, F2 { w: 10.0, h: 20.0 })
+    println("callback ", cb.x, " ", cb.y)
+    cbb := call_big(cb_big, Big { a: 1, b: 2, c: 3 })
+    println("callback big ", cbb.a, " ", cbb.b, " ", cbb.c)
+    ex := call_export()
+    println("export ", ex.a, " ", ex.b, " ", ex.c)
+    s := get_shape()
+    unsafe {
+        vt := (*s).lpVtbl
+        ps := (*vt).pos(s)
+        sz := (*vt).size(s)
+        bb := (*vt).big(s)
+        tk := (*vt).take(s, P2 { x: 1, y: 2 }, F2 { w: 3.0, h: 4.0 }, Big { a: 5, b: 6, c: 7 })
+        println("com pos ", ps.x, " ", ps.y, " size ", sz.w, " ", sz.h, " big ", bb.a, " ", bb.b, " ", bb.c, " take ", tk)
+    }
+}

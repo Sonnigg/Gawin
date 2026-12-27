@@ -1,0 +1,17 @@
+// `else` handlers inside the branches of an `if` value: in parentheses, in arguments, in a block
+func find(n: i32) -> ?i32 { if n > 2 { return n }; return none }
+func twice(n: i32) -> i32 { return n * 2 }
+struct P { x: i32 }
+func pick(a: bool, n: i32) -> i32 {
+    x := if a then (find(n) else 100) else 7
+    y := if a then twice(find(n) else 200) else 7
+    z := if a then { v := find(n) else 300; v + 1 } else 7
+    p := if a then P { x: find(n) else 400 } else P { x: 7 }
+    return x + y + z + p.x
+}
+// a text literal takes the type of the other branch, on every system
+func name(a: bool, t: str[u8]) -> str[u8] { r := if a then "literal" else t; return r }
+func main() {
+    println(pick(true, 5), " ", pick(true, 1), " ", pick(false, 1))
+    println(name(true, "other"), " ", name(false, "other"))
+}

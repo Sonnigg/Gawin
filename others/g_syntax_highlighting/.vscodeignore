@@ -1,0 +1,4 @@
+*.vsix
+.vscodeignore
+**/*.map
+node_modules/@vscode/vsce/**

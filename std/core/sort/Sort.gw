@@ -1,0 +1,82 @@
+module std::core::sort, core::sort, sort
+//@GRT-GW
+// Sorting slices in place: stable merge sort, O(n log n), elements moved as bytes (never copied or dropped).
+//
+//   mut v: [5]i32 := [3, 1, 2, 5, 4]
+//   core::sort::sort(v)                                       // uses <  (numbers, str, ...); an array is its slice
+//   core::sort::sort_by(names, shorter)                       // func shorter(a: str, b: str) -> bool { return a.len < b.len }
+//   core::sort::sort_with(people, younger)                    // func younger(a: &Person, b: &Person) -> bool { return a.age < b.age }
+
+pub func sort[type T](items: []T) {
+    sort_with(items, #less[T])
+}
+
+func #less[type T](a: &T, b: &T) -> bool { return *a < *b }
+
+// The elements are given to `less` by value, so this is for numbers, strings and plain structs. A function owns what it
+// gets by value: a type that frees something in its drop() needs sort_with.
+pub func sort_by[type T](items: []T, less: func(T, T) -> bool) {
+    const if T: core::traits::Droppable {
+        panic("Type '$(T)' implements a drop method, therefore cannot be used by sort_by use sort_with instead.")
+    }
+    #merge[T](items, less, none)
+}
+
+// `less` looks at the elements through references: for every type, nothing is copied
+pub func sort_with[type T](items: []T, less: func(&T, &T) -> bool) {
+    #merge[T](items, none, less)
+}
+
+func #merge[type T](items: []T, by_value: ?func(T, T) -> bool, by_ref: ?func(&T, &T) -> bool) {
+    n := items.len
+    if n < 2 { return }
+    unsafe {
+        size := sizeof(T)
+        a := items.data as ptr[u8]
+        tmp := alloc(n * size)
+        mut width: usize := 1
+        mut src := a
+        mut dst := tmp
+        for width < n {
+            mut lo: usize := 0
+            for lo < n {
+                mid := if lo + width < n then lo + width else n
+                hi := if lo + 2 * width < n then lo + 2 * width else n
+                mut i := lo
+                mut j := mid
+                mut k := lo
+                for i < mid && j < hi {
+                    // take from the right only when it is strictly smaller: stable
+                    x := (src + j * size) as ptr[T]
+                    y := (src + i * size) as ptr[T]
+                    first := if by_ref then by_ref(x as &T, y as &T) else if by_value then by_value(*x, *y) else false
+                    if first {
+                        memcpy(dst + k * size, src + j * size, size); j += 1
+                    } else {
+                        memcpy(dst + k * size, src + i * size, size); i += 1
+                    }
+                    k += 1
+                }
+                if i < mid { memcpy(dst + k * size, src + i * size, (mid - i) * size); k += mid - i }
+                if j < hi { memcpy(dst + k * size, src + j * size, (hi - j) * size) }
+                lo = hi
+            }
+            t := src
+            src = dst
+            dst = t
+            width *= 2
+        }
+        if src != a { memcpy(a, src, n * size) }
+        free(tmp)
+    }
+}
+
+// true when the slice is in order
+pub func is_sorted[type T](items: []T) -> bool {
+    mut i: usize := 1
+    for i < items.len {
+        if items[i] < items[i - 1] { return false }
+        i += 1
+    }
+    return true
+}

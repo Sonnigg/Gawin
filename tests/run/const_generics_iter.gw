@@ -1,0 +1,22 @@
+func scaled[const k: i32 = 10](x: i32) -> i32 { return x * k }
+
+struct Countdown { n: i32 }
+for mut c: Countdown => {
+    func next() -> ?i32 {
+        if c.n == 0 { return none }
+        c.n -= 1
+        return c.n + 1
+    }
+}
+
+func main() {
+    println(scaled(4))
+    println(scaled[3](4))
+    mut total := 0
+    for v in (Countdown { n: 4 }) { total += v; print(v) }
+    println(" total=$(total)")
+    for i, ch in "añb".chars() { print("$(i)=$(ch) ") }
+    println("")
+    for g in "éx".graphemes() { print("[$(g.to_utf8().len)]") }
+    println("")
+}

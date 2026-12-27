@@ -1,0 +1,412 @@
+// plconf - the Gawin package configuration language: a small, data-only subset of Perl.
+//
+//     # comment
+//     my $pkg = {
+//         "name"         => "calc",
+//         "version"      => "0.1.0",
+//         "dependencies" => no,            # or a list: [ { "name" => "x", "version" => "^1.0", "git" => "..." }, ... ]
+//     };
+//
+// Values: "double" or 'single' quoted strings (no interpolation), numbers, yes / no / true / false / undef,
+// lists [ ... ] and hashes { key => value, ... } (keys may be bare words). Trailing commas are allowed.
+// A file is a sequence of `my $name = value;` statements. Nothing else is accepted: there is no code to run.
+module plconf
+
+pub enum Kind { undef, boolean, num, text, list, hash }
+
+pub struct Error {
+    pub:
+    file: str
+    line: i32
+    col: i32
+    msg: str
+    hint: str
+}
+
+for e: Error => {
+    pub func where() -> str { return "$(e.file):$(e.line):$(e.col)" }
+}
+
+pub struct Value {
+    pub:
+    kind: Kind
+    b: bool
+    s: str                                      // the text of a string, or a number as written
+    list: core::vector::Vector[Value]
+    keys: core::vector::Vector[str]             // a hash: its keys in the order of the file ...
+    vals: core::vector::Vector[Value]           // ... and their values
+    begin: usize                                // where the value is in the source (for edits in place)
+    end: usize
+    line: i32
+    col: i32
+}
+
+pub struct Statement {
+    pub:
+    name: str
+    value: Value
+    line: i32
+}
+
+func #values() -> core::vector::Vector[Value] { return core::vector::Vector[Value]::new(2) else { panic("out of memory") } }
+func #texts() -> core::vector::Vector[str] { return core::vector::Vector[str]::new(2) else { panic("out of memory") } }
+
+pub func undef() -> Value { return Value { kind: Kind::undef, b: false, s: "", list: #values(), keys: #texts(), vals: #values(), begin: 0, end: 0, line: 0, col: 0 } }
+pub func text(t: str) -> Value { mut v := undef(); v.kind = Kind::text; v.s = t; return v }
+pub func boolean(x: bool) -> Value { mut v := undef(); v.kind = Kind::boolean; v.b = x; return v }
+pub func num(t: str) -> Value { mut v := undef(); v.kind = Kind::num; v.s = t; return v }
+pub func new_list() -> Value { mut v := undef(); v.kind = Kind::list; return v }
+pub func new_hash() -> Value { mut v := undef(); v.kind = Kind::hash; return v }
+
+for v: Value => {
+    pub func is_undef() -> bool { return v.kind == Kind::undef }
+    // `no`, `false` and `undef`
+    pub func is_no() -> bool { return v.kind == Kind::undef || (v.kind == Kind::boolean && !v.b) }
+    pub func is_text() -> bool { return v.kind == Kind::text || v.kind == Kind::num }
+    pub func get(key: str) -> ?&Value {
+        if v.kind != Kind::hash { return none }
+        ks := v.keys.as_slice()
+        vs := v.vals.as_slice()
+        for i in 0..ks.len { if ks[i] == key { return &vs[i] } }
+        return none
+    }
+    // the text of a string or number entry, "" when missing
+    pub func str_at(key: str) -> str {
+        x := v.get(key) else { return "" }
+        if x.kind == Kind::text || x.kind == Kind::num { return x.s }
+        return ""
+    }
+    pub func kind_name() -> str {
+        return match v.kind {
+            .undef then "undef"
+            .boolean then "yes/no"
+            .num then "number"
+            .text then "string"
+            .list then "list"
+            .hash then "hash"
+        }
+    }
+    pub func clone() -> Value {
+        mut c := undef()
+        c.kind = v.kind
+        c.b = v.b
+        c.s = v.s
+        c.begin = v.begin
+        c.end = v.end
+        c.line = v.line
+        c.col = v.col
+        for x in v.list.as_slice() { c.list.push_back(x.clone()) }
+        for k in v.keys.as_slice() { c.keys.push_back(k) }
+        for x in v.vals.as_slice() { c.vals.push_back(x.clone()) }
+        return c
+    }
+}
+
+for mut v: Value => {
+    pub func set(key: str, x: Value) {
+        ks := v.keys.as_slice()
+        vs := v.vals.as_slice()
+        for i in 0..ks.len {
+            if ks[i] == key { vs[i] = x.clone(); return }
+        }
+        v.keys.push_back(key)
+        v.vals.push_back(x)
+    }
+    pub func push(x: Value) { v.list.push_back(x) }
+}
+
+// ---------------------------------------------------------------- parsing
+struct Parser {
+    s: str
+    file: str
+    i: usize
+    line: i32
+    col: i32
+}
+
+func #fail(p: &Parser, msg: str, hint: str = "") -> Error {
+    return Error { file: p.file, line: p.line, col: p.col, msg: msg, hint: hint }
+}
+func #id_start(c: u32) -> bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }
+func #id_char(c: u32) -> bool { return #id_start(c) || (c >= 48 && c <= 57) }
+
+for p: Parser => {
+    func n() -> usize { return p.s.len }
+    func c() -> u32 { if p.i < p.s.len { return p.s.units()[p.i] as u32 }; return 0 }
+    func at(ch: u32) -> bool { return p.i < p.s.len && p.s.units()[p.i] as u32 == ch }
+    func peek_is(k: usize, ch: u32) -> bool { return p.i + k < p.s.len && p.s.units()[p.i + k] as u32 == ch }
+    func starts(w: str) -> bool { return p.s.substr(p.i, (p.i + w.len) as isize) == w }
+}
+
+for mut p: Parser => {
+    func adv() {
+        if p.s.units()[p.i] as u32 == 10 { p.line += 1; p.col = 1 } else { p.col += 1 }
+        p.i += 1
+    }
+    func skip() {
+        mut again := true
+        for again {
+            again = false
+            for p.i < p.s.len && (p.c() == 32 || p.c() == 9 || p.c() == 13 || p.c() == 10) { p.adv() }
+            if p.at(35) {                                                    // # comment
+                for p.i < p.s.len && p.c() != 10 { p.adv() }
+                again = true
+            } else if p.col == 1 && p.starts("=pod") {                       // a Perl POD block is a comment
+                mut closed := false
+                for p.i < p.s.len && !closed {
+                    if p.col == 1 && p.starts("=cut") { for p.i < p.s.len && p.c() != 10 { p.adv() }; closed = true }
+                    else { p.adv() }
+                }
+                again = true
+            }
+        }
+    }
+    func ident() -> str {
+        start := p.i
+        for p.i < p.s.len && #id_char(p.c()) { p.adv() }
+        return p.s.substr(start, p.i as isize)
+    }
+    func word(w: str) -> bool {
+        if !p.starts(w) { return false }
+        if p.i + w.len < p.s.len && #id_char(p.s.units()[p.i + w.len] as u32) { return false }
+        for _k in 0..w.len { p.adv() }
+        return true
+    }
+    func quoted() -> str, !!Error {
+        q := p.c()
+        l0 := p.line
+        c0 := p.col
+        p.adv()
+        mut out := ""
+        mut start := p.i
+        for true {
+            if p.i >= p.s.len { return !!Error(Error { file: p.file, line: l0, col: c0, msg: "unterminated string", hint: if q == 39 then "close it with '" else "close it with \"" }) }
+            ch := p.c()
+            if ch == q { out = "$(out)$(p.s.substr(start, p.i as isize))"; p.adv(); break }
+            if ch == 92 && p.i + 1 < p.s.len {                               // backslash
+                nx := p.s.units()[p.i + 1] as u32
+                if q == 39 {                                                 // '...': only \' and \\ are escapes
+                    if nx == 39 || nx == 92 { out = "$(out)$(p.s.substr(start, p.i as isize))"; p.adv(); start = p.i; p.adv(); continue }
+                    p.adv()
+                    continue
+                }
+                out = "$(out)$(p.s.substr(start, p.i as isize))"
+                p.adv()
+                p.adv()
+                if nx == 110 { out = "$(out)\n" }
+                else if nx == 116 { out = "$(out)\t" }
+                else if nx == 114 { out = "$(out)\r" }
+                else if nx == 48 { out = "$(out)\0" }
+                else if nx == 34 || nx == 92 || nx == 36 || nx == 64 || nx == 39 { out = "$(out)$(p.s.substr(p.i - 1, p.i as isize))" }
+                else { return !!Error(#fail(&p, "unknown escape '\\$(p.s.substr(p.i - 1, p.i as isize))' in a string", "write \\\\ for a backslash")) }
+                start = p.i
+                continue
+            }
+            p.adv()
+        }
+        return out
+    }
+    func value() -> Value, !!Error {
+        mut v := undef()
+        v.begin = p.i
+        v.line = p.line
+        v.col = p.col
+        if p.i >= p.s.len { return !!Error(#fail(&p, "expected a value, found the end of the file")) }
+        ch := p.c()
+        if ch == 34 || ch == 39 {
+            v.kind = Kind::text
+            v.s = p.quoted() else { return !!Error(err) }
+        } else if ch == 123 {                                                // { hash }
+            v.kind = Kind::hash
+            p.adv()
+            p.skip()
+            for !p.at(125) {
+                if p.i >= p.s.len { return !!Error(Error { file: p.file, line: v.line, col: v.col, msg: "unterminated hash", hint: "close it with `}`" }) }
+                kl := p.line
+                kc := p.col
+                mut key := ""
+                if p.at(34) || p.at(39) { key = p.quoted() else { return !!Error(err) } }
+                else if p.i < p.s.len && (#id_start(p.c()) || p.c() == 45) {
+                    if p.at(45) { p.adv(); key = "-$(p.ident())" } else { key = p.ident() }
+                } else { return !!Error(#fail(&p, "expected a key (a string or a bare word)")) }
+                p.skip()
+                if !(p.at(61) && p.peek_is(1, 62)) && !p.at(44) { return !!Error(#fail(&p, "expected `=>` after the key \"$(key)\"")) }
+                p.adv()
+                if p.at(62) { p.adv() }
+                p.skip()
+                for k in v.keys.as_slice() { if k == key { return !!Error(Error { file: p.file, line: kl, col: kc, msg: "the key \"$(key)\" appears twice in this hash", hint: "" }) } }
+                item := p.value() else { return !!Error(err) }
+                v.keys.push_back(key)
+                v.vals.push_back(item)
+                p.skip()
+                if p.at(44) { p.adv(); p.skip(); continue }
+                if p.at(61) && p.peek_is(1, 62) { p.adv(); p.adv(); p.skip(); continue }
+                if p.i >= p.s.len { return !!Error(Error { file: p.file, line: v.line, col: v.col, msg: "unterminated hash: this `{` is never closed", hint: "close it with `}`" }) }
+                if !p.at(125) { return !!Error(#fail(&p, "expected `,` or `}` in the hash")) }
+            }
+            p.adv()
+        } else if ch == 91 || ch == 40 {                                     // [ list ] or ( list )
+            close: u32 = if ch == 91 then 93 else 41
+            open_s := if ch == 91 then "[" else "("
+            close_s := if ch == 91 then "]" else ")"
+            v.kind = Kind::list
+            p.adv()
+            p.skip()
+            for !p.at(close) {
+                if p.i >= p.s.len { return !!Error(Error { file: p.file, line: v.line, col: v.col, msg: "unterminated list", hint: "close it with `$(close_s)`" }) }
+                item := p.value() else { return !!Error(err) }
+                v.list.push_back(item)
+                p.skip()
+                if p.at(44) || (p.at(61) && p.peek_is(1, 62)) { if p.at(61) { p.adv() }; p.adv(); p.skip(); continue }
+                if p.i >= p.s.len { return !!Error(Error { file: p.file, line: v.line, col: v.col, msg: "unterminated list: this `$(open_s)` is never closed", hint: "close it with `$(close_s)`" }) }
+                if !p.at(close) { return !!Error(#fail(&p, "expected `,` or `$(close_s)` in the list")) }
+            }
+            p.adv()
+        } else if (ch >= 48 && ch <= 57) || ((ch == 45 || ch == 43) && p.i + 1 < p.s.len && p.s.units()[p.i + 1] as u32 >= 48 && p.s.units()[p.i + 1] as u32 <= 57) {
+            v.kind = Kind::num
+            mut t := ""
+            for p.i < p.s.len && (#id_char(p.c()) || p.c() == 46 || p.c() == 45 || p.c() == 43) {
+                if p.c() != 95 { t = "$(t)$(p.s.substr(p.i, (p.i + 1) as isize))" }
+                p.adv()
+            }
+            v.s = t
+            mut dots := 0
+            for u in t.units() { if u as u32 == 46 { dots += 1 } }
+            if dots > 1 { v.kind = Kind::text }                             // a version written without quotes stays a string
+        } else if #id_start(ch) {
+            l0 := p.line
+            c0 := p.col
+            w := p.ident()
+            if w == "yes" || w == "true" { v.kind = Kind::boolean; v.b = true }
+            else if w == "no" || w == "false" { v.kind = Kind::boolean; v.b = false }
+            else if w == "undef" { v.kind = Kind::undef }
+            else if w == "sub" || w == "do" || w == "eval" || w == "require" || w == "use" || w == "system" || w == "exec" || w == "open" {
+                return !!Error(Error { file: p.file, line: l0, col: c0, msg: "`$(w)` is code; a Gawin configuration file holds data only", hint: "" })
+            } else {
+                return !!Error(Error { file: p.file, line: l0, col: c0, msg: "unknown word `$(w)`", hint: "values are strings in quotes, numbers, yes / no, undef, [ lists ] or { hashes }" })
+            }
+        } else if ch == 36 || ch == 64 || ch == 37 || ch == 38 {
+            return !!Error(#fail(&p, "variables and expressions are not allowed; a Gawin configuration file holds data only"))
+        } else {
+            return !!Error(#fail(&p, "unexpected character '$(p.s.substr(p.i, (p.i + 1) as isize))'"))
+        }
+        v.end = p.i
+        p.skip()
+        if p.i < p.s.len {
+            c2 := p.c()
+            if c2 == 46 || c2 == 43 || c2 == 42 || c2 == 120 || c2 == 63 {
+                if !(c2 == 120 && p.i + 1 < p.s.len && #id_char(p.s.units()[p.i + 1] as u32)) {
+                    return !!Error(#fail(&p, "operators are not allowed; a Gawin configuration file holds data only"))
+                }
+            }
+        }
+        return v
+    }
+}
+
+pub func parse(src: str, file: str) -> core::vector::Vector[Statement], !!Error {
+    mut p := Parser { s: src, file: file, i: 0, line: 1, col: 1 }
+    mut out := core::vector::Vector[Statement]::new(4) else { panic("out of memory") }
+    p.skip()
+    // a byte-order mark: one unit in UTF-16, three bytes in UTF-8
+    if p.i < p.s.len && p.c() == 65279 { p.adv(); p.skip() }
+    else if p.i + 2 < p.s.len && p.c() == 239 && p.s.units()[p.i + 1] as u32 == 187 && p.s.units()[p.i + 2] as u32 == 191 { p.adv(); p.adv(); p.adv(); p.skip() }
+    for p.i < p.s.len {
+        line := p.line
+        if !p.word("my") { return !!Error(#fail(&p, "expected `my $name = ...;`", "a configuration file only holds `my $name = { ... };` statements")) }
+        p.skip()
+        if !p.at(36) { return !!Error(#fail(&p, "expected a `$name` after `my`")) }
+        p.adv()
+        name := p.ident()
+        if name.len == 0 { return !!Error(#fail(&p, "expected a variable name after `$`")) }
+        p.skip()
+        if !p.at(61) || p.peek_is(1, 62) || p.peek_is(1, 61) { return !!Error(#fail(&p, "expected `=` after `$$(name)`")) }
+        p.adv()
+        p.skip()
+        v := p.value() else { return !!Error(err) }
+        p.skip()
+        if p.at(59) { p.adv(); p.skip() }
+        else if p.i < p.s.len { return !!Error(#fail(&p, "expected `;` after the value of `$$(name)`")) }
+        for o in out.as_slice() { if o.name == name { return !!Error(#fail(&p, "`$$(name)` is defined twice")) } }
+        out.push_back(Statement { name: name, value: v, line: line })
+    }
+    if out.len() == 0 { return !!Error(Error { file: file, line: 1, col: 1, msg: "the file contains no `my $name = ...;` statement", hint: "" }) }
+    return out
+}
+
+// ---------------------------------------------------------------- writing
+pub func quote(s: str) -> str {
+    mut out := "\""
+    mut start: usize := 0
+    units := s.units()
+    for i in 0..units.len {
+        u := units[i] as u32
+        esc := if u == 34 then "\\\"" else if u == 92 then "\\\\" else if u == 10 then "\\n" else if u == 9 then "\\t" else if u == 13 then "\\r" else ""
+        if esc.len > 0 { out = "$(out)$(s.substr(start, i as isize))$(esc)"; start = i + 1 }
+    }
+    return "$(out)$(s.substr(start, -1))\""
+}
+
+func #simple(v: &Value) -> bool { return v.kind != Kind::list && v.kind != Kind::hash }
+func #spaces(n: usize) -> str {
+    mut s := ""
+    for _i in 0..n { s = "$(s) " }
+    return s
+}
+
+pub func to_text(v: &Value, indent: usize = 0) -> str {
+    pad := #spaces(indent * 4)
+    pad_in := #spaces((indent + 1) * 4)
+    return match v.kind {
+        .undef then "undef"
+        .boolean then if v.b then "yes" else "no"
+        .num then v.s
+        .text then quote(v.s)
+        .list then #list_text(v, indent, pad, pad_in)
+        .hash then #hash_text(v, indent, pad, pad_in)
+    }
+}
+
+func #list_text(v: &Value, indent: usize, pad: str, pad_in: str) -> str {
+    items := v.list.as_slice()
+    if items.len == 0 { return "[]" }
+    mut simple := true
+    mut len: usize := 0
+    for x in items { if !#simple(&x) { simple = false }; len += x.s.len + 4 }
+    if simple && len < 60 {
+        mut o := "["
+        for k in 0..items.len { o = if k > 0 then "$(o), $(to_text(&items[k], indent))" else "$(o)$(to_text(&items[k], indent))" }
+        return "$(o)]"
+    }
+    mut o := "[\n"
+    for x in items { o = "$(o)$(pad_in)$(to_text(&x, indent + 1)),\n" }
+    return "$(o)$(pad)]"
+}
+
+func #hash_text(v: &Value, indent: usize, pad: str, pad_in: str) -> str {
+    ks := v.keys.as_slice()
+    vs := v.vals.as_slice()
+    if ks.len == 0 { return "{}" }
+    mut short := ks.len <= 4
+    mut n: usize := 0
+    for i in 0..ks.len { if !#simple(&vs[i]) { short = false }; n += ks[i].len + vs[i].s.len + 10 }
+    inline := indent > 1 || (short && n < 90)
+    if inline && indent > 0 {
+        mut o := "{ "
+        for k in 0..ks.len {
+            o = if k > 0 then "$(o), " else o
+            o = "$(o)$(quote(ks[k])) => $(to_text(&vs[k], indent + 1))"
+        }
+        return "$(o) }"
+    }
+    mut w: usize := 0
+    for k in ks { if k.len + 2 > w { w = k.len + 2 } }
+    mut o := "{\n"
+    for i in 0..ks.len {
+        q := quote(ks[i])
+        o = "$(o)$(pad_in)$(q)$(#spaces(w - q.len)) => $(to_text(&vs[i], indent + 1)),\n"
+    }
+    return "$(o)$(pad)}"
+}
+
+pub func statement(name: str, v: &Value) -> str { return "my $$(name) = $(to_text(v, 0));\n" }

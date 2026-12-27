@@ -1,0 +1,12 @@
+func stop() -> never {
+    println("returning?")
+}
+func f(x: i32) -> i32 {
+    if x > 0 { return x }
+    stop()
+}
+func g(x: i32) -> i32 {
+    if x > 0 { return x }
+    println("no")
+}   // error: function 'g' does not return a value on every code path
+func main() { println(f(1)); println(g(1)) }

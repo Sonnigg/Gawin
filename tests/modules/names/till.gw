@@ -1,0 +1,4 @@
+module shop
+
+pub func pay(s: Shelf) -> i32 { return s.boxes * 3 + ROOMS + store::total }
+pub func room_name(r: acme::shop::Room) -> str { return match r { Room::cold then "cold"  Room::dry then "dry" } }

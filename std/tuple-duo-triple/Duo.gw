@@ -1,5 +1,4 @@
-module std::duo
-module duo
+module std::duo, duo
 
 pub struct Duo[type T1, type T2] {
 exposed mut: // exposed again means "only see-able in this module"
@@ -24,18 +23,10 @@ for static Duo[default, default] => {
     } // called via Duo::new(...) -> type inferred via parameters
 }
 
-for mut duo: Duo[type T1, type T2] => {
-    pub func to_str() -> str {
-        return "[$(duo.__first), $(duo.__second)]"
+for duo: Duo[type T1, type T2] => {
+    pub func as_str() -> str {
+        return "($(duo.__first), $(duo.__second))"
     }
-
-    for /* mut */ thing: &T1, &T2 => {
-        pub func set_to(new_val: typeof(thing)) -> void {
-            *mut thing = new_val // mutably dereference the value since thing is a reference and references are immutable-only
-        } // thus you need to dereference it to a mutable variable/value to then change what the reference is seeing while keeping it strictly immutable
-
-    } // This has to be done one duo.(T1 or T2) to work, (T1 or T2) won't work alone
-    // called via duo.first().set_to(value) or duo.second().set_to(value)
 
     pub func first() -> &T1 {
         return &duo.__first
@@ -44,13 +35,14 @@ for mut duo: Duo[type T1, type T2] => {
     pub func second() -> &T2 {
         return &duo.__second
     }
+}
 
-    pub func set_to(f: T1, s: T2) -> void {
-        duo.__first = f
-        duo.__second = s
+for duo: Duo[type T1: Cloneable, type T2: Cloneable] => {
+    pub func reverse() -> Duo[T2, T1] {
+        return Duo::new(duo.__second.clone(), duo.__first.clone())
     }
 
-    pub func reverse() -> Duo[T2, T1] {
-        return Duo::new(duo.__second, duo.__first)
+    pub func clone() -> Duo[T1, T2] {
+        return Duo::new(duo.__first.clone(), duo.__second.clone())
     }
 }

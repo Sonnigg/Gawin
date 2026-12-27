@@ -1,0 +1,32 @@
+// a `return` in one branch of a value: the temporaries made before it are dropped on every path, once
+struct D { n: i32 }
+for d: D => {
+    func drop() { println("drop ", d.n) }
+    func val() -> i32 { return d.n }
+}
+func mk(n: i32) -> D { return D { n: n } }
+func f(a: bool) -> i32 {
+    x := mk(1).val() + (if a then { return 5; 0 } else 7)
+    println("after")
+    return x
+}
+// every arm returns, and the function owns a parameter: nothing may follow the end that is never reached
+struct Named { name: str  n: i32 }
+func kind(d: Named, k: i32) -> str {
+    match k {
+        0 then return "zero $(d.name)"
+        1 then return d.name
+        default then return "many $(d.n)"
+    }
+}
+// assigning to a field through a call that returns a reference drops the old value
+struct Box { d: D }
+func same(b: &Box) -> &Box { return b }
+func main() {
+    println(f(false))
+    println(f(true))
+    println(kind(Named { name: "a", n: 1 }, 0), " ", kind(Named { name: "b", n: 2 }, 1), " ", kind(Named { name: "c", n: 3 }, 2))
+    mut b := Box { d: mk(10) }
+    *mut same(&b).d = mk(11)
+    println("end")
+}

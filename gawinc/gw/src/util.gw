@@ -1,0 +1,164 @@
+// small helpers
+module gawinc
+import core::vector
+
+// the value a place holds; the place is left empty (moving out of a field is not allowed: it would be dropped twice)
+func take[type T](place: &T) -> T {
+    unsafe {
+        mut v: T                                               // as raw bytes: `v := *place` would make a second reference to a str
+        grt::memcpy(&v as ptr[u8], place as ptr[u8], sizeof(T))
+        grt::memset(place as ptr[void], 0, sizeof(T))
+        return v
+    }
+}
+
+// last in, first out
+struct Stack[T] {
+    items: Vector[T]
+    n: usize
+}
+for *mut s: Stack[type T] => {
+    func push(x: T) { if s.n < s.items.len() { s.items.as_slice()[s.n] = x } else { s.items.push_back(x) }; s.n += 1 }
+    func pop() -> ?T {
+        if s.n == 0 { return none }
+        s.n -= 1
+        return s.items.as_slice()[s.n]
+    }
+}
+
+// A growing list whose entries never move: a reference to an entry stays good while more are added (a Vector moves its
+// items when it grows). Entries live in blocks of 256.
+struct Table[T] {
+    blocks: Vector[ptr[T]]
+    n: usize
+}
+for *mut t: Table[type T] => {
+    func push(x: T) -> usize {
+        unsafe {
+            if t.n % 256 == 0 { t.blocks.push_back(alloc(256 * sizeof(T)) as ptr[T]) }
+            b := t.blocks.as_slice()[t.n / 256]
+            b[t.n % 256] = x
+        }
+        t.n += 1
+        return t.n - 1
+    }
+}
+for t: Table[type T] => {
+    // give up what entry i holds
+    func empty(i: usize) { _old := take(t.at(i)) }
+    func len() -> usize { return t.n }
+    func at(i: usize) -> &T {
+        if i >= t.n { panic("no entry $(i) in a table of $(t.n)") }
+        unsafe {
+            b := t.blocks.as_slice()[i / 256]
+            return &b[i % 256]
+        }
+    }
+    unsafe {
+        func drop() {
+            for i in 0..t.n { b := t.blocks.as_slice()[i / 256]; __DROP_IN_PLACE(b[i % 256]) }
+            for b in t.blocks { free(b as ptr[void]) }
+            Vector[ptr[T]]::drop(t.blocks)
+        }
+    }
+}
+
+// text that grows at the end
+struct Buf {
+    p: ptr[u8]
+    len: usize
+    cap: usize
+}
+for *mut b: Buf => {
+    func room(n: usize) {
+        if b.len + n <= b.cap { return }
+        mut cap := if b.cap < 256 then 256 else b.cap * 2
+        for cap < b.len + n { cap *= 2 }
+        unsafe {
+            q := alloc(cap) as ptr[u8]
+            if b.len > 0 { grt::memcpy(q, b.p, b.len) }
+            if b.cap > 0 { free(b.p as ptr[void]) }
+            b.p = q
+        }
+        b.cap = cap
+    }
+    func add(s: Text) { b.room(s.len); unsafe { grt::memcpy(b.p + b.len, s.ptr, s.len) }; b.len += s.len }
+    func byte(x: u8) { b.room(1); unsafe { b.p[b.len] = x }; b.len += 1 }
+    func add_buf(o: &Buf) { b.room(o.len); unsafe { grt::memcpy(b.p + b.len, o.p, o.len) }; b.len += o.len }
+    func clear() { b.len = 0 }
+}
+for b: Buf => {
+    func bytes() -> []u8 { return unsafe { []u8 { data: b.p, len: b.len } } }
+    func text() -> Text { return text_of(b.bytes()) }
+    unsafe { func drop() { if b.cap > 0 { free(b.p as ptr[void]) } } }
+}
+
+// Source text is UTF-8 on every system (`str` is UTF-16 on Windows): what the compiler reads and keeps is Text.
+// Messages and file names are plain `str`.
+type Text = str[u8]
+
+func text_of(bytes: []u8) -> Text {
+    if bytes.len == 0 { return "" }
+    unsafe {
+        p := grt::str_alloc(bytes.len)
+        grt::memcpy(p, bytes.ptr, bytes.len)
+        return grt::str_owned(p, bytes.len)
+    }
+}
+
+// ---- lists and maps of texts
+func has_text(v: &Vector[Text], s: Text) -> bool { for x in v { if x == s { return true } }; return false }
+func add_new(v: &Vector[Text], s: Text) { if !has_text(v, s) { v.push_back(s) } }
+type Lists = core::map::HashMap[Text, Vector[usize]]
+type Names = core::map::HashMap[Text, Vector[Text]]
+func add_to(m: &Lists, key: Text, x: usize) {
+    if !m.contains(key) { mut v: Vector[usize]; m.insert(key, v) }
+    l := m.get(key) else { return }
+    l.push_back(x)
+}
+func add_name(m: &Names, key: Text, x: Text) {
+    if !m.contains(key) { mut v: Vector[Text]; m.insert(key, v) }
+    l := m.get(key) else { return }
+    add_new(l, x)
+}
+func sorted_keys(m: &Lists) -> Vector[Text] {
+    mut v: Vector[Text]
+    for k in m.keys() { v.push_back(*k) }
+    core::sort::sort(v.as_slice())
+    return v
+}
+
+// ---- paths of names:  a::b::c
+func last_name(n: Text) -> Text { k := n.rfind("::") else { return n }; return cut(n, k + 2, n.len) }
+func all_but_last(n: Text) -> Text { k := n.rfind("::") else { return "" }; return cut(n, 0, k) }
+func norm_mod(m: Text) -> Text { return if m.starts_with("std::") then cut(m, 5, m.len) else m }
+
+// "did you mean": the closest candidate by edit distance
+func edit_distance(a: Text, b: Text) -> usize {
+    w := b.len + 1
+    mut d := Vector[usize]::new((a.len + 1) * w) else { return 1000 }
+    for j in 0..w { d.push_back(j) }
+    for i in 1..=a.len {
+        d.push_back(i)
+        for j in 1..=b.len {
+            r := d.as_slice()
+            mut x := r[(i - 1) * w + j - 1] + (if a.data[i - 1] == b.data[j - 1] then 0 else 1)
+            if r[(i - 1) * w + j] + 1 < x { x = r[(i - 1) * w + j] + 1 }
+            if r[i * w + j - 1] + 1 < x { x = r[i * w + j - 1] + 1 }
+            if i > 1 && j > 1 && a.data[i - 1] == b.data[j - 2] && a.data[i - 2] == b.data[j - 1] && r[(i - 2) * w + j - 2] + 1 < x { x = r[(i - 2) * w + j - 2] + 1 }
+            d.push_back(x)
+        }
+    }
+    return d.as_slice()[a.len * w + b.len]
+}
+func did_you_mean(name: Text, candidates: &Vector[Text]) -> str {
+    mut best: Text = ""
+    mut distance: usize = 1000000
+    for c in candidates {
+        if c == name || c.len == 0 { continue }
+        d := edit_distance(name, c)
+        if d < distance { distance = d; best = c }
+    }
+    limit := if name.len / 3 > 1 then name.len / 3 else 1
+    return if best.len > 0 && distance <= limit then "did you mean '$(best)'?" else ""
+}

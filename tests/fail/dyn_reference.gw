@@ -1,0 +1,8 @@
+// error: a 'dyn Shape' owns its value; '&C' is a reference
+for Shape => { func area() -> f64 }
+struct C { pub: r: f64 }
+for c: C => { func area() -> f64 { return c.r } }
+func main() {
+    c := C { r: 1.0 }
+    s: dyn Shape = &c
+}

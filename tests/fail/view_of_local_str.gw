@@ -1,0 +1,3 @@
+// error: the result refers to
+func f() -> str { mut s := String::new(); s.push(65); return s.as_str() }
+func main() { println(f()) }

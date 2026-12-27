@@ -8,6 +8,7 @@ set -Eeuo pipefail
 
 # Find the folder where this script is running
 PSScriptRoot="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$PSScriptRoot/boot/this_computer.sh"           # gawin_target: linux-x64, linux-arm64, ...
 
 # ==========================================================
 # Configuration & Global Settings
@@ -45,7 +46,6 @@ ReportCardKeys=(
 )
 
 # Build Metrics
-HelperCount=0
 BootstrapStatus="Skipped"
 RuntimeCount=0
 SelfHostStatus="Skipped (0 modules)"
@@ -142,7 +142,7 @@ Invoke-SafeDownload() {
 
     Write-Log "INFO" "Downloading file from: $uri"
     if command -v curl >/dev/null 2>&1; then
-        curl -sSL --tlsv1.2 --tlsv1.3 "$uri" -o "$out_file" || {
+        curl -fsSL --tlsv1.2 --tlsv1.3 "$uri" -o "$out_file" || {
             Write-Log "ERROR" "Download failed. Check your internet connection."
             exit 1
         }
@@ -194,7 +194,7 @@ Invoke-Doctor() {
     Write-Log "INFO" "--- RUNNING HEALTH AUDIT ---"
     
     Write-Log "INFO" "OS Distribution : $(uname -srm)"
-    Write-Log "INFO" "Architecture    : $(uname -m)"
+    Write-Log "INFO" "Architecture    : $(uname -m) (Gawin target: $(gawin_target))"
     Write-Log "INFO" "Target Mode     : $([ "$(getconf LONG_BIT)" = "64" ] && echo '64-bit' || echo '32-bit')"
     Write-Log "INFO" "Shell Version   : ${BASH_VERSION:+Bash $BASH_VERSION}"
 
@@ -418,9 +418,6 @@ Add-ToPathSafe() {
 # Installer Operations
 # ==========================================================
 Install-LLVM() {
-    local version
-    version=$(Get-LatestLLVMVersion)
-
     if command -v brew >/dev/null 2>&1; then
         Write-Log "INFO" "Attempting silent install via homebrew package manager..."
         if brew install llvm; then
@@ -430,7 +427,7 @@ Install-LLVM() {
         fi
     elif command -v apt-get >/dev/null 2>&1; then
         Write-Log "INFO" "Attempting silent install via apt package manager..."
-        if apt-get update -qq && apt-get install -y clang llvm; then
+        if apt-get update -qq && apt-get install -y clang lld llvm; then
             Write-Log "OK" "LLVM toolchain installed successfully via apt."
             ReportCard["LLVM Toolchain"]="Installed (Apt)"
             return
@@ -440,17 +437,25 @@ Install-LLVM() {
     Write-Log "WARN" "Package managers failed or are missing. Falling back to direct archive download..."
     mkdir -p "$DefaultLLVMPath"
     
-    local archive="clang+llvm-$version-x86_64-linux-gnu-ubuntu-22.04.tar.xz"
-    if [ "$(uname)" = "Darwin" ]; then
-        archive="clang+llvm-$version-arm64-apple-darwin.tar.xz"
-    fi
-    
+    # what LLVM offers to download. The messages of Get-LatestLLVMVersion are not a part of the version
+    local version archive
+    version=$(Get-LatestLLVMVersion | tail -n 1)
+    case "$(uname -s)-$(gawin_target)" in
+        Linux-linux-x64)   archive="LLVM-$version-Linux-X64.tar.xz" ;;
+        Linux-linux-arm64) archive="LLVM-$version-Linux-ARM64.tar.xz" ;;
+        Linux-linux-arm32) version="$FallbackLLVM"; archive="clang+llvm-$version-armv7a-linux-gnueabihf.tar.gz" ;;          # newer ones do not come for it
+        Darwin-*)          archive="LLVM-$version-macOS-ARM64.tar.xz" ;;
+        *)
+            Write-Log "ERROR" "LLVM has no download for this system ($(uname -sm)). Install clang and lld with the package manager, then start setup again."
+            exit 1 ;;
+    esac
+
     local url="https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/$archive"
     local tmp="/tmp/$archive"
 
     Invoke-SafeDownload "$url" "$tmp"
     Write-Log "INFO" "Extracting the LLVM archive files..."
-    tar -xJf "$tmp" -C "$DefaultLLVMPath" --strip-components=1 || {
+    tar -xf "$tmp" -C "$DefaultLLVMPath" --strip-components=1 || {
         Write-Log "ERROR" "Decompression failed while installing LLVM binaries."
         exit 1
     }
@@ -471,9 +476,9 @@ Invoke-AdvancedCompilationPipeline() {
     local total_timer_start
     total_timer_start=$(Get-Time)
 
-    if ! command -v clang++ >/dev/null 2>&1; then
-        Write-Log "ERROR" "Clang++ is missing. Cannot build the pipeline."
-        ReportCard["Compiler Engine"]="Failed (Missing Clang++)"
+    if ! command -v clang >/dev/null 2>&1; then
+        Write-Log "ERROR" "Clang is missing. Cannot build the pipeline."
+        ReportCard["Compiler Engine"]="Failed (Missing Clang)"
         return
     fi
 
@@ -482,117 +487,76 @@ Invoke-AdvancedCompilationPipeline() {
         mkdir -p "$GLangBin"
     fi
 
-    # --- PHASE 1: Build source files in root/src_exec/*.cpp ---
-    Write-Log "INFO" "Phase 1: Building utility source files..."
     local phase_start
+    # --- PHASE 1: Build the Gawin compiler (gawinc), package manager (gwpm), language server (gawinls) and timer into bin/ ---
+    # All of them are written in Gawin. boot/bin has a ready-made gawinc for every system: it builds recompile/recompile.gw, and that builds the
+    # tools into bin/ (gawinc three times, until it reproduces itself).
+    Write-Log "INFO" "Phase 1: Building the compiler (gawinc), package manager (gwpm), language server (gawinls) and timer..."
     phase_start=$(Get-Time)
-    local src_exec_dir="$PSScriptRoot/src_exec"
-    
-    if [ -d "$src_exec_dir" ]; then
-        for file in "$src_exec_dir"/*.cpp; do
-            [ -e "$file" ] || continue
-            local bname
-            bname=$(basename "$file" .cpp)
-            Write-ProgressInline "Phase 1 -> Building helper component: $bname.cpp"
-            
-            if clang++ -std=c++17 -O3 "$file" -o "$GLangBin/$bname" 2>&1; then
-                ((HelperCount++))
-                ((RuntimeCount++))
-            else
-                echo ""
-                Write-Log "ERROR" "Phase 1 compilation failed on file: $(basename "$file")"
-                exit 1
-            fi
-        done
-        local phase_end
-        phase_end=$(Get-Time)
-        local p1_dur
-        p1_dur=$(Compute-Duration "$phase_start" "$phase_end")
-        local timestamp
-        timestamp=$(date +"%H:%M:%S")
-        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 1 complete in %s seconds\n" "$timestamp" "$p1_dur"
-    else
-        Write-Log "WARN" "Source directory missing ($src_exec_dir). Skipping Step..."
+    local target
+    target=$(gawin_target)
+    if [ -z "$target" ]; then
+        Write-Log "ERROR" "Gawin runs on Linux (x64, x86, arm64, arm32) and Windows, not on this system: $(uname -sm)"
+        exit 1
     fi
-
-    # --- PHASE 2: Build bootstrap compiler root/bootstrap_cpp_gawin/*.cpp ---
-    Write-Log "INFO" "Phase 2: Building bootstrap compiler (ggc)..."
-    phase_start=$(Get-Time)
-    local bootstrap_dir="$PSScriptRoot/bootstrap_cpp_gawin"
-    local ggc_path="$GLangBin/ggc"
-    
-    if [ -d "$bootstrap_dir" ]; then
-        local boot_cpp_files=("$bootstrap_dir"/*.cpp)
-        if [ -e "${boot_cpp_files[0]}" ]; then
-            Write-ProgressInline "Phase 2 -> Generating compiler base container"
-            if clang++ -std=c++17 -O3 "${boot_cpp_files[@]}" -o "$ggc_path" 2>&1; then
-                BootstrapStatus="Success"
-                ((RuntimeCount++))
-            else
-                echo ""
-                Write-Log "ERROR" "Phase 2 bootstrap build failed."
-                exit 1
-            fi
-        else
-            Write-Log "WARN" "No C++ compilation files found inside: $bootstrap_dir"
-        fi
-        local phase_end
-        phase_end=$(Get-Time)
-        local p2_dur
-        p2_dur=$(Compute-Duration "$phase_start" "$phase_end")
-        local timestamp
-        timestamp=$(date +"%H:%M:%S")
-        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 2 complete in %s seconds\n" "$timestamp" "$p2_dur"
-    else
-        Write-Log "WARN" "Bootstrap source directory missing ($bootstrap_dir). Skipping step..."
+    local boot_gawinc="$PSScriptRoot/boot/bin/gawinc-$target"
+    Write-Log "INFO" "This system is $target: starting with boot/bin/gawinc-$target"
+    if [ ! -f "$boot_gawinc" ]; then
+        Write-Log "ERROR" "$boot_gawinc is missing. It belongs to the repository: get it back with git, or from another copy of Gawin."
+        exit 1
     fi
+    chmod +x "$boot_gawinc" 2>/dev/null
+    if "$boot_gawinc" build -O2 --std "$PSScriptRoot/std" -o "$GLangBin/recompile" "$PSScriptRoot/recompile/recompile.gw" >/dev/null \
+         && "$GLangBin/recompile" --setup; then
+        BootstrapStatus="Success"
+        RuntimeCount=$((RuntimeCount + 4))
+    else
+        Write-Log "ERROR" "Phase 1 failed: see the messages above."
+        exit 1
+    fi
+    local phase_end
+    phase_end=$(Get-Time)
+    local p2_dur
+    p2_dur=$(Compute-Duration "$phase_start" "$phase_end")
+    local timestamp
+    timestamp=$(date +"%H:%M:%S")
+    printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 1 complete in %s seconds\n" "$timestamp" "$p2_dur"
 
-    # --- PHASE 3: Run pipeline manager tool gstdo ---
-    Write-Log "INFO" "Phase 3: Running internal pipeline automation tool..."
-    phase_start=$(Get-Time)
-    local gstdo_path="$GLangBin/gstdo"
-    
-    if [ -f "$gstdo_path" ]; then
-        Write-ProgressInline "Phase 3 -> Running automation checks via gstdo"
-        pushd "$GLangBin" > /dev/null
-        chmod +x "./gstdo"
-        if ! ./gstdo; then
+    # --- Win32 bindings: unpack tools/win32-bindings.zip (made by tools/gen_win32.py from win32metadata) into std/oses/windows/win32 ---
+    bind_zip="$PSScriptRoot/tools/win32-bindings.zip"
+    bind_dir="$PSScriptRoot/std/oses/windows/win32"
+    if [ -f "$bind_zip" ]; then
+        zip_time=$(stat -c %Y "$bind_zip" 2>/dev/null || stat -f %m "$bind_zip")
+        if [ ! -f "$bind_dir/win32.gw" ] || [ "$(cat "$bind_dir/.zip-stamp" 2>/dev/null)" != "$zip_time" ]; then
+            Write-ProgressInline "Unpacking the Win32 bindings (304 modules) into std/oses/windows/win32"
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -oq "$bind_zip" -d "$PSScriptRoot/std/oses/windows"
+            else
+                python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$bind_zip" "$PSScriptRoot/std/oses/windows"
+            fi
+            echo "$zip_time" > "$bind_dir/.zip-stamp"
             echo ""
-            Write-Log "WARN" "Automation task returned a warning during execution."
+            Write-Log "OK" "Win32 bindings ready (import win32::ui::windows_and_messaging, win32::system::com, ...)"
+        else
+            Write-Log "INFO" "Win32 bindings are up to date."
         fi
-        popd > /dev/null
-        local phase_end
-        phase_end=$(Get-Time)
-        local p3_dur
-        p3_dur=$(Compute-Duration "$phase_start" "$phase_end")
-        local timestamp
-        timestamp=$(date +"%H:%M:%S")
-        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 3 complete in %s seconds\n" "$timestamp" "$p3_dur"
     else
-        Write-Log "WARN" "Automation binary missing ($gstdo_path). Skipping step..."
+        Write-Log "WARN" "tools/win32-bindings.zip is missing: run 'python3 tools/gen_win32.py' to generate the Win32 bindings."
     fi
 
-    # --- PHASE 4: Self-host rebuild; run ggc on root/ggc/*.gw ---
-    Write-Log "INFO" "Phase 4: Rebuilding compiler using itself (Self-hosting)..."
+    # --- PHASE 2: Verify the new compiler: build and run examples/hello.gw (in TEMP, nothing is left behind) ---
+    Write-Log "INFO" "Phase 2: Verifying the compiler (gawinc run examples/hello.gw)..."
     phase_start=$(Get-Time)
-    local ggc_src_dir="$PSScriptRoot/ggc"
-    
-    if [ -f "$ggc_path" ] && [ -d "$ggc_src_dir" ]; then
-        local gw_compiler_files=("$ggc_src_dir"/*.gw)
-        if [ -e "${gw_compiler_files[0]}" ]; then
-            Write-ProgressInline "Phase 4 -> Processing self-hosted rewrite loop modules"
-            chmod +x "$ggc_path"
-            if "$ggc_path" "${gw_compiler_files[@]}" -o "$ggc_path" 2>&1; then
-                local mod_count=${#gw_compiler_files[@]}
-                SelfHostStatus="Success ($mod_count modules)"
-                ((RuntimeCount += mod_count))
-            else
-                echo ""
-                Write-Log "ERROR" "Self-hosted build phase returned unexpected errors."
-                SelfHostStatus="Failed"
-            fi
+    if [ -x "$GLangBin/gawinc" ] && [ -f "$PSScriptRoot/examples/hello.gw" ]; then
+        Write-ProgressInline "Phase 2 -> Compiling and running hello.gw"
+        local hello_out
+        if hello_out=$("$GLangBin/gawinc" run --std "$PSScriptRoot/std" "$PSScriptRoot/examples/hello.gw" 2>&1); then
+            SelfHostStatus="Success (hello.gw runs)"
         else
-            Write-Log "WARN" "No self-hosted parsing configuration modules tracked: $ggc_src_dir"
+            echo ""
+            Write-Log "ERROR" "gawinc could not build and run hello.gw:"
+            printf '    %s\n' "$hello_out"
+            SelfHostStatus="Failed"
         fi
         local phase_end
         phase_end=$(Get-Time)
@@ -600,13 +564,16 @@ Invoke-AdvancedCompilationPipeline() {
         p4_dur=$(Compute-Duration "$phase_start" "$phase_end")
         local timestamp
         timestamp=$(date +"%H:%M:%S")
-        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 4 complete in %s seconds\n" "$timestamp" "$p4_dur"
+        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 2 complete in %s seconds\n" "$timestamp" "$p4_dur"
     else
-        Write-Log "WARN" "Self-host modules or baseline compiler files are missing. Skipping step..."
+        Write-Log "WARN" "gawinc or examples/hello.gw is missing. Skipping step..."
     fi
 
-    # --- PHASE 5: Build platform modules; run new ggc on root/gwin/*.gw ---
-    Write-Log "INFO" "Phase 5: Building platform core interface components..."
+    # legacy: the old self-hosted ggc (only used by phase 3 when bin/ggc and gwin/*.gw exist)
+    local ggc_path="$GLangBin/ggc"
+
+    # --- PHASE 3: Build platform modules; run new ggc on root/gwin/*.gw ---
+    Write-Log "INFO" "Phase 3: Building platform core interface components..."
     phase_start=$(Get-Time)
     local gwin_src_dir="$PSScriptRoot/gwin"
     local gwin_path="$GLangBin/gwin"
@@ -614,11 +581,11 @@ Invoke-AdvancedCompilationPipeline() {
     if [ -f "$ggc_path" ] && [ -d "$gwin_src_dir" ]; then
         local gwin_files=("$gwin_src_dir"/*.gw)
         if [ -e "${gwin_files[0]}" ]; then
-            Write-ProgressInline "Phase 5 -> Deploying environment specific libraries"
+            Write-ProgressInline "Phase 3 -> Deploying environment specific libraries"
             if "$ggc_path" "${gwin_files[@]}" -o "$gwin_path" 2>&1; then
                 local mod_count=${#gwin_files[@]}
                 PlatformStatus="Success ($mod_count modules)"
-                ((RuntimeCount += mod_count))
+                RuntimeCount=$((RuntimeCount + mod_count))
                 chmod +x "$gwin_path"
             else
                 echo ""
@@ -634,7 +601,7 @@ Invoke-AdvancedCompilationPipeline() {
         p5_dur=$(Compute-Duration "$phase_start" "$phase_end")
         local timestamp
         timestamp=$(date +"%H:%M:%S")
-        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 5 complete in %s seconds\n" "$timestamp" "$p5_dur"
+        printf "\r[%s] [\033[0;32msuccess\033[0m] PHASE 3 complete in %s seconds\n" "$timestamp" "$p5_dur"
     else
         Write-Log "WARN" "Platform specific source modules are not available. Skipping step..."
     fi
@@ -818,7 +785,6 @@ main() {
         echo -e "\033[0;37m==========================================================\033[0m"
         echo -e "\033[1;37mBuild Summary Data\033[0m"
         echo -e "\033[0;37m==========================================================\033[0m"
-        echo "Helper utilities   : $HelperCount compiled"
         echo "Bootstrap engine   : $BootstrapStatus"
         echo "Compiled objects   : $RuntimeCount files completed"
         echo "Self-hosted build  : $SelfHostStatus"

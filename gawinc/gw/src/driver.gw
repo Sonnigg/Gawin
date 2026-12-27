@@ -1,0 +1,489 @@
+// gawinc, the Gawin compiler, written in Gawin: the command line, and running LLVM (clang, lld) on the generated IR.
+module gawinc
+import core::vector
+
+const VERSION := "0.5.0"
+
+func usage() {
+    eprintln("gawinc $(VERSION) - the Gawin compiler")
+    eprintln("usage: gawinc [build] [options] <file.gw>      compile to an executable")
+    eprintln("       gawinc run [options] <file.gw> [-- args]  compile into a temporary folder and run it")
+    eprintln("       gawinc check [options] <file.gw>         type-check only (same as --check)")
+    eprintln("       gawinc version                           print the version")
+    eprintln("options:")
+    eprintln("  -o <file>          output file (default: <name>[.exe] in the current folder)")
+    eprintln("  --target <t>       linux-x64 | linux-x86 | linux-arm64 | linux-arm32 |")
+    eprintln("                     windows-x64 | windows-x86 | windows-arm64 | windows-arm32 |")
+    eprintln("                     browser-wasm32 (WebAssembly; -o page.html makes a page that runs by itself) |")
+    eprintln("                     none-x64 | none-arm64 (bare metal, no OS) | all (the 8 for Linux and Windows)")
+    eprintln("                     (default: the host, falling back to linux-x64)")
+    eprintln("  --emit-ir          stop after writing <name>.ll next to the output")
+    eprintln("  --emit-obj         stop after writing the object file next to the output")
+    eprintln("  --save-temps       keep the intermediate files (.ll, .o/.obj, import libraries) and print where they are")
+    eprintln("  --temp-dir <dir>   put the intermediate files below <dir> (default: the system TEMP folder)")
+    eprintln("  --std <dir>        standard library root (default: ../std next to the compiler, or $GAWIN_STD)")
+    eprintln("  -I <dir>           add an import search directory (packages use this)")
+    eprintln("  --link <file>      link an object file or library (.o .obj .a .lib) into the program (repeatable)")
+    eprintln("  -O0|-O1|-O2|-O3    optimisation level (default -O2, with -g: -O0)")
+    eprintln("  -g, --debug        debug information: DWARF (Linux, gdb/lldb) or CodeView + a .pdb next to the .exe (Windows)")
+    eprintln("  --check            type-check only (no main needed, nothing is written)")
+    eprintln("  --check-all        type-check every declaration of every loaded file, the standard library included")
+    eprintln("  --parse-only       syntax check only")
+    eprintln("  --unchecked        disable integer overflow / division / shift checks (bounds checks stay)")
+    eprintln("  --entry <symbol>   entry point for none-* targets (default: _start)")
+    eprintln("  --linker-script <f> linker script for none-* targets (default: x86-64 at 1 MiB with a Multiboot header,")
+    eprintln("                     arm64 at 0x40080000 for QEMU virt)")
+    eprintln("  --code-model <m>   LLVM code model, e.g. kernel for a higher-half x86-64 kernel (default: small)")
+    eprintln("  --llvm <dir>       directory of clang / ld.lld / lld-link / llvm-dlltool ($GAWIN_LLVM)")
+    eprintln("  -v                 print the tool commands that are run")
+    eprintln("Intermediate files never land next to your sources: they go to a fresh folder in TEMP that is removed after")
+    eprintln("the build (also when it fails), unless --save-temps is given.")
+}
+func linker_script(t: &Target) -> Text {
+    base: Text = if t.arch == "x86_64" then "0x100000" else "0x40080000"
+    mut o: Buf
+    o.add("ENTRY(_start)\nPHDRS { image PT_LOAD FLAGS(7); }\nSECTIONS {\n    . = $(base);\n    __gw_load_start = .;\n")
+    o.add("    .multiboot : { KEEP(*(.multiboot)) } :image\n    .text : { *(.text.__gw_boot) *(.text .text.*) } :image\n")
+    o.add("    .rodata : ALIGN(16) { *(.rodata .rodata.*) } :image\n    .data : ALIGN(16) { *(.data .data.*) } :image\n")
+    o.add("    . = ALIGN(16);\n    __gw_load_end = .;\n    __gw_bss_start = .;\n    .bss : ALIGN(16) { *(.bss .bss.*) *(COMMON) . = ALIGN(16); } :image\n")
+    o.add("    __gw_bss_end = .;\n    __gw_kernel_end = .;\n    /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame .eh_frame_hdr) }\n")
+    o.add("}\n")
+    return o.text()
+}
+
+// ---- messages
+func env(name: str, other: str = "") -> str { return os::getenv(name) else other }
+func use_color() -> bool {
+    if env("NO_COLOR").len > 0 { return false }
+    force := env("GAWIN_COLOR")
+    if force.starts_with("0") { return false }
+    return os::is_terminal(2) || force.starts_with("1")
+}
+func ink(code: str) -> str { return if use_color() then "\x1b[$(code)m" else "" }
+// "error: ..." with the source line below it
+func render(e: &Diag) {
+    if e.silent { return }
+    red := ink("1;31")
+    yellow := ink("1;33")
+    blue := ink("1;34")
+    bold := ink("1")
+    plain := ink("0")
+    line := pos_line(e.pos)
+    col := pos_col(e.pos) as usize
+    eprintln(if e.warning then "$(yellow)warning" else "$(red)error", plain, bold, ": ", e.msg, plain)
+    if line > 0 {
+        eprintln(blue, "  --> ", plain, e.file, ":", line, if col > 0 then ":$(col)" else "")
+        text := source_line(e.file, line)
+        if text {
+            num := "$(line)"
+            mut pad := ""
+            for i in 0..num.len { pad = "$(pad) " }
+            eprintln(blue, pad, "  |")
+            eprintln(num, " | ", plain, text)
+            mut mark: Text = ""
+            if col > 0 {
+                at := col - 1
+                for i in 0..at { if i < text.len { mark = "$(mark)$(if text.data[i] == '\t' then "\t" else " ")" } }
+                mut n := at
+                for n < text.len && (is_id_char(text.data[n]) || text.data[n] == '#') { n += 1 }
+                mark = "$(mark)$(if e.warning then yellow else red)^"
+                for i in (at + 1)..n { mark = "$(mark)^" }
+                mark = "$(mark)$(plain)"
+            }
+            eprintln(blue, pad, "  | ", plain, mark)
+        }
+    }
+    if e.hint.len > 0 { eprintln(blue, "   = ", plain, ink("1;36"), "help", plain, ": ", e.hint) }
+    eprintln("")
+}
+// the file of the last message, and where the line it showed starts: often the next message is further down in it
+mut shown_file: str = ""
+mut shown_text: Text = ""
+mut shown_line: u32 = 1
+mut shown_at: usize = 0
+func source_line(file: str, line: u32) -> ?Text {
+    if shown_file != file {
+        shown_text = text_of(os::read_file(file) else { return none })
+        shown_file = file
+        shown_line = 1
+        shown_at = 0
+    }
+    if line < shown_line { shown_line = 1; shown_at = 0 }
+    src := shown_text
+    for shown_line < line { shown_at = (src.find_from("\n", shown_at) else { return none }) + 1; shown_line += 1 }
+    from := shown_at
+    if from >= src.len { return none }
+    mut to := src.find_from("\n", from) else src.len
+    if to > from && src.data[to - 1] == '\r' { to -= 1 }
+    return cut(src, from, to)
+}
+
+// ---- the tools of LLVM, started directly: no shell reads the arguments
+struct Options {
+    input: str
+    out: str
+    target: str
+    std_dir: str
+    llvm_dir: str
+    opt: str
+    temp_base: str
+    entry: str
+    linker_script: str
+    code_model: str
+    unchecked: bool
+    debug: bool
+    check: bool
+    check_all: bool
+    emit_ir: bool
+    emit_obj: bool
+    verbose: bool
+    save_temps: bool
+    run_after: bool
+    parse_only: bool
+    dump_ast: bool
+    dump_types: bool
+    dirs: Vector[str]
+    links: Vector[str]
+    run_args: Vector[str]
+}
+func shown_command(argv: []str) -> str {
+    mut s := ""
+    for a in argv {
+        mut plain := a.len > 0
+        for u in a.units() { for x in " \t\"'\\\$`&|;<>()*?!%".units() { if x == u { plain = false } } }
+        s = "$(s)$(if s.len > 0 then " " else "")$(if plain then a else "'$(a)'")"
+    }
+    return s
+}
+for o: Options => {
+    func run(argv: &Vector[str]) -> i32 {
+        a := argv.as_slice()
+        if o.verbose { eprintln("+ ", shown_command(a)) }
+        r := os::run(a, os::Output::inherit) else { eprintln("error: could not start ", a[0], " (install LLVM or pass --llvm <dir>)"); return 127 }
+        return r.code
+    }
+    func tool(name: str) -> str {
+        mut dirs: Vector[str]
+        if o.llvm_dir.len > 0 { dirs.push_back(o.llvm_dir) }
+        if os::os_name() == "Windows" { dirs.push_back("C:\\Program Files\\LLVM\\bin") }
+        for d in dirs { p := os::path_join(d, name); if os::is_file(p) { return p }; if os::is_file("$(p).exe") { return "$(p).exe" } }
+        return name                                            // from PATH
+    }
+    // what a tool prints, none when it failed
+    func output(argv: []str) -> ?str {
+        r := os::run(argv, os::Output::capture) else { return none }
+        return if r.code == 0 then r.out else none
+    }
+}
+
+// A private folder for the intermediate files of one run, removed at its end
+func make_temp(base: str) -> ?str {
+    windows := os::os_name() == "Windows"
+    root := if base.len > 0 then base else if windows then env("TEMP", ".") else env("TMPDIR", "/tmp")
+    for i in 0..32 {
+        mut b: [8]u8
+        os::random_bytes(b) else { return none }
+        mut n: u64 = 0
+        for x in b { n = n << 8 | x as u64 }
+        p := os::path_join(root, "gawinc-$(cut(hex16(n), 4, 16))")
+        if os::file_exists(p) { continue }
+        os::make_dirs(p) else { return none }
+        return p
+    }
+    return none
+}
+func host_target() -> str {
+    a := os::arch_name()
+    return "$(if os::os_name() == "Windows" then "windows" else "linux")-$(if a == "x86_64" then "x64" else if a == "aarch64" then "arm64" else if a == "arm" then "arm32" else "x86")"
+}
+func find_std() -> str {
+    exe := dir_of(to_slash(os::exe_path() else "."))
+    for d in ["$(exe)/../std", "$(exe)/../../std", "$(exe)/std", "std"] { if os::is_dir("$(d)/grt") { return d } }
+    return ""
+}
+
+// ---- one target: from the source to the executable. The path of what was built, none after an error
+func build(o: &Options, t: Target, tmp: str, many: bool) -> ?str {
+    base := stem_of(o.input)
+    mut name := if o.out.len > 0 then o.out else base
+    if many { name = "$(name)-$(t.name)" }
+    if o.run_after && o.out.len == 0 { name = os::path_join(tmp, base) }          // `run` without -o: the executable is temporary too
+    windows := t.os == "Windows"
+    mut exe := "$(name)$(if windows then (if name.to_lower().ends_with(".exe") then "" else ".exe") else if t.os == "None" && o.out.len == 0 then ".elf" else "")"
+    work := os::path_join(tmp, "$(stem_of(name))-$(t.name)")
+    browser := t.os == "Browser"
+    page := browser && name.to_lower().ends_with(".html")
+    if browser { exe = if page then "$(work).wasm" else if name.to_lower().ends_with(".wasm") then name else "$(name).wasm" }
+    target_name := t.name
+    mut c := new_compiler(t, o.std_dir)
+    for d in o.dirs { c.include_dirs.push_back(d) }
+    c.no_checks = o.unchecked
+    c.check_all = o.check_all
+    c.debug = o.debug
+    c.dbg.producer = "gawinc $(VERSION)"
+    c.dbg.optimized = o.opt != "-O0"
+    ir := c.compile_program(o.input, !o.check) else {
+        if !err.silent { render(&err); return none }
+        mut errors := 0
+        mut warnings := 0
+        for d in c.diags { render(&d); if d.silent { continue }; if d.warning { warnings += 1 } else { errors += 1 } }
+        more := if warnings == 0 then "" else " ($(warnings) warning$(if warnings == 1 then "" else "s"))"
+        eprintln("error: could not compile '", o.input, "' for ", target_name, " due to ", errors, if errors == 1 then " error" else " errors", more)
+        return none
+    }
+    if o.verbose { for s in c.skipped_std { eprintln("note: std file skipped (syntax not supported yet): ", s) } }
+    if o.check { for d in c.diags { render(&d) }; eprintln("ok: ", o.input, " (", target_name, ")"); return "" }
+    ll := "$(if o.emit_ir then name else work).ll"
+    os::write_file(ll, ir.bytes()) else { eprintln("error: cannot write ", ll, ": ", err); return none }
+    if o.emit_ir { eprintln("wrote ", ll); for d in c.diags { render(&d) }; return "" }
+    obj := "$(if o.emit_obj then name else work)$(if windows then ".obj" else ".o")"
+    if !compile_ir(o, &c, ll, obj) || !check_symbols(o, &c, obj) { return none }
+    if o.emit_obj { eprintln("wrote ", obj); for d in c.diags { render(&d) }; return "" }
+    linked := if browser then link_wasm(o, obj, exe) && web_files(o, exe, if page then name else "") else if windows then link_windows(o, &c, work, obj, exe) else link_elf(o, &c, work, obj, exe)
+    if !linked { return none }
+    if page { exe = name }
+    if !o.run_after { eprintln("built ", exe, if browser && !page then " and $(script_name(exe))" else "", " (", target_name, ")") }
+    for d in c.diags { render(&d) }                            // the warnings
+    return exe
+}
+func add_all(v: &Vector[str], more: []str) { for x in more { v.push_back(x) } }
+func compile_ir(o: &Options, c: &Compiler, ll: str, obj: str) -> bool {
+    t := &c.tg
+    mut a: Vector[str]
+    add_all(&a, [o.tool("clang"), "--target=$(t.triple)", o.opt, "-ffreestanding", "-fno-builtin", "-ffunction-sections", "-fdata-sections", "-fno-pic", "-fno-pie",
+        "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c", "-x", "ir", ll, "-o", obj, "-Wno-override-module"])
+    if t.arch == "arm" && t.os == "Linux" { add_all(&a, ["-mfpu=vfpv3-d16", "-mfloat-abi=hard"]) }
+    if t.os == "None" && t.arch == "x86_64" { a.push_back("-mno-red-zone") }          // interrupt handlers may run on the same stack
+    if o.code_model.len > 0 { a.push_back("-mcmodel=$(o.code_model)") }
+    if o.run(&a) == 0 { return true }
+    eprintln("error: LLVM failed to compile the generated IR for ", t.name, " (rerun with --save-temps to keep it)")
+    return false
+}
+// freestanding: the object may only refer to symbols that the program declared `extern`
+func check_symbols(o: &Options, c: &Compiler, obj: str) -> bool {
+    mut known: core::map::HashSet[str]
+    for i in c.imports { known.insert("$(i.name)"); known.insert("_$(i.name)@$(i.arg_bytes)"); known.insert("__imp_$(i.name)") }
+    if c.tg.os == "Browser" { known.insert("__stack_pointer") }          // the linker makes it
+    if c.tg.os == "None" { for s in ["__gw_load_start", "__gw_load_end", "__gw_bss_start", "__gw_bss_end", "__gw_kernel_end"] { known.insert(s) } }          // from the linker script
+    nm := o.tool("llvm-nm")
+    for f in o.links {
+        text := o.output([nm, "--defined-only", "--format=just-symbols", f])
+        match text {
+            none then { eprintln("error: cannot read the symbols of ", f); return false }
+            x then { for l in x.split('\n') { known.insert(l.trim()) } }
+        }
+    }
+    text := o.output([nm, "-u", obj])
+    x := text else { eprintln("error: could not run llvm-nm to verify the object file (install LLVM or pass --llvm <dir>)"); return false }
+    mut bad := ""
+    for l0 in x.split('\n') {
+        l := l0.trim()
+        k := l.rfind(" ")
+        s := if k then l.substr(k + 1, l.len as isize) else l
+        if s.len > 0 && !known.contains(s) { bad = "$(bad) $(s)" }
+    }
+    if bad.len == 0 { return true }
+    eprintln("error: freestanding check failed for ", c.tg.name, ": object references symbols that are not defined by the program or its std:", bad)
+    return false
+}
+func link_wasm(o: &Options, obj: str, exe: str) -> bool {
+    mut a: Vector[str]
+    add_all(&a, [o.tool("wasm-ld"), "--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576"])     // a stack that is full traps instead of overwriting globals
+    if !o.debug { a.push_back("--strip-all") }
+    add_all(&a, ["-o", exe, obj])
+    add_all(&a, o.links.as_slice())
+    if o.run(&a) == 0 { return true }
+    eprintln("error: link failed for browser-wasm32")
+    return false
+}
+func script_name(wasm: str) -> str { return "$(wasm.substr(0, wasm.len as isize - 5)).js" }
+// what a browser needs beside the .wasm: a script that loads it, or one page with everything in it
+func web_files(o: &Options, wasm: str, page: str) -> bool {
+    dir := os::path_join(os::path_join(o.std_dir, "grt"), "browser")
+    script := text_of(os::read_file(os::path_join(dir, "gawin.js")) else { eprintln("error: cannot read gawin.js of the standard library: ", err); return false })
+    mut out: Buf
+    mut name := page
+    if page.len == 0 {
+        name = script_name(wasm)
+        out.add(script)
+        out.add("\nexport { gawin };\nexport default gawin;\n")
+    } else {
+        text := text_of(os::read_file(os::path_join(dir, "page.html")) else { eprintln("error: cannot read page.html of the standard library: ", err); return false })
+        bytes := os::read_file(wasm) else { eprintln("error: cannot read ", wasm, ": ", err); return false }
+        mut from: usize = 0
+        for true {                                             // {{title}} {{script}} {{program}}
+            at := text.find_from("{{", from) else { break }
+            end := text.find_from("}}", at) else { break }
+            what := cut(text, at + 2, end)
+            out.add(cut(text, from, at))
+            if what == "title" { title: Text = "$(stem_of(o.input))"; out.add(title.replace("&", "&amp;").replace("<", "&lt;")) }
+            else if what == "script" { out.add(script) }
+            else if what == "program" { add_base64(&out, bytes) }
+            from = end + 2
+        }
+        out.add(cut(text, from, text.len))
+    }
+    os::write_file(name, out.bytes()) else { eprintln("error: cannot write ", name, ": ", err); return false }
+    return true
+}
+func add_base64(out: &Buf, b: []u8) {
+    digits: Text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    mut i: usize = 0
+    for i < b.len {
+        more := b.len - i
+        v := (b[i] as u32) << 16 | (if more > 1 then b[i + 1] as u32 else 0) << 8 | (if more > 2 then b[i + 2] as u32 else 0)
+        out.byte(digits.data[(v >> 18) as usize])
+        out.byte(digits.data[((v >> 12) & 63) as usize])
+        out.byte(if more > 1 then digits.data[((v >> 6) & 63) as usize] else '=')
+        out.byte(if more > 2 then digits.data[(v & 63) as usize] else '=')
+        i += 3
+    }
+}
+func link_elf(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> bool {
+    t := &c.tg
+    m := if t.arch == "x86_64" then "elf_x86_64" else if t.arch == "x86" then "elf_i386" else if t.arch == "aarch64" then "aarch64linux" else "armelf_linux_eabi"
+    mut a: Vector[str]
+    add_all(&a, [o.tool("ld.lld"), "-m", m, "-static", "-nostdlib", "--gc-sections", "-z", "noexecstack"])
+    // debug info of functions that --gc-sections removed: the "dead" address, not 0
+    if o.debug { add_all(&a, ["-z", "dead-reloc-in-nonalloc=.debug_info=$(if t.ptr_bits == 64 then "0xffffffffffffffff" else "0xffffffff")"]) }
+    if t.os == "None" {
+        mut script := o.linker_script
+        if script.len == 0 {                                   // x86-64 at 1 MiB (Multiboot), arm64 at 0x4008_0000 (the RAM of QEMU virt)
+            script = "$(work).ld"
+            text := linker_script(t)
+            os::write_file(script, text.units()) else { eprintln("error: cannot write ", script, ": ", err); return false }
+        }
+        add_all(&a, ["-e", if o.entry.len == 0 then "_start" else o.entry, "-z", "max-page-size=0x1000", "--no-dynamic-linker", "-T", script])
+    }
+    add_all(&a, ["-o", exe, obj])
+    add_all(&a, o.links.as_slice())
+    if o.run(&a) == 0 { return true }
+    eprintln("error: link failed for ", t.name)
+    return false
+}
+func link_windows(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> bool {
+    t := &c.tg
+    x86 := t.arch == "x86"
+    machine := if t.arch == "x86_64" then "x64" else if x86 then "x86" else if t.arch == "aarch64" then "arm64" else "arm"
+    dlltool_machine := if t.arch == "x86_64" then "i386:x86-64" else if x86 then "i386" else machine
+    mut dlls: Vector[Text]
+    for i in c.imports { add_new(&dlls, i.lib) }
+    mut libs: Vector[str]
+    for d in sorted_texts(&dlls) {                             // an import library for every DLL
+        mut text: Text = "LIBRARY $(d).dll\nEXPORTS\n"
+        for i in c.imports { if i.lib == d { text = "$(text)$(i.name)$(if x86 then "@$(i.arg_bytes)" else "")\n" } }
+        def := "$(work).$(d).def"
+        lib := "$(work).$(d).lib"
+        os::write_file(def, text.units()) else { eprintln("error: cannot write ", def, ": ", err); return false }
+        mut a: Vector[str]
+        add_all(&a, [o.tool("llvm-dlltool"), "-m", dlltool_machine, "-d", def, "-l", lib])
+        if x86 { a.push_back("-k") }                           // the DLLs export the names without @<bytes>
+        if o.run(&a) != 0 { eprintln("error: llvm-dlltool failed for ", d, ".dll"); return false }
+        libs.push_back(lib)
+    }
+    mut a: Vector[str]
+    add_all(&a, [o.tool("lld-link"), "/nologo", "/Brepro", "/nodefaultlib", "/subsystem:console", "/entry:__gw_start", "/machine:$(machine)", "/out:$(exe)", obj])
+    if o.debug {                                               // a .pdb next to the .exe, with the Gawin visualizers for Visual Studio and WinDbg
+        add_all(&a, ["/debug", "/pdb:$(exe.substr(0, exe.len as isize - 4)).pdb"])
+        natvis := os::path_join(os::path_join(o.std_dir, "debug"), "gawin.natvis")
+        if os::is_file(natvis) { a.push_back("/natvis:$(natvis)") }
+    }
+    add_all(&a, libs.as_slice())
+    add_all(&a, o.links.as_slice())
+    if o.run(&a) == 0 { return true }
+    eprintln("error: link failed for ", t.name)
+    return false
+}
+
+// syntax only: report the errors, or show the tree
+func parse_only(o: &Options) -> i32 {
+    src := text_of(os::read_file(o.input) else { eprintln("error: ", err); return 1 })
+    lx := lex(src, o.input) else {
+        if o.dump_ast { println("lex@$(pos_line(err.pos)):$(pos_col(err.pos)) $(err.msg)") } else { render(&err) }
+        return 1
+    }
+    mut p := new_parser(lx, o.input, new_ast())
+    u := p.parse_unit()
+    if o.dump_ast { print(dump_ast(&p.ast, &u, p.errors.as_slice()).as_str()) } else { for e in p.errors { render(&e) } }
+    return if p.errors.len() > 0 then 1 else 0
+}
+
+pub func command_line(argv: []str) -> i32 {
+    mut o := Options { opt: "-O2", std_dir: env("GAWIN_STD"), llvm_dir: env("GAWIN_LLVM"), .. }
+    mut opt_given := false
+    mut saw_command := false
+    mut i: usize = 1
+    for i < argv.len {
+        a := argv[i]
+        i += 1
+        if a == "--" { for k in i..argv.len { o.run_args.push_back(argv[k]) }; break }
+        if a == "-o" || a == "--target" || a == "--std" || a == "-I" || a == "--link" || a == "--llvm" || a == "--temp-dir" || a == "--entry" || a == "--linker-script" || a == "--code-model" {
+            if i >= argv.len { eprintln("error: missing value for ", a); return 2 }
+            v := argv[i]
+            i += 1
+            if a == "-o" { o.out = v } else if a == "--target" { o.target = v } else if a == "--std" { o.std_dir = v } else if a == "-I" { o.dirs.push_back(v) }
+            else if a == "--link" { o.links.push_back(v) } else if a == "--llvm" { o.llvm_dir = v } else if a == "--temp-dir" { o.temp_base = v }
+            else if a == "--entry" { o.entry = v } else if a == "--linker-script" { o.linker_script = v } else { o.code_model = v }
+            continue
+        }
+        if a == "--save-temps" { o.save_temps = true }
+        else if a == "--parse-only" { o.parse_only = true }
+        else if a == "--dump-ast" { o.parse_only = true; o.dump_ast = true }
+        else if a == "--dump-types" { o.dump_types = true }
+        else if a == "--check" { o.check = true }
+        else if a == "--check-all" { o.check = true; o.check_all = true }
+        else if a == "--emit-ir" { o.emit_ir = true }
+        else if a == "--emit-obj" { o.emit_obj = true }
+        else if a == "-v" { o.verbose = true }
+        else if a == "--unchecked" { o.unchecked = true }
+        else if a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Oz" { o.opt = a; opt_given = true }
+        else if a == "-g" || a == "--debug" { o.debug = true }
+        else if a == "-h" || a == "--help" { usage(); return 0 }
+        else if a == "--version" { println("gawinc ", VERSION); return 0 }
+        else if a.starts_with("-") { eprintln("error: unknown option ", a); usage(); return 2 }
+        else if o.input.len == 0 && !saw_command && (a == "build" || a == "run" || a == "check" || a == "version") && !os::file_exists(a) {
+            saw_command = true
+            if a == "run" { o.run_after = true } else if a == "check" { o.check = true } else if a == "version" { println("gawinc ", VERSION); return 0 }
+        }
+        else if o.input.len == 0 { o.input = a }
+        else if o.run_after { o.run_args.push_back(a) }
+        else { eprintln("error: more than one input file ('", o.input, "' and '", a, "'); use `import` to pull in other files"); return 2 }
+    }
+    if o.input.len == 0 { usage(); return 2 }
+    if !os::file_exists(o.input) { eprintln("error: input file '", o.input, "' does not exist"); return 2 }
+    if o.parse_only { return parse_only(&o) }
+    if o.debug && !opt_given { o.opt = "-O0" }                 // -g alone: a build you can step through line by line
+    if o.std_dir.len == 0 { o.std_dir = find_std() }
+    if o.std_dir.len == 0 { eprintln("error: cannot locate the Gawin standard library; pass --std <dir> or set GAWIN_STD"); return 2 }
+    host := host_target()
+    if o.target.len == 0 { o.target = host }
+    if o.target == "wasm32" || o.target == "browser" { o.target = "browser-wasm32" }
+    mut chosen: Vector[Target]
+    for t in all_targets() { if o.target == "$(t.name)" || (o.target == "all" && t.os != "None" && t.os != "Browser") { chosen.push_back(t) } }
+    count := chosen.len()
+    if count == 0 {
+        mut names := ""
+        for t in all_targets() { names = "$(names) $(t.name)" }
+        eprintln("error: unknown target '", o.target, "'; valid targets:", names, " all")
+        return 2
+    }
+    if o.dump_types { return dump_types(chosen.as_slice()[0], o.std_dir, &o.dirs, o.input) }
+    if o.run_after && o.target == "browser-wasm32" { eprintln("error: a program for the browser runs in a page: build it with `--target browser-wasm32 -o page.html` and open that file"); return 2 }
+    if o.run_after && o.target != host { eprintln("error: `gawinc run` builds for this machine (", host, "); use `gawinc build --target ...` for other targets"); return 2 }
+    if (o.entry.len > 0 || o.linker_script.len > 0) && count == 1 && chosen.as_slice()[0].os != "None" { eprintln("error: --entry and --linker-script are for the bare-metal targets (none-x64, none-arm64)"); return 2 }
+    mut tmp := ""
+    if !o.check { tmp = make_temp(o.temp_base) else { eprintln("error: could not create a temporary folder for the build", if o.temp_base.len > 0 then " in '$(o.temp_base)'" else ""); return 2 } }
+    mut failures := 0
+    mut last := ""
+    for t in chosen { r := build(&o, t, tmp, count > 1); match r { none then { failures += 1 }
+        x then { last = x } } }
+    mut status: i32 = if failures > 0 then 1 else 0
+    if status == 0 && o.run_after && last.len > 0 {
+        mut a: Vector[str]
+        a.push_back(if last.starts_with("/") || last.contains(":") then last else os::path_join(os::cwd() else ".", last))
+        add_all(&a, o.run_args.as_slice())
+        status = o.run(&a)
+    }
+    if tmp.len > 0 { if o.save_temps { eprintln("note: intermediate files kept in ", tmp) } else { os::remove_all(tmp) else { } } }
+    return status
+}

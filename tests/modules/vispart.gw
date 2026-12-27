@@ -1,0 +1,4 @@
+// second file of module visshapes: its module-private names are visible here
+module visshapes
+
+pub func from_other_file() -> i32 { h := Hidden { v: LIMIT }; return h.v + helper() }

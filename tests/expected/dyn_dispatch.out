@@ -1,0 +1,15 @@
+circle: 3.0
+rect r1: 6.0
+number 7: 7.0
+total: 16.0
+biggest: circle
+5 6 tally 6 (2 steps)
+drops: 1 wrapper 3
+tally 4 (0 steps)
+drops: 2
+maybe: tally 6 (0 steps)
+error: over 5
+-1 11
+tally 8 (0 steps)
+drops: 3
+leaked blocks: 0

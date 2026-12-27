@@ -1,0 +1,22 @@
+// error: 'v' is moved inside a loop, so a later iteration would use a moved value
+struct Tok { id: i32 }
+for static Tok => {
+    func drop(t: Tok) { println("drop $(t.id)") }
+}
+func eat(t: Tok) { println("ate $(t.id)") }
+func f(v: Tok) {
+    mut i := 0
+    for i < 3 {
+        if i == 1 {
+            eat(v)
+            continue
+        }
+        i += 1
+    }
+}
+func g(v: Tok) {
+    for k := 0; k < 3; k += 1 {
+        if k == 2 { eat(v) }
+    }
+}
+func main() { f(Tok { id: 1 }) g(Tok { id: 2 }) }

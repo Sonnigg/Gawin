@@ -1,0 +1,77 @@
+module grt
+//@GRT-GW
+// Threads on Windows: kernel32 only. Waiting for a value uses a small table of locks and condition variables (they need no
+// set-up and nothing to give back), so nothing newer than Windows 7 is needed.
+
+extern "kernel32" stdcall func CreateThread(security: ptr[void], stack: usize, start: stdcall func(ptr[void]) -> u32, arg: ptr[void], flags: u32, id: ptr[u32]) -> ptr[void]
+extern "kernel32" stdcall func WaitForSingleObject(h: ptr[void], ms: u32) -> u32
+extern "kernel32" stdcall func CloseHandle(h: ptr[void]) -> i32
+extern "kernel32" stdcall func TlsAlloc() -> u32
+extern "kernel32" stdcall func TlsSetValue(index: u32, value: ptr[void]) -> i32
+extern "kernel32" stdcall func AcquireSRWLockExclusive(lock: ptr[void]) -> void
+extern "kernel32" stdcall func ReleaseSRWLockExclusive(lock: ptr[void]) -> void
+extern "kernel32" stdcall func SleepConditionVariableSRW(cond: ptr[void], lock: ptr[void], ms: u32, flags: u32) -> i32
+extern "kernel32" stdcall func WakeAllConditionVariable(cond: ptr[void]) -> void
+extern "kernel32" stdcall func GetSystemInfo(info: ptr[void]) -> void
+
+const THREAD_STACK: usize = 2097152
+
+mut tls_index: u32
+
+// reads slot i of this thread from the thread's environment block, as TlsGetValue does. (TlsGetValue also clears
+// GetLastError, and a program may allocate memory before it asks for that.)
+const if __ARCH == "x86_64" {
+    __ABI __LLVM func __gw_slot(i: usize) -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "movq %gs:0x1480(,%rax,8), %rax", "={rax},{rax},~{memory}"(i64 $0)'(i) } }
+}
+const if __ARCH == "x86" {
+    __ABI __LLVM func __gw_slot(i: usize) -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "movl %fs:0xE10(,%eax,4), %eax", "={eax},{eax},~{memory}"(i32 $0)'(i) } }
+}
+const if __ARCH == "aarch64" {
+    __ABI __LLVM func __gw_slot(i: usize) -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "add x9, x18, #1, lsl #12; add x9, x9, #0x480; ldr x9, [x9, x10, lsl #3]", "={x9},{x10},~{memory}"(i64 $0)'(i) } }
+}
+const if __ARCH == "arm" {
+    __ABI __LLVM func __gw_slot(i: usize) -> ptr[ThreadState] { "LLVM" => { r'call ptr asm "mrc p15, 0, r0, c13, c0, 2; add r0, r0, #0xE00; add r0, r0, #0x10; ldr r0, [r0, r1, lsl #2]", "={r0},{r1},~{memory}"(i32 $0)'(i) } }
+}
+
+func sys_threads_begin(main: ptr[ThreadState]) -> bool {
+    tls_index = TlsAlloc()
+    if tls_index >= 64 { return false }                      // the slots of the block itself
+    return TlsSetValue(tls_index, main as ptr[void]) != 0
+}
+func sys_state() -> ptr[ThreadState] { return __gw_slot(tls_index as usize) }
+
+stdcall func thread_entry(p: ptr[void]) -> u32 {
+    TlsSetValue(tls_index, p)
+    thread_body(p as ptr[ThreadState])
+    return 0
+}
+func sys_thread(st: ptr[ThreadState]) -> bool {
+    st.handle = CreateThread(0 as ptr[void], THREAD_STACK, thread_entry, st as ptr[void], 0x10000, 0 as ptr[u32])          // STACK_SIZE_PARAM_IS_A_RESERVATION
+    return st.handle as usize != 0
+}
+func sys_join(st: ptr[ThreadState]) {
+    WaitForSingleObject(st.handle, 0xFFFFFFFF)
+    CloseHandle(st.handle)
+}
+
+struct Parking { lock: ptr[void]  cond: ptr[void] }
+mut parking: [64]Parking
+func parking_at(p: ptr[u32]) -> ptr[Parking] { return &parking[((p as usize) >> 4) * 31 % 64] as ptr[Parking] }
+func sys_wait(p: ptr[u32], v: u32) {
+    k := parking_at(p)
+    AcquireSRWLockExclusive(&k.lock as ptr[void])
+    if __gw_load32(p) == v { SleepConditionVariableSRW(&k.cond as ptr[void], &k.lock as ptr[void], 0xFFFFFFFF, 0) }
+    ReleaseSRWLockExclusive(&k.lock as ptr[void])
+}
+func sys_wake(p: ptr[u32], all: bool) {                      // others may wait at the same place in the table: wake them all, they look again
+    k := parking_at(p)
+    AcquireSRWLockExclusive(&k.lock as ptr[void])
+    ReleaseSRWLockExclusive(&k.lock as ptr[void])
+    WakeAllConditionVariable(&k.cond as ptr[void])
+}
+func sys_cores() -> usize {
+    mut info: [16]u32                                        // SYSTEM_INFO: the number of processors behind 5 (32-bit) or 8 words
+    GetSystemInfo(&info[0] as ptr[void])
+    n := const match __PTR_SIZE { 64 then info[8]  default then info[5] }
+    return if n == 0 then 1 else n as usize
+}

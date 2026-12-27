@@ -1,0 +1,4 @@
+// error: module 'shop' has no function 'with_taxes'
+// help: did you mean 'with_tax'?
+import "../modules/shop"
+func main() { println(shop::with_taxes(1)) }

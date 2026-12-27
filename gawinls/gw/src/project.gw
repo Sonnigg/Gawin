@@ -1,0 +1,206 @@
+// Which standard library to use, and which import folders a file needs: the src folder of its gwpm package and those of
+// the dependencies recorded in gawin.lock.
+module gawinc
+import core::vector
+import "../../../gwpm/gw/src/plconf"
+
+struct Project {
+    dir: Text                   // the package folder, "" when the file is not in a package
+    include_dirs: Vector[Text]
+}
+
+func dir_exists(p: Text) -> bool { return p.len > 0 && os::is_dir("$(p)") }
+func file_there(p: Text) -> bool { return p.len > 0 && os::is_file("$(p)") }
+func is_relative(p: Text) -> bool { return !(p.starts_with("/") || p.starts_with("\\") || (p.len > 1 && p.data[1] == ':')) }
+func gawin_home() -> Text {
+    h := env("GAWIN_HOME")
+    if h.len > 0 { return "$(h)" }
+    return file_in("$(env(if on_windows() then "USERPROFILE" else "HOME"))", ".gawin")
+}
+// the folder name of a cached git checkout, the same as url_key in gwpm
+func checkout_name(url: Text) -> Text {
+    mut o: Buf
+    mut h: u32 = 5381
+    for x in url { o.byte(if is_alnum(x) || x == '.' || x == '-' then x else '_'); h = h *% 33 +% x as u32 }
+    t := o.text()
+    return "$(if t.len > 80 then cut(t, t.len - 80, t.len) else t)-$(cut(hex16(h as u64), 8, 16).to_lower())"
+}
+// the source folder of a package
+func source_dir(pkg: Text) -> Text {
+    file := file_in(pkg, "gawin.pl")
+    mut src: Text = "src"
+    list := plconf::parse("$(read_all(file))", "$(file)") else { return if dir_exists(file_in(pkg, src)) then file_in(pkg, src) else pkg }
+    for st in list {
+        if st.value.kind != plconf::Kind::hash { continue }
+        s := st.value.str_at("src")
+        if s.len > 0 { src = "$(s)" }
+        break
+    }
+    return if dir_exists(file_in(pkg, src)) then file_in(pkg, src) else pkg
+}
+func find_project(file: Text) -> Project {
+    mut pr: Project
+    mut d := folder_of(file)
+    for _up in 0..64 {
+        if d.len == 0 { return pr }
+        if file_there(file_in(d, "gawin.pl")) { pr.dir = d; break }
+        up := folder_of(d)
+        if up == d { return pr }
+        d = up
+    }
+    if pr.dir.len == 0 { return pr }
+    pr.include_dirs.push_back(source_dir(pr.dir))
+    lock := file_in(pr.dir, "gawin.lock")
+    if !file_there(lock) { return pr }
+    list := plconf::parse("$(read_all(lock))", "$(lock)") else { return pr }
+    for st in list {
+        packages := st.value.get("packages") else { continue }
+        for p in packages.list {
+            source: Text = "$(p.str_at("source"))"
+            rev: Text = "$(p.str_at("rev"))"
+            if source.starts_with("path+") {
+                mut f := cut(source, 5, source.len)
+                if is_relative(f) { f = file_in(pr.dir, f) }
+                if dir_exists(f) { pr.include_dirs.push_back(source_dir(full_path(f))) }
+            } else if source.starts_with("git+") && rev.len >= 16 {
+                f := file_in(file_in(file_in(file_in(gawin_home(), "git"), "checkouts"), checkout_name(cut(source, 4, source.len))), cut(rev, 0, 16))
+                if dir_exists(f) { pr.include_dirs.push_back(source_dir(f)) }
+            }
+        }
+    }
+    return pr
+}
+
+// ---- which program a file belongs to. gawinc starts at one file and follows the imports from there, so a file can use what
+// only the start file imports. These are the files where a program may start, the likeliest first; whether `file` is part of it
+// is then up to the compiler (Server.root_of).
+func starts_program(text: Text) -> bool {                      // func main(  at the start of a line
+    mut at: usize = 0
+    for at < text.len {
+        i := cut(text, at, text.len).find("func main(") else { return false }
+        mut b := at + i
+        for b > 0 && text.data[b - 1] != 10 { b -= 1 }
+        if !is_space(text.data[b]) && !cut(text, b, at + i).contains("/") { return true }
+        at = at + i + 10
+    }
+    return false
+}
+func is_space(x: u8) -> bool { return x == ' ' || x == '\t' }
+func package_starts(dir: Text, out: &Vector[Text]) {
+    file := file_in(dir, "gawin.pl")
+    src := source_dir(dir)
+    list := plconf::parse("$(read_all(file))", "$(file)") else { return }
+    mut name: Text = ""
+    for st in list {
+        if st.value.kind != plconf::Kind::hash { continue }
+        m := st.value.str_at("main")
+        n := st.value.str_at("name")
+        if m.len > 0 { out.push_back(file_in(dir, "$(m)")); out.push_back(file_in(src, "$(m)")) }
+        if n.len > 0 { name = "$(n)" }
+    }
+    out.push_back(file_in(src, "main.gw"))
+    out.push_back(file_in(dir, "main.gw"))
+    if name.len > 0 { out.push_back(file_in(src, "$(name).gw")) }          // a library
+}
+func possible_starts(file: Text, folders: &Vector[Text]) -> Vector[Text] {
+    mut out: Vector[Text]
+    pr := find_project(file)
+    if pr.dir.len > 0 { package_starts(pr.dir, &out) }
+    mut top := pr.dir
+    for w in folders { if inside_dir(file, w) && (top.len == 0 || w.len < top.len) { top = w } }
+    mut d := folder_of(file)
+    for _up in 0..64 {
+        if d.len == 0 { break }
+        out.push_back(file_in(d, "main.gw"))
+        out.push_back(file_in(file_in(d, "src"), "main.gw"))
+        up := folder_of(d)
+        if top.len == 0 || !inside_dir(d, top) || d == top || up == d { break }
+        d = up
+    }
+    mut near: Vector[Text]                                     // other programs: in this folder, then anywhere in the package or workspace
+    for e in os::list_dir("$(folder_of(file))") else return out { n: Text = "$(e.name)"; if !e.is_dir && n.ends_with(".gw") { near.push_back(file_in(folder_of(file), n)) } }
+    core::sort::sort(near.as_slice())
+    if pr.dir.len > 0 { files_under(pr.dir, near.len() + 300, &near) }
+    if top.len > 0 { files_under(top, near.len() + 600, &near) }
+    for f in near { out.push_back(f) }
+    return out
+}
+
+// the standard library: the configured folder, $GAWIN_STD, next to gawinls (../std, ../../std, ./std), or in a workspace folder
+func is_std_dir(p: Text) -> bool { return p.len > 0 && dir_exists(file_in(p, "grt")) }
+func find_std_dir(configured: Text, self_dir: Text, workspaces: &Vector[Text]) -> Text {
+    if is_std_dir(configured) { return full_path(configured) }
+    e: Text = "$(env("GAWIN_STD"))"
+    if is_std_dir(e) { return full_path(e) }
+    up := folder_of(self_dir)
+    if is_std_dir(file_in(up, "std")) { return file_in(up, "std") }
+    if is_std_dir(file_in(folder_of(up), "std")) { return file_in(folder_of(up), "std") }
+    if is_std_dir(file_in(self_dir, "std")) { return file_in(self_dir, "std") }
+    for w in workspaces {
+        mut p := w
+        for _i in 0..6 {
+            if p.len == 0 { break }
+            if is_std_dir(file_in(p, "std")) { return file_in(p, "std") }
+            next := folder_of(p)
+            if next == p { break }
+            p = next
+        }
+    }
+    return ""
+}
+// the .gw files below a folder, without build output, version control and dependency folders
+func files_under(dir: Text, limit: usize, out: &Vector[Text]) {
+    entries := os::list_dir("$(dir)") else { return }
+    for e in entries {
+        if out.len() >= limit { return }
+        n: Text = "$(e.name)"
+        if e.is_dir { if n != "target" && n != ".git" && n != "node_modules" && n != ".gawin" { files_under(file_in(dir, n), limit, out) } }
+        else if n.ends_with(".gw") && n.len > 3 { out.push_back(file_in(dir, n)) }
+    }
+}
+
+// ---- the target that a file asks for:  //@win64  on a line of its own (or behind `module`), above the first declaration.
+// Only gawinls reads these; for gawinc they are comments like any other
+struct Mark { name: Text  about: Text }                        // about: a target of gawinc
+func target_marks() -> Vector[Mark] {
+    mut v: Vector[Mark]
+    short: [18]Text = ["win64", "windows-x64", "win32", "windows-x86", "win-arm64", "windows-arm64", "win-arm32", "windows-arm32",
+        "linux64", "linux-x64", "linux32", "linux-x86", "linux-arm64", "linux-arm64", "linux-arm32", "linux-arm32", "wasm32", "browser-wasm32"]
+    for i in 0..9 { v.push_back(Mark { name: short[i * 2], about: short[i * 2 + 1] }) }
+    for t in all_targets() { mut known := false; for m in v { if m.name == t.name { known = true } }; if !known { v.push_back(Mark { name: t.name, about: t.name }) } }
+    return v
+}
+func marked_target(name: Text) -> Text { for m in target_marks() { if m.name == name { return m.about } }; return "" }
+struct Wish { line: i32  col: i32  name: Text  target: Text }  // col: of the `@`; target "": there is none of that name
+// every `@name` of the file that is a target, or looks as if it was meant to be one
+func wishes(text: Text) -> Vector[Wish] {
+    mut v: Vector[Wish]
+    mut n: i32 = -1
+    mut in_block := false
+    mut more := false                                          // module a,
+    for l0 in text.split('\n') {
+        n += 1
+        l := l0.trim()
+        if in_block { if l.contains("*/") { in_block = false }; continue }
+        if l.len == 0 { continue }
+        if l.starts_with("/*") { if !l.contains("*/") { in_block = true }; continue }
+        code := cut(l, 0, l.find("//") else l.len).trim()
+        if code.len > 0 && !more && !code.starts_with("module ") && !(code.starts_with("import ") && !code.contains("\"")) && !code.starts_with("import \"") { break }
+        if code.len > 0 { more = code.ends_with(",") }
+        if code.contains("\"") { continue }                     // import "http://..."
+        at := l0.find("//") else { continue }
+        mut b := at + 2
+        for b < l0.len && (l0.data[b] == ' ' || l0.data[b] == '\t') { b += 1 }
+        if b >= l0.len || l0.data[b] != '@' { continue }
+        mut e := b + 1
+        for e < l0.len && (is_word(l0.data[e]) || l0.data[e] == '-') { e += 1 }
+        name := cut(l0, b + 1, e)
+        if e < l0.len && l0.data[e] != ' ' && l0.data[e] != '\t' && l0.data[e] != '\r' { continue }
+        target := marked_target(name)
+        low := name.to_lower()
+        if target.len == 0 && !(low.starts_with("win") || low.starts_with("linux") || low.starts_with("wasm") || low.starts_with("mac") || low.starts_with("none-") || low.starts_with("browser")) { continue }
+        v.push_back(Wish { line: n, col: b as i32, name: name, target: target })
+    }
+    return v
+}
+func wished_target(text: Text) -> Text { for w in wishes(text) { if w.target.len > 0 { return w.target } }; return "" }

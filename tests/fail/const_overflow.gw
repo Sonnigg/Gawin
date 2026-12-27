@@ -1,0 +1,2 @@
+// error: arithmetic overflow in constant expression
+func main() { x: u8 := 200 + 100; println(x) }

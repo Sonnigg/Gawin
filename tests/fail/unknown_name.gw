@@ -1,0 +1,3 @@
+// error: cannot find 'cuont' in this scope
+// help: did you mean 'count'?
+func main() { count := 1; println(cuont) }

@@ -1,0 +1,13 @@
+platform ok: true
+hello from gawin
+line two
+line three
+bytes: 37
+exists: true / false
+expected error: no such file or directory
+fallback len: 0
+slept ok: true
+(unset)
+cwd ok: true
+dir exists: true
+after rm: false

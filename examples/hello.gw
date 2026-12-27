@@ -6,8 +6,13 @@
  * Program is initialized using the Gawin Runtime (GRT) and the Gawin Standard Library (gstdlib/gstd)
  * Program is linked at compile-time with all built-in libraries (grtio, grtmem, grtstr)
  *
- * This compilation pipeline is deprecated
+ * ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ * This compilation pipeline is deprecated (LINKING MENTIONED EARLIER)
  * Linking will include grtio (grthelpio) and grtstr (grthelpstr), but not grtmem
+ *
+ * ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ * Also deprecated compilation pipeline (LINKING MENTIONED EARLIER)
+ * Linking will include nothing by default, this specific script would include grtio only
  */
 
 func main() {

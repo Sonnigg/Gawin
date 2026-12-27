@@ -1,0 +1,29 @@
+// sorting elements that own memory: through references
+import core::sort
+import core::vector
+struct Team { name: str  people: core::vector::Vector[str] }
+func team(name: str, n: i32) -> Team { mut v: core::vector::Vector[str]; for i in 0..n { v.push_back("$(name)$(i)") }; return Team { name: name, people: v } }
+func smaller(a: &Team, b: &Team) -> bool { return a.people.len() < b.people.len() }
+func shorter(a: str, b: str) -> bool { return a.len < b.len }
+func all() {
+    mut v: core::vector::Vector[Team]
+    v.push_back(team("c", 3))
+    v.push_back(team("a", 1))
+    v.push_back(team("b", 2))
+    v.push_back(team("z", 1))
+    core::sort::sort_with(v.as_slice(), smaller)
+    for t in v { print(t.name, t.people.len(), " ") }
+    println()
+    mut names: core::vector::Vector[str]
+    for t in v { names.push_back("$(t.name)$(t.people.as_slice()[0])") }
+    names.push_back("x")
+    unsafe { core::sort::sort_by(names.as_slice(), shorter) }
+    println(names.as_slice())
+    core::sort::sort(names.as_slice())
+    println(names.as_slice())
+}
+func main() {
+    before := grt::live_allocations()
+    all()
+    println(grt::live_allocations() == before)
+}

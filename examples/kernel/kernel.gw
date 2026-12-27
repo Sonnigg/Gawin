@@ -1,0 +1,47 @@
+//@none-x64
+// A minimal Gawin kernel: boots in QEMU (or GRUB / Limine via Multiboot), talks over the serial port.
+//
+//   gawinc --target none-x64 kernel.gw
+//   qemu-system-x86_64 -kernel kernel.elf -serial stdio -display none
+//
+//   gawinc --target none-arm64 kernel.gw
+//   qemu-system-aarch64 -M virt -cpu cortex-a57 -kernel kernel.elf -serial stdio -display none
+import metal
+
+func banner() {
+    println("Gawin kernel - target $(__TARGET)")
+    unsafe {
+        const if __ARCH == "x86_64" {
+            magic := metal::multiboot_magic()
+            println("booted by a Multiboot loader: $(magic == 0x2BADB002)")
+            println("paging enabled: $((metal::read_cr0() >> 31) & 1 == 1)")
+        }
+        const if __ARCH == "aarch64" {
+            println("exception level: EL$(metal::current_el())")
+        }
+    }
+}
+
+// a tiny command loop on the serial console
+func shell() {
+    for {
+        line := preadln("gawin> ")
+        cmd := line.trim()
+        match cmd {
+            "help" then println("commands: help, mem, halt")
+            "mem" then {
+                mut v := core::vector::Vector[i32]::new() else { println("out of memory: $(err)"); return }
+                for i in 0..1000 { v.push_back(i) }
+                println("allocated a vector of $(v.len()) numbers on the kernel heap")
+            }
+            "halt" then { println("bye"); return }
+            "" then {}
+            default then println("unknown command '$(cmd)' (try help)")
+        }
+    }
+}
+
+func main() {
+    banner()
+    shell()
+}

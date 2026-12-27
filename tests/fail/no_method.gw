@@ -1,0 +1,2 @@
+// error: type 'i32' has no method 'lenght'
+func main() { x := 4; println(x.lenght()) }

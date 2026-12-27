@@ -1,0 +1,11 @@
+i32: false
+str: false
+Person: false
+Plain: false
+ptr[Team]: false
+&Team: false
+Vector[i32]: true
+Team: true
+File: true
+V: true
+HashMap[str, i32]: true

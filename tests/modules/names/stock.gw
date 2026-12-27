@@ -1,0 +1,10 @@
+// loaded first: knows the module only as `store`
+module store
+
+pub struct Shelf { pub places: i32  boxes: i32 }
+pub enum Room { cold, dry }
+pub const ROOMS: i32 = 2
+pub total: i32 := 40
+pub func fill(n: i32) -> Shelf { return Shelf { places: n, boxes: n - 1 } }
+for s: Shelf => { pub func free_places() -> i32 { return s.places - s.boxes } }
+pub for Counted => { func count() -> i32 }

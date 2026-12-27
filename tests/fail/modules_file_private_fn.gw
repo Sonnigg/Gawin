@@ -1,0 +1,4 @@
+// error: function '#note' is private to the file shop.gw
+// help: a `#` name can only be used inside the file that declares it
+import "../modules/shop"
+func main() { println(shop::#note()) }

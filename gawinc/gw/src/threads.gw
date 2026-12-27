@@ -1,0 +1,234 @@
+// Code generation: `atomic` variables, what may be given to another thread, and globals that threads would fight over.
+module gawinc
+import core::vector
+
+struct GlobalUse { by: Text  decl: usize  file: str  pos: u32 }       // the function `by` uses the global `decl`
+struct ThreadRoot { sym: Text  name: Text }                           // a function that was given to thread::start
+
+for *mut c: Compiler => {
+    // ---- atomic: each read, write and `+=` of the variable is one step that no other thread can see half of
+    func check_atomic(t: usize, name: Text, file: str, pos: u32, is_field: bool) {
+        k := c.k(t)
+        bits := c.y(t).bits
+        ok := (k == Kind::int && bits <= 64) || k == Kind::boolean || k == Kind::choice || k == Kind::pointer || k == Kind::function || (k == Kind::float && bits <= 64)
+        if !ok { c.fail_in(file, pos, "'$(name)' cannot be atomic: a '$(c.show(t))' is not read or written in one step", "atomic is for integers, floats, bool, enums and pointers; protect anything else with a thread::Mutex"); return }
+        if is_field && bits == 64 && (k == Kind::int || k == Kind::float) && c.tg.arch == "x86" && c.tg.os == "Linux" {
+            c.fail_in(file, pos, "'$(name)' cannot be atomic: fields of 64 bits are not aligned for that on linux-x86", "use a global variable or 32 bits")
+        }
+    }
+    // LLVM's atomic instructions want whole bytes, and cmpxchg wants integers
+    func atomic_type(t: usize, whole: bool) -> Text {
+        y := c.y(t)
+        if y.kind == Kind::boolean { return "i8" }
+        if y.kind == Kind::float && whole { return "i$(y.bits)" }
+        return c.ll(t)
+    }
+    func to_atomic(v: Val, whole: bool) -> Text {
+        y := c.y(v.t)
+        r := c.new_tmp()
+        if y.kind == Kind::boolean { c.emit("$(r) = zext i1 $(v.v) to i8"); return r }
+        if y.kind == Kind::float && whole { c.emit("$(r) = bitcast $(c.ll(v.t)) $(v.v) to i$(y.bits)"); return r }
+        return v.v
+    }
+    func from_atomic(v: Text, t: usize, whole: bool) -> Val {
+        y := c.y(t)
+        r := c.new_tmp()
+        if y.kind == Kind::boolean { c.emit("$(r) = trunc i8 $(v) to i1"); return val(r, t) }
+        if y.kind == Kind::float && whole { c.emit("$(r) = bitcast i$(y.bits) $(v) to $(c.ll(t))"); return val(r, t) }
+        return val(v, t)
+    }
+    func atomic_load(l: Place) -> Val {
+        r := c.new_tmp()
+        c.emit("$(r) = load atomic $(c.atomic_type(l.t, false)), ptr $(l.addr) seq_cst, align $(c.lay(l.t).size)")
+        return c.from_atomic(r, l.t, false)
+    }
+    func atomic_store(v: Val, l: Place) {
+        x := c.to_atomic(v, false)
+        c.emit("store atomic $(c.atomic_type(l.t, false)) $(x), ptr $(l.addr) seq_cst, align $(c.lay(l.t).size)")
+    }
+    // l op= r
+    func atomic_update(l: Place, op: Text, r: Val, pos: u32) {
+        k := c.k(l.t)
+        name: Text = if op == "+" || op == "+%" then "add" else if op == "-" || op == "-%" then "sub" else if op == "&" then "and" else if op == "|" then "or" else if op == "^" then "xor" else ""
+        if k == Kind::int && name.len > 0 {
+            old := c.new_tmp()
+            v := c.conv(r, l.t, pos)
+            if c.failed { return }
+            c.emit("$(old) = atomicrmw $(name) ptr $(l.addr), $(c.ll(l.t)) $(v.v) seq_cst")
+            if op == "+" || op == "-" { c.binop(op, val(old, l.t), v, pos) }                // panics when it overflowed
+            return
+        }
+        // compute it, and store it if nobody was faster; else again
+        ty := c.atomic_type(l.t, true)
+        seen := c.alloca_(l.t, "seen")
+        c.store(c.atomic_load(l), seen)
+        again := c.new_lbl("cas")
+        done := c.new_lbl("casdone")
+        c.br(again)
+        c.label(again)
+        cur := c.load_at(seen, l.t)
+        v := c.binop(op, cur, r, pos)
+        if c.failed { return }
+        a := c.to_atomic(cur, true)
+        b := c.to_atomic(v, true)
+        x := c.new_tmp()
+        was := c.new_tmp()
+        ok := c.new_tmp()
+        c.emit("$(x) = cmpxchg ptr $(l.addr), $(ty) $(a), $(ty) $(b) seq_cst seq_cst")
+        c.emit("$(was) = extractvalue { $(ty), i1 } $(x), 0")
+        c.emit("$(ok) = extractvalue { $(ty), i1 } $(x), 1")
+        c.store(c.from_atomic(was, l.t, true), seen)
+        c.br_if(ok, done, again)
+        c.label(done)
+    }
+    // n.fetch_add(1), n.swap(x), n.compare_swap(old, new)
+    func atomic_method(l: Place, name: Text, args: &Vector[usize], pos: u32) -> ?Val {
+        want: usize = if name == "compare_swap" then 2 else if name == "swap" || name == "fetch_add" then 1 else 0
+        if want == 0 { return none }
+        if !l.is_mut && !l.by_ref { return c.bad_val(pos, "'$(name)' changes the variable, which is not `mut`") }
+        if args.len() != want { return c.bad_val(pos, "$(name)() takes $(if want == 1 then "one argument" else "two arguments: the value it should have, and the new one")") }
+        a := c.expr_as(args.as_slice()[0], l.t, pos)
+        if c.failed { return a }
+        r := c.new_tmp()
+        if name == "fetch_add" {
+            if c.k(l.t) != Kind::int { return c.bad_val(pos, "fetch_add() needs an integer, this is '$(c.show(l.t))'") }
+            c.emit("$(r) = atomicrmw add ptr $(l.addr), $(c.ll(l.t)) $(a.v) seq_cst")
+            c.binop("+", val(r, l.t), a, pos)
+            return val(r, l.t)
+        }
+        ty := c.atomic_type(l.t, true)
+        x := c.to_atomic(a, true)
+        if name == "swap" {
+            c.emit("$(r) = atomicrmw xchg ptr $(l.addr), $(ty) $(x) seq_cst")
+            return c.from_atomic(r, l.t, true)
+        }
+        b := c.expr_as(args.as_slice()[1], l.t, pos)
+        if c.failed { return b }
+        y := c.to_atomic(b, true)
+        c.emit("$(r) = cmpxchg ptr $(l.addr), $(ty) $(x), $(ty) $(y) seq_cst seq_cst")
+        ok := c.new_tmp()
+        c.emit("$(ok) = extractvalue { $(ty), i1 } $(r), 1")
+        return val(ok, c.t_bool)
+    }
+
+    // ---- __SENDABLE(T): can a value go to another thread? Not when it looks into memory that this thread owns
+    func sendable(t: usize) -> bool { mut seen: Vector[usize]; return c.sendable_in(t, &seen) }
+    func sendable_in(t: usize, seen: &Vector[usize]) -> bool {
+        for x in seen { if x == t { return true } }
+        seen.push_back(t)
+        y := c.y(t)
+        if y.kind == Kind::reference || y.kind == Kind::slice || y.kind == Kind::pointer || y.kind == Kind::dynamic { return false }
+        if y.kind == Kind::opt || y.kind == Kind::array { return c.sendable_in(y.elem, seen) }
+        if y.kind == Kind::union_of { c.ensure_var(t); for x in c.vi(t).cases { for p in x.payload { if !c.sendable_in(p, seen) { return false } } }; return true }
+        if y.kind == Kind::record {
+            c.ll(t)
+            si := c.si(t)
+            for a in si.subst.tys { if !c.sendable_in(a, seen) { return false } }            // Vector[&T]
+            if c.drop_for(t) != 0 { return true }                 // it owns what its pointers point at
+            for f in si.fields { if !c.sendable_in(f.ty, seen) { return false } }
+        }
+        return true
+    }
+
+    // ---- __OWN(x): every str in x that only looks at text of somebody else gets a copy of its own
+    func has_texts(t: usize, seen: &Vector[usize]) -> bool {
+        for x in seen { if x == t { return false } }
+        seen.push_back(t)
+        y := c.y(t)
+        if y.kind == Kind::text { return true }
+        if y.kind == Kind::opt || y.kind == Kind::array { return c.has_texts(y.elem, seen) }
+        if y.kind == Kind::union_of { c.ensure_var(t); for x in c.vi(t).cases { for p in x.payload { if c.has_texts(p, seen) { return true } } } }
+        if y.kind == Kind::record && c.drop_for(t) == 0 { c.ll(t); for f in c.si(t).fields { if c.has_texts(f.ty, seen) { return true } } }
+        return false
+    }
+    func own_texts(t: usize, addr: Text) {
+        mut seen: Vector[usize]
+        if c.failed || !c.has_texts(t, &seen) { return }
+        y := c.y(t)
+        if y.kind == Kind::text { c.call_rt("str_own", [val(addr, c.ptr_to(c.t_void)), c.mk_int(c.y(y.elem).bits as i64 / 8, c.t_usize)], 0) }
+        else if y.kind == Kind::record { for i, f in c.si(t).fields { c.own_texts(f.ty, c.field_ptr(t, addr, i)) } }
+        else if y.kind == Kind::array { for i in 0..y.n { c.own_texts(y.elem, c.gep2(t, addr, i as usize)) } }
+        else if y.kind == Kind::opt {
+            yes := c.new_lbl("oopt")
+            no := c.new_lbl("onopt")
+            c.br_if(c.opt_has(c.load_at(addr, t)), yes, no)
+            c.label(yes)
+            c.own_texts(y.elem, c.gep2(t, addr, 1))
+            c.br(no)
+            c.label(no)
+        }
+        else if y.kind == Kind::union_of {
+            tag := c.tag_of(c.load_at(addr, t))
+            pp := c.payload_ptr(t, addr)
+            for i, x in c.vi(t).cases {
+                if x.payload.len() == 0 { continue }
+                yes := c.new_lbl("ovc")
+                no := c.new_lbl("ovn")
+                is := c.tag_is(tag, i)
+                c.br_if(is, yes, no)
+                c.label(yes)
+                for k, p in x.payload { c.own_texts(p, c.payload_addr(t, i, pp, k)) }
+                c.br(no)
+                c.label(no)
+            }
+        }
+    }
+    func own_call(i: usize) -> Val {
+        e := c.e(i)
+        if e.args.len() != 1 { return c.bad_val(e.pos, "__OWN takes one variable") }
+        l := c.place(e.args.as_slice()[0])
+        if c.failed { return val("undef", c.t_never) }
+        c.own_texts(l.t, l.addr)
+        return val("", c.t_void)
+    }
+
+    // ---- globals and threads. Which function asks for which one is noted while they are compiled; at the end, no function
+    // that a thread can reach may use a global that changes, unless that is atomic, a Mutex or Channel, or in unsafe code
+    func note_call(to: Text) { if c.cur_sym.len > 0 && c.aside == 0 && !c.trying { add_name(&c.calls_of, c.cur_sym, to) } }
+    func note_global(id: usize, pos: u32) {
+        if c.cur == 0 || c.trying || c.cur_sym.len == 0 { return }
+        d := c.ast.consts.at(id)
+        if !d.is_mut || d.is_atomic || c.is_std(d.file) || c.marked_unsafe() { return }
+        c.global_uses.push_back(GlobalUse { by: c.cur_sym, decl: id, file: c.cur_file, pos: pos })
+    }
+    func note_thread(id: usize, args: &Vector[usize]) {
+        f := c.ast.fun(id)
+        if f.name != "start" || f.module_name != "thread" || !c.is_std(f.file) || args.len() == 0 || c.cur == 0 || c.trying { return }
+        e := c.e(args.as_slice()[0])
+        if e.kind != ExprKind::ident || c.find_local(e.s) != 0 { return }
+        path: Text = if e.path.len() >= 2 then join_path(&e.path) else e.s
+        w := c.lookup_func(path)
+        if w != 0 && c.ast.fun(w).generics.len() == 0 { c.thread_roots.push_back(ThreadRoot { sym: c.symbol_for(w, &Subst { .. }, 0), name: path }) }
+    }
+    func is_shared_type(t: usize) -> bool {                        // made for several threads
+        if c.k(t) != Kind::record { return false }
+        d := c.ast.structs.at(c.si(t).decl)
+        return d.module_name == "thread" && c.is_std(d.file)
+    }
+    func check_thread_globals() {
+        if c.thread_roots.len() == 0 || c.global_uses.len() == 0 { return }
+        mut told: core::map::HashSet[usize]
+        for root in c.thread_roots {
+            mut reached: core::map::HashSet[Text]
+            mut todo: Vector[Text]
+            reached.insert(root.sym)
+            todo.push_back(root.sym)
+            mut at: usize = 0
+            for at < todo.len() {
+                x := todo.as_slice()[at]
+                at += 1
+                next := c.calls_of.get(x) else { continue }
+                for n in next { if reached.insert(n) { todo.push_back(n) } }
+            }
+            for u in c.global_uses {
+                if !reached.contains(u.by) || told.contains(u.decl) { continue }
+                d := c.ast.consts.at(u.decl)
+                k := c.global_places.get(c.const_key(u.decl)) else { continue }
+                if c.is_shared_type(k.t) { continue }
+                told.insert(u.decl)
+                c.diags.push_back(diag(u.file, u.pos, "the global '$(d.name)' can change while the thread '$(root.name)' uses it",
+                    "make it `atomic`, put it into a thread::Mutex, or give the thread what it needs as its argument"))
+            }
+        }
+    }
+}

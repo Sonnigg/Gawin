@@ -1,0 +1,245 @@
+// Text helpers of the language server: file URIs, lines, the columns that editors count, what is code and what is a comment
+// or a string, and names.
+module gawinc
+import core::vector
+
+// ---- files: one spelling per file, used as its name everywhere in the server
+struct Paths { known: core::map::HashMap[Text, Text] }
+func on_windows() -> bool { return os::os_name() == "Windows" }
+func full_path(p: Text) -> Text {
+    if p.len == 0 { return p }
+    win := on_windows()
+    mut s := if win then p.replace("\\", "/") else p
+    drive := s.len > 1 && s.data[1] == ':'
+    if !s.starts_with("/") && !drive { here: Text = "$(os::cwd() else "")"; s = "$(if win then here.replace("\\", "/") else here)/$(s)" }
+    unc := win && s.starts_with("//")
+    mut parts: Vector[Text]
+    for x in s.split('/') {
+        if x.len == 0 || x == "." { continue }
+        if x == ".." { mut less: Vector[Text]; for i in 0..(if parts.len() > 0 then parts.len() - 1 else 0) { less.push_back(parts.as_slice()[i]) }; parts = less; continue }
+        parts.push_back(x)
+    }
+    mut o: Buf
+    if unc { o.add("\\\\") }
+    for i, x in parts {
+        if win {
+            if i > 0 { o.byte('\\') }
+            if i == 0 && x.len == 2 && x.data[1] == ':' { o.add(x.to_upper()) } else { o.add(x) }
+        } else { o.byte('/'); o.add(x) }
+    }
+    if parts.len() == 1 && win && !unc { o.byte('\\') }
+    return if o.len == 0 then "/" else o.text()
+}
+for *mut p: Paths => {
+    func of(path: Text) -> Text {
+        f := full_path(path)
+        if !on_windows() { return f }
+        key := f.to_lower()                                    // Windows does not tell cases apart: the first spelling is used
+        k := p.known.get(key)
+        if k { return *k }
+        p.known.insert(key, f)
+        return f
+    }
+}
+
+func is_alnum(x: u8) -> bool { return is_digit(x) || (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') }
+func uri_to_path(uri: Text) -> Text {
+    if !uri.starts_with("file://") { return uri }
+    mut u := cut(uri, 7, uri.len)
+    mut host: Text = ""
+    if u.len > 0 && u.data[0] != '/' { sl := u.find("/") else u.len; host = cut(u, 0, sl); u = cut(u, sl, u.len) }
+    mut o: Buf
+    mut i: usize = 0
+    for i < u.len {
+        if u.data[i] == '%' && i + 2 < u.len && hex_value(u.data[i + 1]) >= 0 && hex_value(u.data[i + 2]) >= 0 {
+            o.byte((hex_value(u.data[i + 1]) * 16 + hex_value(u.data[i + 2])) as u8)
+            i += 3
+        } else { o.byte(u.data[i]); i += 1 }
+    }
+    mut p := o.text()
+    if on_windows() {
+        if p.len >= 3 && p.data[0] == '/' && is_alnum(p.data[1]) && p.data[2] == ':' { p = cut(p, 1, p.len) }          // /d:/x -> d:/x
+        if host.len > 0 { p = "//$(host)$(p)" }
+        return p.replace("/", "\\")
+    }
+    return if host.len > 0 && host != "localhost" then "//$(host)$(p)" else p
+}
+func path_to_uri(path: Text) -> Text {
+    mut p := path.replace("\\", "/")
+    mut o: Buf
+    o.add(if p.starts_with("//") then "file:" else "file://")
+    if p.len >= 2 && p.data[1] == ':' { p = "/$(cut(p, 0, 1).to_lower())$(cut(p, 1, p.len))" }          // like VS Code: file:///d%3A/x
+    digits: Text := "0123456789ABCDEF"
+    for x in p {
+        if is_alnum(x) || x == '/' || x == '-' || x == '_' || x == '.' || x == '~' { o.byte(x) }
+        else { o.byte('%'); o.byte(digits.data[(x >> 4) as usize]); o.byte(digits.data[(x & 15) as usize]) }
+    }
+    return o.text()
+}
+func base_of(p: Text) -> Text {
+    mut i := p.len
+    for i > 0 { if p.data[i - 1] == '/' || p.data[i - 1] == '\\' { break }; i -= 1 }
+    return cut(p, i, p.len)
+}
+func folder_of(p: Text) -> Text { b := base_of(p); return if b.len >= p.len then "" else if p.len - b.len == 1 then cut(p, 0, 1) else cut(p, 0, p.len - b.len - 1) }
+func name_only(p: Text) -> Text { b := base_of(p); d := b.rfind(".") else { return b }; return cut(b, 0, d) }
+func file_in(a: Text, b: Text) -> Text { return "$(a)$(if on_windows() then "\\" else "/")$(b)" }
+func read_all(p: Text) -> Text {
+    bytes := os::read_file("$(p)") else { return "" }
+    t := text_of(bytes)
+    if bytes.len > 0 { unsafe { free(bytes.ptr as ptr[void]) } }
+    return t
+}
+
+// ---- lines and columns (both from 0; columns in bytes unless said otherwise)
+struct Lines {
+    s: Text
+    starts: Vector[usize]
+}
+struct Spot { line: i32  col: i32 }
+struct Span { b: usize  e: usize }
+func lines_of(s: Text) -> Lines {
+    mut l := Lines { s: s, .. }
+    l.starts.push_back(0)
+    for i, x in s.data { if x == 10 { l.starts.push_back(i + 1) } }
+    return l
+}
+for l: Lines => {
+    func count() -> usize { return l.starts.len() }
+    func line(n: i32) -> Text {
+        if n < 0 || n as usize >= l.count() { return "" }
+        k := n as usize
+        b := l.starts.as_slice()[k]
+        mut e := if k + 1 < l.count() then l.starts.as_slice()[k + 1] - 1 else l.s.len
+        if e > b && l.s.data[e - 1] == 13 { e -= 1 }
+        return cut(l.s, b, e)
+    }
+    func offset(n: i32, col: i32) -> usize {
+        k := larger(n as i64, 0) as usize
+        return if k < l.count() then l.starts.as_slice()[k] + larger(col as i64, 0) as usize else l.starts.as_slice()[l.count() - 1]
+    }
+    func spot(at: usize) -> Spot {
+        xs := l.starts.as_slice()
+        mut a: usize = 0
+        mut b := xs.len
+        for b - a > 1 { m := (a + b) / 2; if xs[m] <= at { a = m } else { b = m } }
+        return Spot { line: a as i32, col: (at - xs[a]) as i32 }
+    }
+}
+
+mut utf8_columns := false                                      // editors count UTF-16 units unless they accepted UTF-8
+
+func utf8_len(x: u8) -> usize { return if x < 0x80 then 1 else if x >> 5 == 6 then 2 else if x >> 4 == 14 then 3 else if x >> 3 == 30 then 4 else 1 }
+func client_col(line: Text, col: i32) -> i32 {
+    if utf8_columns { return col }
+    mut u: i32 = 0
+    mut i: usize = 0
+    for i < line.len && (i as i32) < col { n := utf8_len(line.data[i]); u += if n == 4 then 2 else 1; i += n }
+    return u
+}
+func byte_col(line: Text, col0: i32) -> i32 {
+    col := if col0 < 0 then 0 else col0
+    if utf8_columns { return if (line.len as i32) < col then line.len as i32 else col }
+    mut u: i32 = 0
+    mut i: usize = 0
+    for i < line.len && u < col { n := utf8_len(line.data[i]); u += if n == 4 then 2 else 1; i += n }
+    return if i > line.len then line.len as i32 else i as i32
+}
+
+// ---- what each byte belongs to, by the rules of the lexer. Code inside "$( ... )" of a string counts as string
+const CODE: u8 = 0
+const COMMENT: u8 = 1
+const STRING: u8 = 2
+const CHARACTER: u8 = 3
+
+func classify(s: Text) -> Vector[u8] {
+    n := s.len
+    d := s.data
+    mut c := Vector[u8]::new(n + 1) else { panic("out of memory") }
+    mut i: usize = 0
+    for i < n {
+        x := d[i]
+        from := i
+        mut kind := CODE
+        next: u8 = if i + 1 < n then d[i + 1] else 0
+        if x == '/' && next == '/' { kind = COMMENT; for i < n && d[i] != 10 { i += 1 } }
+        else if x == '/' && next == '*' {
+            kind = COMMENT
+            i += 2
+            for i + 1 < n && !(d[i] == '*' && d[i + 1] == '/') { i += 1 }
+            i = if i + 2 < n then i + 2 else n
+        }
+        else if x == 'r' && (next == '"' || next == '\'') && (i == 0 || !is_word(d[i - 1])) {
+            kind = STRING
+            i += 2
+            for i < n && d[i] != next { i += 1 }
+            i = if i + 1 < n then i + 1 else n
+        }
+        else if (is_alnum(x) && !is_digit(x)) || x == '_' || x == '#' { i += 1; for i < n && is_word(d[i]) { i += 1 } }
+        else if x == '"' {
+            kind = STRING
+            i += 1
+            mut depth := 0
+            for i < n {
+                if d[i] == '\\' && i + 1 < n { i += 2; continue }
+                if d[i] == '$' && i + 1 < n && d[i + 1] == '(' { depth += 1; i += 2; continue }
+                if depth > 0 && d[i] == '(' { depth += 1; i += 1; continue }
+                if depth > 0 && d[i] == ')' { depth -= 1; i += 1; continue }
+                if depth == 0 && d[i] == '"' { break }
+                i += 1
+            }
+            i = if i + 1 < n then i + 1 else n
+        }
+        else if x == '\'' {
+            kind = CHARACTER
+            i += 1
+            for i < n && d[i] != '\'' && d[i] != 10 { if d[i] == '\\' && i + 1 < n { i += 1 }; i += 1 }
+            i = if i + 1 < n then i + 1 else n
+        }
+        else { i += 1 }
+        for _k in from..i { c.push_back(kind) }
+    }
+    return c
+}
+
+// ---- names
+func is_word(x: u8) -> bool { return is_alnum(x) || x == '_' }
+func starts_name(x: u8) -> bool { return is_word(x) && !is_digit(x) || x == '#' }
+// the name that contains or ends at `at` (b == e: there is none)
+func word_at(s: Text, at: i32) -> Span {
+    off := if at < 0 then 0 as usize else if at as usize > s.len then s.len else at as usize
+    mut b := off
+    mut e := off
+    for b > 0 && is_word(s.data[b - 1]) { b -= 1 }
+    if b > 0 && s.data[b - 1] == '#' { b -= 1 }
+    for e < s.len && is_word(s.data[e]) { e += 1 }
+    for b < e && !starts_name(s.data[b]) { b += 1 }
+    return Span { b: b, e: e }
+}
+func word_from(line: Text, name: Text, from: usize) -> ?usize {
+    mut p := from
+    for true {
+        k := line.find_from(name, p) else { return none }
+        left := k == 0 || !(is_word(line.data[k - 1]) || line.data[k - 1] == '#')
+        right := k + name.len >= line.len || !is_word(line.data[k + name.len])
+        if left && right { return k }
+        p = k + 1
+    }
+    return none
+}
+// where `name` stands as a whole word: the first one at or after `from`, else the first one
+func find_word(line: Text, name: Text, from: i32) -> ?usize {
+    if name.len == 0 { return none }
+    at := if from < 0 then 0 as usize else if from as usize > line.len then line.len else from as usize
+    r := word_from(line, name, at)
+    if r { return r }
+    return word_from(line, name, 0)
+}
+// does every character of q appear in s, in order?
+func fuzzy(q0: Text, s0: Text) -> bool {
+    q := q0.to_lower()
+    s := s0.to_lower()
+    mut j: usize = 0
+    for x in s { if j < q.len && x == q.data[j] { j += 1 } }
+    return j == q.len
+}

@@ -64,7 +64,6 @@ $Global:ReportCard = [ordered]@{
 
 # Build Metrics
 $Global:BuildStats = @{
-    HelperCount     = 0
     BootstrapStatus = "Skipped"
     RuntimeCount    = 0
     SelfHostStatus  = "Skipped (0 modules)"
@@ -165,7 +164,7 @@ function Invoke-SafeDownload {
         Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
     }
     catch {
-        Write-Log ERROR "Download failed. Check your internet connection: $($_.Exception.Message)"
+        Write-Log WARN "Download failed: $($_.Exception.Message)"
         throw $_
     }
 }
@@ -209,6 +208,22 @@ function Get-GLangVersion {
     }
 }
 
+# The target of this computer, as gawinc calls it. The registry knows the real processor, also when this PowerShell is a
+# 32-bit one or runs emulated (x64 on ARM); the environment variable only knows the PowerShell.
+function Get-GawinTarget {
+    $arch = $null
+    try { $arch = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" -ErrorAction Stop).PROCESSOR_ARCHITECTURE } catch {}
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    switch ($arch) {
+        "AMD64" { return "windows-x64" }
+        "x86"   { return "windows-x86" }
+        "ARM64" { return "windows-arm64" }
+        "ARM"   { return "windows-arm32" }
+    }
+    throw "Gawin does not know this processor architecture: '$arch'"
+}
+
 function Get-LatestLLVMVersion {
     try {
         Write-Log INFO "Checking GitHub for the latest stable LLVM version..."
@@ -229,7 +244,7 @@ function Invoke-Doctor {
     Write-Log INFO "--- RUNNING HEALTH AUDIT ---"
     
     Write-Log INFO "Windows Version : $((Get-CimInstance Win32_OperatingSystem).Caption)"
-    Write-Log INFO "Architecture    : $env:PROCESSOR_ARCHITECTURE"
+    Write-Log INFO "Architecture    : $env:PROCESSOR_ARCHITECTURE (Gawin target: $(Get-GawinTarget))"
     Write-Log INFO "Target Mode     : $(if ([IntPtr]::Size -eq 8) { '64-bit' } else { '32-bit' })"
     Write-Log INFO "PowerShell Ver  : $($PSVersionTable.PSVersion)"
 
@@ -452,15 +467,24 @@ function Install-LLVM {
         Write-Log WARN "Winget install failed or timed out. Falling back to direct download..."
     }
 
-    $file = "LLVM-$version-win64.exe"
-    $url  = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/$file"
-    $tmp  = Join-Path $env:TEMP $file
+    # What LLVM offers to download: an .msi for the newer versions, an .exe for the older ones. 32-bit x86 only has the older ones
+    $kind = switch (Get-GawinTarget) { "windows-x64" { "win64" } "windows-x86" { "win32" } "windows-arm64" { "woa64" } default { "" } }
+    if (-not $kind) { throw "LLVM has no download for this system. gawinc needs clang, lld-link and llvm-dlltool: put them into a folder and set GAWIN_LLVM to it." }
+    $offers = @()
+    if ($kind -ne "win32") { $offers += "$version/LLVM-$version-$kind.msi"; $offers += "$version/LLVM-$version-$kind.exe" }
+    $offers += "$FallbackLLVM/LLVM-$FallbackLLVM-$kind.exe"
+    $tmp = $null
+    foreach ($offer in $offers) {
+        $to = Join-Path $env:TEMP ($offer -split '/')[1]
+        try { Invoke-SafeDownload "https://github.com/llvm/llvm-project/releases/download/llvmorg-$offer" $to; $tmp = $to; break }
+        catch { Write-Log INFO "There is no $offer, trying the next one..." }
+    }
+    if (-not $tmp) { throw "LLVM could not be downloaded. Check your internet connection." }
 
-    Invoke-SafeDownload $url $tmp
     Write-Log INFO "Running the LLVM installer silently..."
-    $p = Start-Process $tmp -ArgumentList "/S" -Wait -PassThru
+    $p = if ($tmp.EndsWith(".msi")) { Start-Process msiexec.exe -ArgumentList "/i `"$tmp`" /qn /norestart" -Wait -PassThru } else { Start-Process $tmp -ArgumentList "/S" -Wait -PassThru }
 
-    if ($p.ExitCode -ne 0) {
+    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {          # 3010: installed, wants a restart
         throw "The LLVM installer failed with exit code: $($p.ExitCode)"
     }
 
@@ -482,10 +506,10 @@ function Invoke-AdvancedCompilationPipeline {
     $binDir = Join-Path $root "bin"
     $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
-    $clangxx = Get-Command clang++ -ErrorAction SilentlyContinue
-    if (-not $clangxx) {
-        Write-Log ERROR "Clang++ is missing. Cannot build the pipeline."
-        $Global:ReportCard["Compiler Engine"] = "Failed (Missing Clang++)"
+    $clang = Get-Command clang -ErrorAction SilentlyContinue
+    if (-not $clang) {
+        Write-Log ERROR "Clang is missing. Cannot build the pipeline."
+        $Global:ReportCard["Compiler Engine"] = "Failed (Missing Clang)"
         return
     }
 
@@ -494,114 +518,86 @@ function Invoke-AdvancedCompilationPipeline {
         New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     }
 
-    # --- PHASE 1: Build source files in root/src_exec/*.cpp ---
-    Write-Log INFO "Phase 1: Building utility source files..."
+    # --- PHASE 1: Build the Gawin compiler (gawinc), package manager (gwpm), language server (gawinls) and timer into bin/ ---
+    # All of them are written in Gawin. boot\bin has a ready-made gawinc for every system: it builds recompile\recompile.gw, and that
+    # builds the tools into bin\ (gawinc three times, until it reproduces itself).
+    Write-Log INFO "Phase 1: Building the compiler (gawinc.exe), package manager (gwpm.exe), language server (gawinls.exe) and timer.exe..."
     $phaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $srcExecDir = Join-Path $root "src_exec"
-    
-    if (Test-Path $srcExecDir) {
-        $cppFiles = Get-ChildItem (Join-Path $srcExecDir "*.cpp") -ErrorAction SilentlyContinue
-        foreach ($file in $cppFiles) {
-            Write-ProgressInline "Phase 1 -> Building helper component: $($file.Name)"
-            $outExe = Join-Path $binDir ($file.BaseName + ".exe")
-            & clang++ "-std=c++17" "-O3" $file.FullName "-o" $outExe 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                $Global:BuildStats.HelperCount++
-                $Global:BuildStats.RuntimeCount++
-            } else {
-                Write-Host ""
-                Write-Log ERROR "Phase 1 compilation failed on file: $($file.Name)"
-                throw "Phase 1 build error encountered."
-            }
+    $target = Get-GawinTarget
+    $bootGawinc = Join-Path $root "boot\bin\gawinc-$target.exe"
+    Write-Log INFO "This system is ${target}: starting with boot\bin\gawinc-$target.exe"
+    $recompileExe = Join-Path $binDir "recompile.exe"
+    if (-not (Test-Path $bootGawinc)) { throw "Phase 1: $bootGawinc is missing. It belongs to the repository: get it back with git, or from another copy of Gawin." }
+    $oldPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"      # output on stderr is not a failure: the exit code decides
+    try {
+        $out = @(& $bootGawinc build -O2 --std (Join-Path $root "std") -o $recompileExe (Join-Path $root "recompile\recompile.gw") 2>&1)
+        $code = $LASTEXITCODE
+        if ($code -eq 0) {
+            & $recompileExe --setup | ForEach-Object { Write-Host "    $_" }
+            $code = $LASTEXITCODE
+        } else {
+            $out | Select-Object -First 20 | ForEach-Object { $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }; Write-Host "    $line" }
         }
-        $phaseTimer.Stop()
-        $Timestamp = Get-Date -Format "HH:mm:ss"
-        Write-Host "`r[$Timestamp] [success] PHASE 1 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
+    } finally {
+        $ErrorActionPreference = $oldPref
+    }
+    if ($code -ne 0) { throw "Phase 1 failed: see the messages above." }
+    $Global:BuildStats.BootstrapStatus = "Success"
+    $Global:BuildStats.RuntimeCount += 4
+    $phaseTimer.Stop()
+    $Timestamp = Get-Date -Format "HH:mm:ss"
+    Write-Host "`r[$Timestamp] [success] PHASE 1 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
+
+    # --- Win32 bindings: unpack tools\win32-bindings.zip (made by tools\gen_win32.py from win32metadata) into std\oses\windows\win32 ---
+    $bindZip = Join-Path $root "tools\win32-bindings.zip"
+    $bindDir = Join-Path $root "std\oses\windows\win32"
+    if (Test-Path $bindZip) {
+        $stamp = Join-Path $bindDir ".zip-stamp"
+        $zipTime = (Get-Item $bindZip).LastWriteTimeUtc.Ticks.ToString()
+        $current = (Test-Path (Join-Path $bindDir "win32.gw")) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq $zipTime)
+        if (-not $current) {
+            Write-ProgressInline "Unpacking the Win32 bindings (304 modules) into std\oses\windows\win32"
+            Expand-Archive -Path $bindZip -DestinationPath (Join-Path $root "std\oses\windows") -Force
+            Set-Content -Path $stamp -Value $zipTime
+            Write-Host ""
+            Write-Log OK "Win32 bindings ready (import win32::ui::windows_and_messaging, win32::system::com, ...)"
+        } else {
+            Write-Log INFO "Win32 bindings are up to date."
+        }
     } else {
-        $phaseTimer.Stop()
-        Write-Log WARN "Source directory missing ($srcExecDir). Skipping Step..."
+        Write-Log WARN "tools\win32-bindings.zip is missing: run 'python tools\gen_win32.py' to generate the Win32 bindings."
     }
 
-    # --- PHASE 2: Build bootstrap compiler root/bootstrap_cpp_gawin/*.cpp ---
-    Write-Log INFO "Phase 2: Building bootstrap compiler (ggc.exe)..."
+    # --- PHASE 2: Verify the new compiler: build and run examples/hello.gw (in TEMP, nothing is left behind) ---
+    Write-Log INFO "Phase 2: Verifying the compiler (gawinc run examples\hello.gw)..."
     $phaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $bootstrapDir = Join-Path $root "bootstrap_cpp_gawin"
-    $ggcPath = Join-Path $binDir "ggc.exe"
-    
-    if (Test-Path $bootstrapDir) {
-        $bootCppFiles = Get-ChildItem (Join-Path $bootstrapDir "*.cpp") -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-        if ($bootCppFiles) {
-            Write-ProgressInline "Phase 2 -> Generating compiler base container"
-            & clang++ "-std=c++17" "-O3" $bootCppFiles "-o" $ggcPath 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                $Global:BuildStats.BootstrapStatus = "Success"
-                $Global:BuildStats.RuntimeCount++
-            } else {
-                Write-Host ""
-                throw "Phase 2 bootstrap build failed."
-            }
+    $gawincPath = Join-Path $binDir "gawinc.exe"
+    $helloPath = Join-Path $root "examples\hello.gw"
+    if ((Test-Path $gawincPath) -and (Test-Path $helloPath)) {
+        Write-ProgressInline "Phase 2 -> Compiling and running hello.gw"
+        $helloOut = & $gawincPath run --std (Join-Path $root "std") $helloPath 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $Global:BuildStats.SelfHostStatus = "Success (hello.gw runs)"
+        } else {
+            Write-Host ""
+            Write-Log ERROR "gawinc could not build and run hello.gw:"
+            $helloOut | ForEach-Object { Write-Host "    $_" }
+            $Global:BuildStats.SelfHostStatus = "Failed"
         }
         $phaseTimer.Stop()
         $Timestamp = Get-Date -Format "HH:mm:ss"
         Write-Host "`r[$Timestamp] [success] PHASE 2 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
     } else {
         $phaseTimer.Stop()
-        Write-Log WARN "Bootstrap source directory missing ($bootstrapDir). Skipping step..."
+        Write-Log WARN "gawinc.exe or examples\hello.gw is missing. Skipping step..."
     }
 
-    # --- PHASE 3: Run pipeline manager tool gstdo ---
-    Write-Log INFO "Phase 3: Running internal pipeline automation tool..."
-    $phaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $gstdoPath = Join-Path $binDir "gstdo.exe"
-    
-    if (Test-Path $gstdoPath) {
-        Write-ProgressInline "Phase 3 -> Running automation checks via gstdo.exe"
-        Push-Location $binDir
-        try {
-            & .\gstdo.exe
-        } catch {
-            Write-Host ""
-            Write-Log WARN "Automation task returned a warning during execution."
-        } finally {
-            Pop-Location
-        }
-        $phaseTimer.Stop()
-        $Timestamp = Get-Date -Format "HH:mm:ss"
-        Write-Host "`r[$Timestamp] [success] PHASE 3 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
-    } else {
-        $phaseTimer.Stop()
-        Write-Log WARN "Automation binary missing ($gstdoPath). Skipping step..."
-    }
+    # legacy: the old self-hosted ggc (only used by phase 3 when bin\ggc.exe and gwin\*.gw exist)
+    $ggcPath = Join-Path $binDir "ggc.exe"
 
-    # --- PHASE 4: Self-host rebuild; run ggc on root/ggc/*.gw ---
-    Write-Log INFO "Phase 4: Rebuilding compiler using itself (Self-hosting)..."
-    $phaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $ggcSrcDir = Join-Path $root "ggc"
-    
-    if ((Test-Path $ggcPath) -and (Test-Path $ggcSrcDir)) {
-        $gwCompilerFiles = Get-ChildItem (Join-Path $ggcSrcDir "*.gw") -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-        if ($gwCompilerFiles) {
-            Write-ProgressInline "Phase 4 -> Processing self-hosted rewrite loop modules"
-            & $ggcPath $gwCompilerFiles "-o" $ggcPath 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                $Global:BuildStats.SelfHostStatus = "Success ($($gwCompilerFiles.Count) modules)"
-                $Global:BuildStats.RuntimeCount += $gwCompilerFiles.Count
-            } else {
-                Write-Host ""
-                Write-Log ERROR "Self-hosted build phase returned unexpected errors."
-                $Global:BuildStats.SelfHostStatus = "Failed"
-            }
-        }
-        $phaseTimer.Stop()
-        $Timestamp = Get-Date -Format "HH:mm:ss"
-        Write-Host "`r[$Timestamp] [success] PHASE 4 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
-    } else {
-        $phaseTimer.Stop()
-        Write-Log WARN "Self-host modules or baseline compiler files are missing. Skipping step..."
-    }
-
-    # --- PHASE 5: Build platform modules; run new ggc on root/gwin/*.gw ---
-    Write-Log INFO "Phase 5: Building platform core interface components..."
+    # --- PHASE 3: Build platform modules; run new ggc on root/gwin/*.gw ---
+    Write-Log INFO "Phase 3: Building platform core interface components..."
     $phaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $gwinSrcDir = Join-Path $root "gwin"
     $gwinPath = Join-Path $binDir "gwin.exe"
@@ -609,7 +605,7 @@ function Invoke-AdvancedCompilationPipeline {
     if ((Test-Path $ggcPath) -and (Test-Path $gwinSrcDir)) {
         $gwinFiles = Get-ChildItem (Join-Path $gwinSrcDir "*.gw") -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
         if ($gwinFiles) {
-            Write-ProgressInline "Phase 5 -> Deploying environment specific libraries"
+            Write-ProgressInline "Phase 3 -> Deploying environment specific libraries"
             & $ggcPath $gwinFiles "-o" $gwinPath 2>&1
             if ($LASTEXITCODE -eq 0) {
                 $Global:BuildStats.PlatformStatus = "Success ($($gwinFiles.Count) modules)"
@@ -622,7 +618,7 @@ function Invoke-AdvancedCompilationPipeline {
         }
         $phaseTimer.Stop()
         $Timestamp = Get-Date -Format "HH:mm:ss"
-        Write-Host "`r[$Timestamp] [success] PHASE 5 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
+        Write-Host "`r[$Timestamp] [success] PHASE 3 complete in $($phaseTimer.Elapsed.TotalSeconds.ToString("F2")) seconds".PadRight(95) -ForegroundColor Green
     } else {
         $phaseTimer.Stop()
         Write-Log WARN "Windows specific source modules are not available. Skipping step..."
@@ -765,7 +761,6 @@ try {
         Write-Host "==========================================================" -ForegroundColor Gray
         Write-Host "Build Summary Data" -ForegroundColor White
         Write-Host "==========================================================" -ForegroundColor Gray
-        Write-Host "Helper utilities   : $($Global:BuildStats.HelperCount) compiled"
         Write-Host "Bootstrap engine   : $($Global:BuildStats.BootstrapStatus)"
         Write-Host "Compiled objects   : $($Global:BuildStats.RuntimeCount) files completed"
         Write-Host "Self-hosted build  : $($Global:BuildStats.SelfHostStatus)"

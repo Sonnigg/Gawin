@@ -1,0 +1,9 @@
+4 3
+Point { x: 20, y: 2 }
+Point { x: 26, y: 7 }
+Point { x: 0, y: 0 } 0
+Shape { at: Point { x: 8, y: 8 }, name: two, sizes: [1, 9, 3] }
+Point { x: 100, y: 0 }
+1 1
+[c]
+100

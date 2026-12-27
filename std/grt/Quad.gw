@@ -1,0 +1,411 @@
+module grt
+//@GRT-GW
+// IEEE-754 binary128 (f128) arithmetic in software. No CPU Gawin targets has quad-precision instructions,
+// so LLVM calls these routines (the same names compiler-rt / libgcc use); Gawin provides them itself.
+// Round-to-nearest-even, subnormals, infinities and NaNs are handled. Only u64 arithmetic is used internally,
+// so the code works the same on 32- and 64-bit targets.
+
+struct Q {
+    hi: u64
+    lo: u64
+}
+
+// ---------------------------------------------------------------- bit access (raw LLVM)
+__ABI __LLVM func __gw_q_hi(x: f128) -> u64 {
+    "LLVM" => {
+        r'%b = bitcast fp128 $0 to i128'(x)
+        r'%s = lshr i128 %b, 64'()
+        r'trunc i128 %s to i64'()
+    }
+}
+__ABI __LLVM func __gw_q_lo(x: f128) -> u64 {
+    "LLVM" => {
+        r'%b = bitcast fp128 $0 to i128'(x)
+        r'trunc i128 %b to i64'()
+    }
+}
+__ABI __LLVM func __gw_q_make(hi: u64, lo: u64) -> f128 {
+    "LLVM" => {
+        r'%h = zext i64 $0 to i128'(hi)
+        r'%l = zext i64 $0 to i128'(lo)
+        r'%s = shl i128 %h, 64'()
+        r'%o = or i128 %s, %l'()
+        r'bitcast i128 %o to fp128'()
+    }
+}
+__ABI __LLVM func __gw_f64_bits(x: f64) -> u64 { "LLVM" => { r'bitcast double $0 to i64'(x) } }
+__ABI __LLVM func __gw_bits_f64(x: u64) -> f64 { "LLVM" => { r'bitcast i64 $0 to double'(x) } }
+__ABI __LLVM func __gw_f32_bits(x: f32) -> u32 { "LLVM" => { r'bitcast float $0 to i32'(x) } }
+__ABI __LLVM func __gw_bits_f32(x: u32) -> f32 { "LLVM" => { r'bitcast i32 $0 to float'(x) } }
+
+func q_bits(x: f128) -> Q { return Q { hi: __gw_q_hi(x), lo: __gw_q_lo(x) } }
+func q_val(q: Q) -> f128 { return __gw_q_make(q.hi, q.lo) }
+
+// ---------------------------------------------------------------- 128-bit unsigned helpers
+const Q_SIGN: u64 = 0x8000000000000000
+const Q_FRAC_HI: u64 = 0x0000FFFFFFFFFFFF
+const Q_IMPLICIT: u64 = 0x0001000000000000     // bit 112 of the significand, in the high word
+
+func q_is_zero(a: Q) -> bool { return a.hi == 0 && a.lo == 0 }
+func q_lt(a: Q, b: Q) -> bool { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
+func q_add(a: Q, b: Q) -> Q {
+    lo := a.lo +% b.lo
+    carry: u64 = if lo < a.lo then 1 else 0
+    return Q { hi: a.hi +% b.hi +% carry, lo: lo }
+}
+func q_sub(a: Q, b: Q) -> Q {
+    borrow: u64 = if a.lo < b.lo then 1 else 0
+    return Q { hi: a.hi -% b.hi -% borrow, lo: a.lo -% b.lo }
+}
+func q_shl(a: Q, n: u32) -> Q {
+    if n == 0 { return a }
+    if n >= 128 { return Q { hi: 0, lo: 0 } }
+    if n >= 64 { return Q { hi: a.lo << ((n - 64) as u64), lo: 0 } }
+    return Q { hi: (a.hi << (n as u64)) | (a.lo >> ((64 - n) as u64)), lo: a.lo << (n as u64) }
+}
+func q_shr(a: Q, n: u32) -> Q {
+    if n == 0 { return a }
+    if n >= 128 { return Q { hi: 0, lo: 0 } }
+    if n >= 64 { return Q { hi: 0, lo: a.hi >> ((n - 64) as u64) } }
+    return Q { hi: a.hi >> (n as u64), lo: (a.lo >> (n as u64)) | (a.hi << ((64 - n) as u64)) }
+}
+// shift right, OR-ing every bit shifted out into bit 0 ("sticky")
+func q_shr_sticky(a: Q, n: u32) -> Q {
+    if n == 0 { return a }
+    if n >= 128 {
+        s: u64 = if q_is_zero(a) then 0 else 1
+        return Q { hi: 0, lo: s }
+    }
+    r := q_shr(a, n)
+    back := q_shl(r, n)
+    lost: u64 = if back.hi != a.hi || back.lo != a.lo then 1 else 0
+    return Q { hi: r.hi, lo: r.lo | lost }
+}
+func clz64(x: u64) -> u32 {
+    if x == 0 { return 64 }
+    mut n: u32 := 0
+    mut v: u64 := x
+    for (v & Q_SIGN) == 0 { v = v << 1; n += 1 }
+    return n
+}
+func q_clz(a: Q) -> u32 {
+    if a.hi != 0 { return clz64(a.hi) }
+    return 64 + clz64(a.lo)
+}
+
+// ---------------------------------------------------------------- pack / unpack
+const Q_BIAS: i32 = 16383
+const Q_EMAX: i32 = 32767
+
+func q_inf(sign: u64) -> Q { return Q { hi: sign | 0x7FFF000000000000, lo: 0 } }
+func q_nan() -> Q { return Q { hi: 0x7FFF800000000000, lo: 0 } }
+func q_is_nan(a: Q) -> bool { return (a.hi & 0x7FFF000000000000) == 0x7FFF000000000000 && ((a.hi & Q_FRAC_HI) != 0 || a.lo != 0) }
+func q_is_inf(a: Q) -> bool { return (a.hi & 0x7FFFFFFFFFFFFFFF) == 0x7FFF000000000000 && a.lo == 0 }
+func q_exp(a: Q) -> i32 { return ((a.hi >> 48) & 0x7FFF) as i32 }
+func q_abs_zero(a: Q) -> bool { return (a.hi & 0x7FFFFFFFFFFFFFFF) == 0 && a.lo == 0 }
+
+// significand with the implicit bit (bit 112); *e receives the unbiased-but-offset exponent (1 for subnormals)
+func q_sig(a: Q, e: ptr[i32]) -> Q {
+    ex := q_exp(a)
+    s := Q { hi: a.hi & Q_FRAC_HI, lo: a.lo }
+    if ex == 0 {
+        // subnormal: normalise so the leading 1 sits at bit 112
+        if q_is_zero(s) { *e = 0; return s }
+        sh := q_clz(s) - 15
+        *e = 1 - (sh as i32)
+        return q_shl(s, sh)
+    }
+    *e = ex
+    return Q { hi: s.hi | Q_IMPLICIT, lo: s.lo }
+}
+
+// round a significand that carries 3 extra low bits (implicit bit at 115) and pack it
+func q_round_pack(sign: u64, exp0: i32, sig0: Q) -> f128 {
+    mut e := exp0
+    mut sig := sig0
+    if e >= Q_EMAX { return q_val(q_inf(sign)) }
+    if e <= 0 {
+        sig = q_shr_sticky(sig, (1 - e) as u32)
+        e = 0
+    }
+    rb := sig.lo & 7
+    mut r := q_shr(sig, 3)
+    // drop the implicit bit; a subnormal that rounds up to the smallest normal carries into the exponent naturally
+    mut bits := Q { hi: (r.hi & Q_FRAC_HI) | ((e as u64) << 48), lo: r.lo }
+    if e == 0 { bits = Q { hi: r.hi, lo: r.lo } }
+    if rb > 4 || (rb == 4 && (bits.lo & 1) == 1) { bits = q_add(bits, Q { hi: 0, lo: 1 }) }
+    if (bits.hi & 0x7FFF000000000000) == 0x7FFF000000000000 { return q_val(q_inf(sign)) }
+    return q_val(Q { hi: bits.hi | sign, lo: bits.lo })
+}
+
+// ---------------------------------------------------------------- arithmetic
+func q_addsub(x: f128, y: f128, negate_b: bool) -> f128 {
+    a := q_bits(x)
+    mut b := q_bits(y)
+    if negate_b { b = Q { hi: b.hi ^ Q_SIGN, lo: b.lo } }
+    if q_is_nan(a) || q_is_nan(b) { return q_val(q_nan()) }
+    if q_is_inf(a) {
+        if q_is_inf(b) && ((a.hi ^ b.hi) & Q_SIGN) != 0 { return q_val(q_nan()) }
+        return q_val(a)
+    }
+    if q_is_inf(b) { return q_val(b) }
+    if q_abs_zero(a) {
+        if q_abs_zero(b) { return q_val(Q { hi: a.hi & b.hi & Q_SIGN, lo: 0 }) }
+        return q_val(b)
+    }
+    if q_abs_zero(b) { return q_val(a) }
+    // |a| >= |b|
+    mut big := a
+    mut small := b
+    if q_lt(Q { hi: a.hi & 0x7FFFFFFFFFFFFFFF, lo: a.lo }, Q { hi: b.hi & 0x7FFFFFFFFFFFFFFF, lo: b.lo }) { big = b; small = a }
+    sign := big.hi & Q_SIGN
+    mut ea: i32 := 0
+    mut eb: i32 := 0
+    mut sa := q_shl(q_sig(big, &ea as ptr[i32]), 3)
+    mut sb := q_shl(q_sig(small, &eb as ptr[i32]), 3)
+    sb = q_shr_sticky(sb, (ea - eb) as u32)
+    if ((big.hi ^ small.hi) & Q_SIGN) == 0 {
+        sa = q_add(sa, sb)
+        if (sa.hi & (Q_IMPLICIT << 4)) != 0 { sa = q_shr_sticky(sa, 1); ea += 1 }
+    } else {
+        sa = q_sub(sa, sb)
+        if q_is_zero(sa) { return q_val(Q { hi: 0, lo: 0 }) }
+        sh := q_clz(sa)
+        if sh > 12 {
+            d := sh - 12
+            sa = q_shl(sa, d)
+            ea -= d as i32
+        }
+    }
+    return q_round_pack(sign, ea, sa)
+}
+
+__ABI func __addtf3(a: f128, b: f128) -> f128 { return q_addsub(a, b, false) }
+__ABI func __subtf3(a: f128, b: f128) -> f128 { return q_addsub(a, b, true) }
+
+// 64x64 -> 128 using 32-bit halves
+func mul64(a: u64, b: u64) -> Q {
+    a0 := a & 0xFFFFFFFF
+    a1 := a >> 32
+    b0 := b & 0xFFFFFFFF
+    b1 := b >> 32
+    p00 := a0 *% b0
+    p01 := a0 *% b1
+    p10 := a1 *% b0
+    p11 := a1 *% b1
+    mid := (p00 >> 32) +% (p01 & 0xFFFFFFFF) +% (p10 & 0xFFFFFFFF)
+    lo := (p00 & 0xFFFFFFFF) | (mid << 32)
+    hi := p11 +% (p01 >> 32) +% (p10 >> 32) +% (mid >> 32)
+    return Q { hi: hi, lo: lo }
+}
+
+__ABI func __multf3(x: f128, y: f128) -> f128 {
+    a := q_bits(x)
+    b := q_bits(y)
+    sign := (a.hi ^ b.hi) & Q_SIGN
+    if q_is_nan(a) || q_is_nan(b) { return q_val(q_nan()) }
+    if q_is_inf(a) || q_is_inf(b) {
+        if q_abs_zero(a) || q_abs_zero(b) { return q_val(q_nan()) }
+        return q_val(q_inf(sign))
+    }
+    if q_abs_zero(a) || q_abs_zero(b) { return q_val(Q { hi: sign, lo: 0 }) }
+    mut ea: i32 := 0
+    mut eb: i32 := 0
+    sa := q_sig(a, &ea as ptr[i32])
+    sb := q_sig(b, &eb as ptr[i32])
+    // 128 x 128 -> 256 bits: [w3 w2 w1 w0]
+    ll := mul64(sa.lo, sb.lo)
+    lh := mul64(sa.lo, sb.hi)
+    hl := mul64(sa.hi, sb.lo)
+    hh := mul64(sa.hi, sb.hi)
+    w0 := ll.lo
+    mut mid := q_add(Q { hi: 0, lo: ll.hi }, Q { hi: 0, lo: lh.lo })
+    mid = q_add(mid, Q { hi: 0, lo: hl.lo })
+    w1 := mid.lo
+    mut top := q_add(hh, Q { hi: 0, lo: lh.hi })
+    top = q_add(top, Q { hi: 0, lo: hl.hi })
+    top = q_add(top, Q { hi: 0, lo: mid.hi })
+    // product of two 113-bit significands: leading bit at 224 or 225 (bit 96/97 of `top`)
+    mut e := ea + eb - Q_BIAS
+    mut shift: u32 := 109                       // brings bit 224 down to bit 115
+    if (top.hi & (1 << 33)) != 0 { shift = 110; e += 1 }
+    // shift the 256-bit value [w3 w2 w1 w0] = [top.hi top.lo w1 w0] right by `shift` (64 + k), keeping a sticky bit
+    k := (shift - 64) as u64
+    w2 := top.lo
+    w3 := top.hi
+    lost: u64 = if w0 != 0 || (w1 & (((1 as u64) << k) - 1)) != 0 then 1 else 0
+    sig := Q { hi: (w2 >> k) | (w3 << (64 - k)), lo: ((w1 >> k) | (w2 << (64 - k))) | lost }
+    return q_round_pack(sign, e, sig)
+}
+
+__ABI func __divtf3(x: f128, y: f128) -> f128 {
+    a := q_bits(x)
+    b := q_bits(y)
+    sign := (a.hi ^ b.hi) & Q_SIGN
+    if q_is_nan(a) || q_is_nan(b) { return q_val(q_nan()) }
+    if q_is_inf(a) {
+        if q_is_inf(b) { return q_val(q_nan()) }
+        return q_val(q_inf(sign))
+    }
+    if q_is_inf(b) { return q_val(Q { hi: sign, lo: 0 }) }
+    if q_abs_zero(b) {
+        if q_abs_zero(a) { return q_val(q_nan()) }
+        return q_val(q_inf(sign))
+    }
+    if q_abs_zero(a) { return q_val(Q { hi: sign, lo: 0 }) }
+    mut ea: i32 := 0
+    mut eb: i32 := 0
+    mut r := q_sig(a, &ea as ptr[i32])
+    d := q_sig(b, &eb as ptr[i32])
+    mut e := ea - eb + Q_BIAS
+    if q_lt(r, d) { r = q_shl(r, 1); e -= 1 }
+    mut q := Q { hi: 0, lo: 0 }
+    mut i: u32 := 0
+    for i < 116 {
+        q = q_shl(q, 1)
+        if !q_lt(r, d) { r = q_sub(r, d); q = Q { hi: q.hi, lo: q.lo | 1 } }
+        r = q_shl(r, 1)
+        i += 1
+    }
+    lost: u64 = if q_is_zero(r) then 0 else 1
+    q = Q { hi: q.hi, lo: q.lo | lost }
+    return q_round_pack(sign, e, q)
+}
+
+// ---------------------------------------------------------------- comparisons
+// -1, 0, 1, or 2 when unordered
+func q_cmp(x: f128, y: f128) -> i32 {
+    a := q_bits(x)
+    b := q_bits(y)
+    if q_is_nan(a) || q_is_nan(b) { return 2 }
+    if q_abs_zero(a) && q_abs_zero(b) { return 0 }
+    sa := (a.hi & Q_SIGN) != 0
+    sb := (b.hi & Q_SIGN) != 0
+    if sa != sb { return if sa then -1 else 1 }
+    ma := Q { hi: a.hi & 0x7FFFFFFFFFFFFFFF, lo: a.lo }
+    mb := Q { hi: b.hi & 0x7FFFFFFFFFFFFFFF, lo: b.lo }
+    if ma.hi == mb.hi && ma.lo == mb.lo { return 0 }
+    less := q_lt(ma, mb)
+    if sa { return if less then 1 else -1 }
+    return if less then -1 else 1
+}
+__ABI func __eqtf2(a: f128, b: f128) -> i32 { c := q_cmp(a, b); return if c == 2 then 1 else c }
+__ABI func __netf2(a: f128, b: f128) -> i32 { c := q_cmp(a, b); return if c == 2 then 1 else c }
+__ABI func __lttf2(a: f128, b: f128) -> i32 { c := q_cmp(a, b); return if c == 2 then 1 else c }
+__ABI func __letf2(a: f128, b: f128) -> i32 { c := q_cmp(a, b); return if c == 2 then 1 else c }
+__ABI func __gttf2(a: f128, b: f128) -> i32 { c := q_cmp(a, b); return if c == 2 then -1 else c }
+__ABI func __getf2(a: f128, b: f128) -> i32 { c := q_cmp(a, b); return if c == 2 then -1 else c }
+__ABI func __unordtf2(a: f128, b: f128) -> i32 { return if q_cmp(a, b) == 2 then 1 else 0 }
+
+// ---------------------------------------------------------------- conversions
+__ABI func __extenddftf2(d: f64) -> f128 {
+    bits := __gw_f64_bits(d)
+    sign := bits & Q_SIGN
+    e := ((bits >> 52) & 0x7FF) as i32
+    m := bits & 0x000FFFFFFFFFFFFF
+    if e == 0x7FF {
+        if m == 0 { return q_val(q_inf(sign)) }
+        return q_val(Q { hi: sign | 0x7FFF800000000000 | (m >> 4), lo: m << 60 })
+    }
+    if e == 0 {
+        if m == 0 { return q_val(Q { hi: sign, lo: 0 }) }
+        sh := clz64(m) - 11                   // normalise the subnormal double
+        nm := (m << (sh as u64)) & 0x000FFFFFFFFFFFFF
+        qe := (1 - 1023 + Q_BIAS - (sh as i32)) as u64
+        return q_val(Q { hi: sign | (qe << 48) | (nm >> 4), lo: nm << 60 })
+    }
+    qe := (e - 1023 + Q_BIAS) as u64
+    return q_val(Q { hi: sign | (qe << 48) | (m >> 4), lo: m << 60 })
+}
+__ABI func __extendsftf2(f: f32) -> f128 { return __extenddftf2(f as f64) }
+
+// round a quad to a narrower binary format with `mbits` fraction bits and exponent bias `bias`/max `emax`
+func q_narrow(x: f128, mbits: u32, bias: i32, emax: i32) -> u64 {
+    a := q_bits(x)
+    sign := a.hi & Q_SIGN
+    sbit: u64 = if sign != 0 then 1 else 0
+    total := mbits + ((if emax == 2047 then 11 else 8) as u32)
+    signpos := (total) as u64
+    if q_is_nan(a) { return (sbit << signpos) | (((emax as u64) << (mbits as u64))) | ((1 as u64) << ((mbits - 1) as u64)) }
+    if q_is_inf(a) { return (sbit << signpos) | ((emax as u64) << (mbits as u64)) }
+    if q_abs_zero(a) { return sbit << signpos }
+    mut e0: i32 := 0
+    sig := q_sig(a, &e0 as ptr[i32])                  // implicit bit at 112
+    mut e := e0 - Q_BIAS + bias
+    // keep mbits + 1 (implicit) + 3 round bits: implicit lands at bit mbits + 3
+    mut s := q_shr_sticky(sig, 112 - mbits - 3)
+    if e >= emax { return (sbit << signpos) | ((emax as u64) << (mbits as u64)) }
+    if e <= 0 {
+        s = q_shr_sticky(s, (1 - e) as u32)
+        e = 0
+    }
+    rb := s.lo & 7
+    mut r := s.lo >> 3
+    frac_mask := ((1 as u64) << (mbits as u64)) - 1
+    mut out := if e == 0 then r else ((r & frac_mask) | ((e as u64) << (mbits as u64)))
+    if rb > 4 || (rb == 4 && (out & 1) == 1) { out += 1 }
+    if (out >> (mbits as u64)) >= (emax as u64) { out = (emax as u64) << (mbits as u64) }
+    return (sbit << signpos) | out
+}
+__ABI func __trunctfdf2(x: f128) -> f64 { return __gw_bits_f64(q_narrow(x, 52, 1023, 2047)) }
+__ABI func __trunctfsf2(x: f128) -> f32 { return __gw_bits_f32(q_narrow(x, 23, 127, 255) as u32) }
+
+// truncating conversion to a signed / unsigned 64-bit integer (saturating outside the range, NaN -> 0)
+func q_to_u64(x: f128, neg: ptr[bool], big: ptr[bool]) -> u64 {
+    a := q_bits(x)
+    *neg = (a.hi & Q_SIGN) != 0
+    *big = false
+    if q_is_nan(a) { return 0 }
+    mut e0: i32 := 0
+    sig := q_sig(a, &e0 as ptr[i32])
+    e := e0 - Q_BIAS                                 // value = sig * 2^(e - 112)
+    if q_abs_zero(a) || e < 0 { return 0 }
+    if e > 63 { *big = true; return 0xFFFFFFFFFFFFFFFF }
+    v := q_shr(sig, (112 - e) as u32)
+    return v.lo
+}
+__ABI func __fixtfdi(x: f128) -> i64 {
+    mut neg: bool := false
+    mut big: bool := false
+    v := q_to_u64(x, &neg as ptr[bool], &big as ptr[bool])
+    if neg {
+        if big || v > 0x8000000000000000 { return -9223372036854775807 - 1 }
+        return (0 -% v) as i64
+    }
+    if big || v > 0x7FFFFFFFFFFFFFFF { return 9223372036854775807 }
+    return v as i64
+}
+__ABI func __fixtfsi(x: f128) -> i32 {
+    v := __fixtfdi(x)
+    if v > 2147483647 { return 2147483647 }
+    if v < -2147483648 { return -2147483648 }
+    return v as i32
+}
+__ABI func __fixunstfdi(x: f128) -> u64 {
+    mut neg: bool := false
+    mut big: bool := false
+    v := q_to_u64(x, &neg as ptr[bool], &big as ptr[bool])
+    if neg { return 0 }
+    return v
+}
+__ABI func __fixunstfsi(x: f128) -> u32 {
+    v := __fixunstfdi(x)
+    if v > 4294967295 { return 4294967295 }
+    return v as u32
+}
+__ABI func __floatunditf(v: u64) -> f128 {
+    if v == 0 { return q_val(Q { hi: 0, lo: 0 }) }
+    lz := clz64(v)
+    e := (63 - (lz as i32) + Q_BIAS) as u64
+    // place the leading bit at 112: the 64-bit value shifted left by 112 - (63 - lz)
+    s := q_shl(Q { hi: 0, lo: v }, 49 + lz)
+    return q_val(Q { hi: (s.hi & Q_FRAC_HI) | (e << 48), lo: s.lo })
+}
+__ABI func __floatditf(v: i64) -> f128 {
+    if v >= 0 { return __floatunditf(v as u64) }
+    mag := 0 -% (v as u64)
+    r := q_bits(__floatunditf(mag))
+    return q_val(Q { hi: r.hi | Q_SIGN, lo: r.lo })
+}
+__ABI func __floatsitf(v: i32) -> f128 { return __floatditf(v as i64) }
+__ABI func __floatunsitf(v: u32) -> f128 { return __floatunditf(v as u64) }

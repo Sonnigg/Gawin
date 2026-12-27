@@ -1,7 +1,6 @@
-module std::core::references
-module core::references
-
+module std::core::references, core::references, references
 //@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
 
 for ref: &type T => {
     pub func value() -> T {
@@ -10,5 +9,14 @@ for ref: &type T => {
 
     pub func val() -> T {
         return *ref
+    }
+
+    // a value of its own, which does not depend on what the reference looks at
+    pub func to_own() -> T {
+        const if T: core::traits::Cloneable { return (*ref).clone() }
+        else {
+            const if !__COPYABLE(T) { __COMPILE_STOP("a '$(T)' cannot be copied by to_own(): give it a clone()") }
+            return *ref
+        }
     }
 }

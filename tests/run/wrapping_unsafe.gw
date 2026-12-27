@@ -1,0 +1,18 @@
+func main() {
+    a: u8 := 250
+    println(a +% 10)
+    b: i32 := 2147483647
+    println(b +% 1)
+    println(b *% 2)
+    c: i64 := -9223372036854775807 - 1
+    println(c -% 1)
+    mut x := 5
+    p := &x as ptr[i32]
+    unsafe {
+        p[0] = 9
+        println(*p)
+    }
+    println(x)
+    v := unsafe { (b + 1) }
+    println(v)
+}

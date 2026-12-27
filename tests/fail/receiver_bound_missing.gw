@@ -1,0 +1,7 @@
+// error: type 'Pair[Res, i32]' has no method 'reverse'
+import core::vector
+for Cloneable => { func clone() -> Self }
+struct Res { v: core::vector::Vector[i32] }
+struct Pair[A, B] { a: A  b: B }
+for p: Pair[type A: Cloneable, type B: Cloneable] => { func reverse() -> Pair[B, A] { return Pair[B, A] { a: p.b.clone(), b: p.a.clone() } } }
+func main() { mut v: core::vector::Vector[i32]  p := Pair[Res, i32] { a: Res { v: v }, b: 1 }  p.reverse() }

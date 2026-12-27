@@ -1,0 +1,6 @@
+// error: 't' looks into 's', and 's.push_str(...)' in line 5 may have moved what it looks at
+import core::vector
+import core::map
+func main() { mut s := core::strings::String::from_str("hi")
+    t := s.as_str(); s.push_str("x".units())
+    println(t) }

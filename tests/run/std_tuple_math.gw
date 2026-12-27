@@ -1,0 +1,17 @@
+import tuple
+import math
+
+func main() {
+    t := tuple::Tuple::new(1, "two", 3.5)
+    println("$(t.0) $(t.1) $(t.2)")
+    u := tuple::Tuple[i32, bool]::new(7, true)
+    println("$(u.0) $(u.1)")
+    d := tuple::Tuple[i64, str]::default()
+    println("$(d.0) [$(d.1)]")
+    println(t)
+    println(math::sqrt(2.0))
+    println(math::root[3](27.0))
+    println(math::max(2.0, 5.5))
+    println(math::abs(-3.25))
+    println(math::smax(1.0, 2.0))
+}

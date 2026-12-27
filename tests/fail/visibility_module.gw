@@ -1,0 +1,4 @@
+// error: struct 'Hidden' is private to module 'visshapes'
+// help: mark it `pub` in visshapes.gw to use it from other modules
+import "../modules/visshapes"
+func main() { h := visshapes::Hidden { v: 1 }; println(h.v) }

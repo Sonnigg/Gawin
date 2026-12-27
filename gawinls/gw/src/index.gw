@@ -1,0 +1,323 @@
+// One analysis is one run of the compiler over a file, with recording on. What comes out is an index: every definition,
+// every name with what it refers to and its type, and the diagnostics. The compiler stays with it: its tables answer
+// completion later.
+module gawinc
+import core::vector
+
+enum DefKind { function, method, record, choice, variant, alias, constant, global, field, member, case, local, param, trait }
+
+struct Loc { file: Text  line: i32  col: i32  len: i32 }        // line -1: nowhere
+struct Def {
+    key: Text
+    name: Text
+    kind: DefKind
+    loc: Loc
+    module_name: Text
+    container: Text             // the type it belongs to
+    is_mut: bool
+    is_pub: bool
+    is_std: bool
+    decl: usize                 // the declaration in the tree (of the type, for fields and members)
+    at: usize                   // which field / member / case
+    ty: usize                   // locals: the type
+}
+struct Ref { loc: Loc  key: Text  ty: usize }
+struct Note { file: Text  line: i32  col: i32  end: i32  msg: Text  hint: Text  warning: bool }
+struct ModuleFiles { name: Text  files: Vector[Text] }
+
+struct Analysis {
+    root: Text
+    c: Compiler
+    defs: Vector[Def]
+    by_key: core::map::HashMap[Text, usize]
+    order: Vector[usize]        // into defs, by key
+    refs: Vector[Ref]
+    notes: Vector[Note]
+    lines: core::map::HashMap[Text, Lines]
+    modules: Vector[ModuleFiles]                               // by name
+    module_of: core::map::HashMap[Text, Text]
+    std_files: core::map::HashSet[Text]
+    std_dir: Text
+    names: core::map::HashMap[Text, Text]                      // a file as the compiler names it -> its one name here
+    at_edit: i64                // the edit and disk counters when it was made
+    at_disk: i64
+}
+struct Setup {
+    std_dir: Text
+    target: Text
+    include_dirs: Vector[Text]
+    plain: bool
+    whole_std: bool
+    only_file: Text             // the functions of this file only
+}
+
+for r: Ref => { func name() -> Text { return cut(r.key, 2, r.key.len) } }          // of a builtin, "b:len"
+
+func nowhere() -> Loc { return Loc { file: "", line: -1, col: 0, len: 0 } }
+func same_loc(a: &Loc, b: &Loc) -> bool { return a.line == b.line && a.col == b.col && a.file == b.file }
+func kind_name_of(k: DefKind) -> Text {
+    return match k {
+        .function then "function"
+        .method then "method"
+        .record then "struct"
+        .choice then "enum"
+        .variant then "variant"
+        .alias then "type"
+        .constant then "const"
+        .global then "global"
+        .field then "field"
+        .member then "enum member"
+        .case then "variant case"
+        .local then "variable"
+        .param then "parameter"
+        .trait then "trait"
+    }
+}
+for l: Loc => {
+    func valid() -> bool { return l.line >= 0 }
+    func has(line: i32, col: i32) -> bool { return line == l.line && col >= l.col && col <= l.col + l.len }
+}
+func target_named(name: Text) -> Target {
+    mut r := all_targets().as_slice()[0]
+    for t in all_targets() { if t.name == name { r = t } }
+    return r
+}
+// a file of the standard library that belongs to one system is looked at for that system
+func target_for(file: Text, target: Text) -> Text {
+    p := file.replace("\\", "/").to_lower()
+    arch := cut(target, (target.find("-") else 0) + 1, target.len)
+    if p.contains("/std/") {
+        rest := cut(p, p.find("/std/") else 0, p.len)
+        if rest.contains("/linux/") && !target.starts_with("linux") { return "linux-$(arch)" }
+        if rest.contains("/windows/") && !target.starts_with("windows") { return "windows-$(arch)" }
+        if rest.contains("/browser/") { return "browser-wasm32" }
+        if rest.contains("/none/") && !target.starts_with("none") { return if arch == "arm64" then "none-arm64" else "none-x64" }
+    }
+    return target
+}
+
+for *mut a: Analysis => {
+    // the compiler fills in the fields of a struct when the first function uses it
+    func with_fields(t: usize) { a.c.ll(t); a.c.failed = false }
+    func file_named(raw: str, paths: &Paths) -> Text {
+        key := raw.to_utf8()
+        k := a.names.get(key)
+        if k { return *k }
+        f := paths.of(key)
+        a.names.insert(key, f)
+        return f
+    }
+    func text_lines(file: Text) -> &Lines {
+        if !a.lines.contains(file) { a.lines.insert(file, lines_of(read_all(file))) }
+        r := a.lines.get(file) else { panic("unreachable") }
+        return r
+    }
+    // where `name` is written near the packed position `pos`
+    func locate(raw: str, pos: u32, name: Text, paths: &Paths) -> Loc {
+        if pos == 0 || name.len == 0 { return nowhere() }
+        file := a.file_named(raw, paths)
+        ln := pos_line(pos) as i32 - 1
+        l := a.text_lines(file)
+        if ln < 0 || ln as usize >= l.count() { return nowhere() }
+        col := find_word(l.line(ln), name, pos_col(pos) as i32 - 1) else {
+            if a.c.rec.plain { return nowhere() }
+            next := find_word(l.line(ln + 1), name, 0) else { return nowhere() }          // `type` alone on its line, the name on the next
+            return Loc { file: file, line: ln + 1, col: next as i32, len: name.len as i32 }
+        }
+        return Loc { file: file, line: ln, col: col as i32, len: name.len as i32 }
+    }
+    func add_def(d0: Def, raw: str, pos: u32, paths: &Paths) {
+        mut d := d0
+        d.loc = a.locate(raw, pos, d.name, paths)
+        d.is_std = a.c.is_std(raw)
+        if !d.loc.valid() { return }
+        k := a.by_key.get(d.key)
+        if k { a.defs.as_slice()[*k] = d; return }
+        a.by_key.insert(d.key, a.defs.len())
+        a.defs.push_back(d)
+    }
+    func add_module(m: Text, file: Text) {
+        for k in 0..a.modules.len() { x := &a.modules.as_slice()[k]; if x.name == m { if !has_text(&x.files, file) { x.files.push_back(file) }; return } }
+        mut fs: Vector[Text]
+        fs.push_back(file)
+        a.modules.push_back(ModuleFiles { name: m, files: fs })
+    }
+    func run(root: Text, o: &Setup, overlay: &core::map::HashMap[Text, Text], paths: &Paths) {
+        a.root = root
+        a.std_dir = o.std_dir
+        a.c = new_compiler(target_named(o.target), "$(o.std_dir)")
+        for d in o.include_dirs { a.c.include_dirs.push_back("$(d)") }
+        for e in overlay.entries() { a.c.overlay.insert(a.c.canon("$(*e.key)"), *e.value) }
+        a.c.rec.on = true
+        a.c.rec.plain = o.plain
+        a.c.whole_std = o.whole_std
+        if o.only_file.len > 0 { a.c.only_file = a.c.canon("$(o.only_file)") }
+        a.c.look_at("$(root)")
+        a.c.rec.on = false
+        a.c.cur = 0
+        a.c.failed = false
+        for u in a.c.units {
+            f := a.file_named(u.file, paths)
+            src := a.c.read_source(u.file) else ""
+            a.lines.insert(f, lines_of(src))
+            m := a.c.declared_name(norm_mod(u.module_name), a.c.is_std(u.file))
+            a.module_of.insert(f, m)
+            if a.c.is_std(u.file) { a.std_files.insert(f) }
+            if m.len == 0 { continue }
+            a.add_module(m, f)
+            for n in a.c.modules_in(u.file) { a.add_module(n, f) }            // `module core::vector, vector`
+        }
+        core::sort::sort_with(a.modules.as_slice(), before_module)
+        if !a.lines.contains(root) { src := a.c.read_source("$(root)") else ""; a.lines.insert(root, lines_of(src)) }
+        for x in a.c.rec.files { f := a.file_named(x, paths); if !a.lines.contains(f) { src := a.c.read_source(x) else ""; a.lines.insert(f, lines_of(src)) } }
+        a.collect(paths)
+        for l in a.c.rec.locals {
+            key := rec_key("l", l.file, l.pos, l.name)
+            if a.by_key.contains(key) { continue }
+            a.add_def(Def { key: key, name: l.name, kind: if l.param then DefKind::param else DefKind::local, is_mut: l.is_mut, ty: l.ty, loc: nowhere(), .. }, l.file, l.pos, paths)
+        }
+        mut seen: core::map::HashSet[Text]
+        for r in a.c.rec.refs {
+            l := a.locate(r.file, r.pos, r.name, paths)
+            if !l.valid() || !seen.insert("$(l.file):$(l.line):$(l.col)|$(r.key)") { continue }
+            a.refs.push_back(Ref { loc: l, key: r.key, ty: r.ty })
+        }
+        nothing: Vector[RecRef]
+        nobody: Vector[RecLocal]
+        a.c.rec.refs = nothing
+        a.c.rec.locals = nobody
+        mut keys: Vector[Text]
+        for d in a.defs { keys.push_back(d.key) }
+        core::sort::sort(keys.as_slice())
+        for k in keys { i := a.by_key.get(k) else { continue }; a.order.push_back(*i) }
+        a.take_notes(paths)
+        // what takes most of the memory is not needed any more
+        a.c.funcs_out = Buf { .. }
+        a.c.globals_out = Buf { .. }
+        a.c.thunks_out = Buf { .. }
+        a.c.decls_out = Buf { .. }
+    }
+    func take_notes(paths: &Paths) {
+        mut seen: core::map::HashSet[Text]
+        diags := take(&a.c.diags)
+        for e in diags {
+            if e.silent { continue }
+            mut n := Note { file: a.file_named(if e.file.len == 0 || e.file == "?" then "$(a.root)" else e.file, paths), msg: "$(e.msg)", hint: "$(e.hint)", warning: e.warning, line: pos_line(e.pos) as i32 - 1, col: larger(pos_col(e.pos) as i64 - 1, 0) as i32, .. }
+            l := a.text_lines(n.file)
+            if n.line < 0 {                                    // no position: the import it is about, or the top of the file
+                n.line = 0
+                n.col = 0
+                q := n.msg.find("module '")
+                if q {
+                    rest := cut(n.msg, q + 8, n.msg.len)
+                    name := cut(rest, 0, rest.find("'") else rest.len)
+                    for i in 0..l.count() {
+                        s := l.line(i as i32)
+                        p := s.find("import") else { continue }
+                        if find_word(s, name, p as i32).not_none() { n.line = i as i32; n.col = p as i32; break }
+                    }
+                }
+            }
+            t := l.line(n.line)
+            mut end := n.col as usize
+            if end < t.len && starts_name(t.data[end]) { end += 1; for end < t.len && is_word(t.data[end]) { end += 1 } }
+            else if end < t.len { end += 1 }
+            else if n.col > 0 { n.col -= 1 }
+            n.end = larger(end as i64, n.col as i64 + 1) as i32
+            if seen.insert("$(n.file):$(n.line):$(n.col):$(n.msg)") { a.notes.push_back(n) }
+        }
+    }
+    func collect(paths: &Paths) {
+        c := &a.c
+        for st in 0..2 {
+            table := if st == 0 then &c.funcs else &c.methods
+            for n in sorted_keys(table) {
+                same := table.get(n) else { continue }
+                for id in same {
+                    f := c.ast.fun(id)
+                    if f.name.len == 0 { continue }
+                    a.add_def(Def { key: rec_key("f", f.file, f.pos, f.name), name: f.name, kind: if f.has_receiver then DefKind::method else DefKind::function, decl: id, module_name: f.module_name, is_pub: f.is_pub,
+                        container: if f.has_receiver && f.recv_type != 0 then c.type_text(f.recv_type) else "", loc: nowhere(), .. }, f.file, f.pos, paths)
+                }
+            }
+        }
+        for x in c.structs.all {
+            d := c.ast.structs.at(x.id)
+            key := rec_key("s", d.file, d.pos, d.name)
+            a.add_def(Def { key: key, name: d.name, kind: DefKind::record, decl: x.id, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, d.pos, paths)
+            for i, f in d.fields { a.add_def(Def { key: "$(key).$(f.name)", name: f.name, kind: DefKind::field, decl: x.id, at: i, container: d.name, module_name: d.module_name, is_pub: f.is_pub, is_mut: f.is_mut, loc: nowhere(), .. }, d.file, if f.pos != 0 then f.pos else d.pos, paths) }
+        }
+        for ids in c.traits.values() { for id in ids {
+            d := c.ast.traits.at(id)
+            a.add_def(Def { key: rec_key("t", d.file, d.pos, d.name), name: d.name, kind: DefKind::trait, decl: id, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, d.pos, paths)
+            if c.rec.plain { continue }
+            for st in 0..2 { for m in (if st == 0 then &d.methods else &d.statics) {
+                f := c.ast.fun(m)
+                a.add_def(Def { key: rec_key("f", d.file, f.pos, f.name), name: f.name, kind: DefKind::method, decl: m, container: d.name, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, f.pos, paths)
+            } }
+        } }
+        for x in c.enums.all {
+            d := c.ast.enums.at(x.id)
+            key := rec_key("e", d.file, d.pos, d.name)
+            a.add_def(Def { key: key, name: d.name, kind: DefKind::choice, decl: x.id, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, d.pos, paths)
+            for i, m in d.members { a.add_def(Def { key: "$(key).$(m.name)", name: m.name, kind: DefKind::member, decl: x.id, at: i, container: d.name, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, if m.pos != 0 then m.pos else d.pos, paths) }
+        }
+        for x in c.variants.all {
+            d := c.ast.variants.at(x.id)
+            key := rec_key("v", d.file, d.pos, d.name)
+            a.add_def(Def { key: key, name: d.name, kind: DefKind::variant, decl: x.id, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, d.pos, paths)
+            for i, m in d.cases { a.add_def(Def { key: "$(key).$(m.name)", name: m.name, kind: DefKind::case, decl: x.id, at: i, container: d.name, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, if m.pos != 0 then m.pos else d.pos, paths) }
+        }
+        for x in c.aliases.all {
+            d := c.ast.aliases.at(x.id)
+            a.add_def(Def { key: rec_key("a", d.file, d.pos, d.name), name: d.name, kind: DefKind::alias, decl: x.id, module_name: d.module_name, is_pub: d.is_pub, loc: nowhere(), .. }, d.file, d.pos, paths)
+        }
+        for x in c.consts.all {
+            d := c.ast.consts.at(x.id)
+            a.add_def(Def { key: rec_key("c", d.file, d.pos, d.name), name: d.name, kind: if d.is_var then DefKind::global else DefKind::constant, decl: x.id, module_name: d.module_name, is_pub: d.is_pub, is_mut: d.is_mut, loc: nowhere(), .. }, d.file, d.pos, paths)
+        }
+    }
+}
+func before_module(a: &ModuleFiles, b: &ModuleFiles) -> bool { return a.name < b.name }
+
+for a: Analysis => {
+    func def(key: Text) -> ?&Def { i := a.by_key.get(key) else { return none }; return &a.defs.as_slice()[*i] }
+    // the name at a position; the shortest one when several overlap
+    func ref_at(file: Text, line: i32, col: i32) -> ?&Ref {
+        rs := a.refs.as_slice()
+        mut best := rs.len
+        for i in 0..rs.len { if rs[i].loc.has(line, col) && rs[i].loc.file == file && (best == rs.len || rs[i].loc.len < rs[best].loc.len) { best = i } }
+        if best == rs.len { return none }
+        return &rs[best]
+    }
+    func def_at(file: Text, line: i32, col: i32) -> ?&Def {
+        ds := a.defs.as_slice()
+        for i in a.order { if ds[i].loc.has(line, col) && ds[i].loc.file == file { return &ds[i] } }
+        return none
+    }
+    func module_files(name: Text) -> ?&Vector[Text] {
+        ms := a.modules.as_slice()
+        for i in 0..ms.len { if ms[i].name == name { return &ms[i].files } }
+        return none
+    }
+    func knows(file: Text) -> bool { for r in a.refs { if r.loc.file == file { return true } }; for d in a.defs { if d.loc.file == file { return true } }; return false }
+    func module_named(file: Text) -> Text { m := a.module_of.get(file) else { return "" }; return *m }
+    // the declaration of a type, through references, optionals, ...
+    func def_of_type(t0: usize) -> ?&Def {
+        mut t := t0
+        for _i in 0..8 {
+            if t == 0 { return none }
+            y := a.c.y(t)
+            if y.kind == Kind::record { d := a.c.ast.structs.at(a.c.si(t).decl); return a.def(rec_key("s", d.file, d.pos, d.name)) }
+            if y.kind == Kind::choice { d := a.c.ast.enums.at(y.decl); return a.def(rec_key("e", d.file, d.pos, d.name)) }
+            if y.kind == Kind::union_of && a.c.vi(t).decl != 0 { d := a.c.ast.variants.at(a.c.vi(t).decl); return a.def(rec_key("v", d.file, d.pos, d.name)) }
+            t = y.elem
+        }
+        return none
+    }
+    func behind_refs(t0: usize) -> usize {
+        mut t := t0
+        for _i in 0..8 { k := a.c.k(t); if t != 0 && (k == Kind::reference || (k == Kind::pointer && a.c.k(a.c.y(t).elem) == Kind::record)) { t = a.c.y(t).elem } else { break } }
+        return t
+    }
+}

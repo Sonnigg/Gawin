@@ -2,19 +2,52 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vscode/main/extensions/theme-defaults/syntaxes/grammar.schema.json",
   "name": "Gawin",
   "scopeName": "source.gawin",
-  "fileTypes": ["g", "gw"],
+  "fileTypes": [
+    "g",
+    "gw"
+  ],
   "patterns": [
-    { "include": "#block-comment" },
-    { "include": "#line-comment" },
-    { "include": "#strings" },
-    { "include": "#numbers" },
-    { "include": "#keywords" },
-    { "include": "#types" },
-    { "include": "#constants" },
-    { "include": "#operators" },
-    { "include": "#identifiers" }
+    {
+      "include": "#block-comment"
+    },
+    {
+      "include": "#line-comment"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#identifiers"
+    }
   ],
   "repository": {
+    "mention": {
+      "patterns": [
+        {
+          "name": "constant.language.internal.modifier.file.gawin",
+          "match": "@GRT\\-GW"
+        },
+        {
+          "name": "constant.language.internal.modifier.file.gawin",
+          "match": "@(?:GRT-BROWSER|wasm32|win(?:32|64|-arm64|-arm32)|linux(?:32|64|-arm64|-arm32|-x64|-x86)|windows-(?:x64|x86|arm64|arm32)|browser-wasm32|none-(?:x64|arm64))(?![\\w-])"
+        }
+      ]
+    },
     "block-comment": {
       "patterns": [
         {
@@ -22,7 +55,12 @@
           "begin": "/\\*",
           "end": "\\*/",
           "patterns": [
-            { "include": "#block-comment" }
+            {
+              "include": "#mention"
+            },
+            {
+              "include": "#block-comment"
+            }
           ]
         }
       ]
@@ -31,7 +69,13 @@
       "patterns": [
         {
           "name": "comment.line.double-slash.gawin",
-          "match": "//.*"
+          "begin": "//",
+          "end": "\n",
+          "patterns": [
+            {
+              "include": "#mention"
+            }
+          ]
         }
       ]
     },
@@ -94,14 +138,30 @@
           "begin": "\\$\\(",
           "end": "\\)",
           "patterns": [
-            { "include": "#comments" },
-            { "include": "#strings" },
-            { "include": "#numbers" },
-            { "include": "#keywords" },
-            { "include": "#types" },
-            { "include": "#constants" },
-            { "include": "#operators" },
-            { "include": "#identifiers" }
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#keywords"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#constants"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "include": "#identifiers"
+            }
           ]
         }
       ]
@@ -134,7 +194,7 @@
         },
         {
           "name": "storage.modifier.gawin",
-          "match": "\\b(?:func|pub|public|exposed|enum|struct|variant|module|import|type|mut|const|panic|atomic|static)\\b"
+          "match": "\\b(?:func|dyn|pub|public|exposed|enum|struct|variant|module|import|type|mut|const|union|extern|panic|atomic|static|sizeof|typeof)\\b"
         }
       ]
     },
@@ -142,7 +202,7 @@
       "patterns": [
         {
           "name": "storage.type.gawin",
-          "match": "\\b(?:str|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|f128|bool|void|usize|size)\\b|\\b(ptr|addrof|deref)\\b\\s*(?=\\[)"
+          "match": "\\b(?:str|wstr|nwstr|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|f128|bool|void|usize|isize|size|char)\\b|\\b(ptr|addrof|deref)\\b\\s*(?=\\[)"
         }
       ]
     },
@@ -151,6 +211,10 @@
         {
           "name": "constant.language.gawin",
           "match": "\\b(?:true|false|none)\\b"
+        },
+        {
+          "name": "constant.language.internal.gawin",
+          "match": "\\b(?:__OS_DEFAULT|__MYOS|__ARCH|__TARGET|__iterator|__PTR_SIZE|__STD_TYPE|__xortype|__ABI|__LLVM|__PACK|__FORMAT|__UNSAFE|__COMPILE_STOP|__KIND|__SIGNED|__BITS|__HAS_DROP|__HAS|__LINE|__FILE)\\b"
         }
       ]
     },
@@ -169,6 +233,12 @@
           "begin": "(?<=\\b(?:module|import)\\s+)",
           "end": "$",
           "patterns": [
+            {
+              "include": "#block-comment"
+            },
+            {
+              "include": "#line-comment"
+            },
             {
               "match": "\\b[a-z_][a-z0-9_]*\\b(\\s+(?=\\()|(?=\\())",
               "name": "entity.name.function.gawin"

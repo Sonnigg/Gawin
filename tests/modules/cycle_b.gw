@@ -1,0 +1,4 @@
+module cycle_b
+import cycle_a
+
+pub func pong(n: i32) -> i32 { if n == 0 { return 0 }; return cycle_a::ping(n - 1) + 10 }

@@ -1,0 +1,28 @@
+// large arrays and structs are copied as memory, not element by element
+struct Page { data: [5000]u32  n: i32 }
+mut a: [5000]u32
+mut b: [5000]u32
+mut pages: [3]Page
+func sum(x: &[5000]u32) -> u64 { mut s: u64 = 0; for i in 0..5000 { s += x[i] as u64 }; return s }
+func change(p: &Page) { *mut p.data[1] = 7; *mut p.n += 1 }
+func main() {
+    for i in 0..5000 { a[i] = i as u32 }
+    b = a
+    a[0] = 1000000
+    println(sum(&a), " ", sum(&b))
+    mut mine := a                        // a copy of its own
+    a[1] = 5
+    println(sum(&mine), " ", sum(&a))
+    mine = mine                          // onto itself
+    println(sum(&mine))
+    pages[1] = Page { data: b, n: 3 }
+    pages[2] = pages[1]
+    pages[1].data[0] = 9
+    pages[0] = pages[2]
+    change(&pages[0])
+    println(sum(&pages[0].data), " ", pages[0].n, " ", sum(&pages[1].data), " ", sum(&pages[2].data), " ", pages[2].n)
+    mut x := pages[0]
+    y := x
+    x.n = 50
+    println(x.n, " ", y.n, " ", sum(&y.data))
+}

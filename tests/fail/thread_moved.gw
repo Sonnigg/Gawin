@@ -1,0 +1,5 @@
+// error: use of moved value 'v'
+import thread
+import core::vector
+func work(v: core::vector::Vector[i32]) -> usize { return v.len() }
+func main() { mut v: core::vector::Vector[i32]; v.push_back(1); t := thread::start(work, v) else { return }; v.push_back(2); println(t.join()) }

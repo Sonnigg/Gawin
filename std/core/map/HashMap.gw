@@ -1,0 +1,442 @@
+module std::core::map, core::map, map
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+//
+// HashMap[K, V] and HashSet[T]
+//
+//     mut ages := core::map::HashMap[str, i32]::new()
+//     ages.insert("ada", 36)
+//     ages.insert("alan", 41)
+//     a := ages.get("ada") else { return }          // ?&i32: a reference into the map
+//     for e in ages.entries() { println("$(e.key) = $(e.value)") }
+//
+// Keys need `hash() -> u64` and `==`. This module gives hash() to every integer type, bool, char, str and String;
+// a struct used as a key only needs a `hash()` of its own (combine its fields with core::map::hash_combine).
+//
+// The table uses open addressing with linear probing over a power-of-two number of slots. Each slot remembers its
+// key's hash: 0 = empty, 1 = removed (a tombstone), anything else = in use. The table grows (doubles) once in-use
+// slots plus tombstones pass 7/8 of it, and is rebuilt at its size when tombstones alone fill 1/4 of it.
+//
+// The map owns its keys and values: insert() moves them in, remove() hands the value back, replacing a value hands
+// back the old one, and dropping the map drops whatever is left. Lookups take the key by value (for str and integer
+// keys that is free; pass a clone of an owned key). get() returns a reference into the table, valid until the map
+// is next changed. Iteration order is the order of the slots, not the order of insertion.
+//
+// The hashes are fixed (no random seed): fast and reproducible, but not hardened against inputs chosen to collide.
+
+//
+// Hashing
+//
+
+// the splitmix64 finalizer: spreads every input bit over the whole result
+pub func mix64(x: u64) -> u64 {
+    mut z := x
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+// combine the hash of one more field into `seed` (order matters: hash_combine(a, b) != hash_combine(b, a))
+pub func hash_combine(seed: u64, h: u64) -> u64 {
+    return mix64(seed ^ (h +% 0x9E3779B97F4A7C15 +% (seed << 6) +% (seed >> 2)))
+}
+
+// FNV-1a over the code units, then mixed
+pub func hash_units(units: []type CodeUnit) -> u64 {
+    mut h: u64 = 0xCBF29CE484222325
+    for i: usize := 0; i < units.len; i += 1 {
+        h = (h ^ (units[i] as u64)) *% 0x100000001B3
+    }
+    return mix64(h ^ (units.len as u64))
+}
+
+for x: u8, u16, u32, u64, usize, i8, i16, i32, i64, isize => {
+    pub func hash() -> u64 {
+        return mix64(x as u64)
+    }
+}
+
+for x: char => {
+    pub func hash() -> u64 {
+        return mix64(x as u64)
+    }
+}
+
+for x: bool => {
+    pub func hash() -> u64 {
+        return if x then 0x2545F4914F6CDD1D else 0x5851F42D4C957F2D
+    }
+}
+
+for s: core::strings::str[type CodeUnit] => {
+    pub func hash() -> u64 {
+        return hash_units(s.units())
+    }
+}
+
+for s: core::strings::String[type CodeUnit] => {
+    pub func hash() -> u64 {
+        return hash_units(s.units())
+    }
+}
+
+//
+// HashMap
+//
+
+const #EMPTY: u64 = 0
+const #REMOVED: u64 = 1
+const #MIN_SLOTS: usize = 8
+
+// the hash a slot stores: never 0 or 1
+func #slot_hash(h: u64) -> u64 {
+    return if h < 2 then h + 2 else h
+}
+
+// smallest power of two >= n (and >= #MIN_SLOTS)
+func #round_slots(n: usize) -> usize {
+    mut c := #MIN_SLOTS
+    for c < n { c = c * 2 }
+    return c
+}
+
+pub unsafe {
+    pub struct HashMap[type K: core::traits::Hash, type V] {
+        hashes: ptr[u64],   // one per slot; #EMPTY, #REMOVED or a key's #slot_hash
+        keys  : ptr[K],
+        vals  : ptr[V],
+        len   : usize,      // entries
+        used  : usize,      // entries + tombstones
+        slots : usize       // 0 (nothing allocated yet) or a power of two
+    }
+
+    // one entry, seen through references (valid until the map is next changed)
+    pub struct Entry[type K, type V] {
+    pub:
+        key  : &K
+        value: &V
+    }
+
+    pub struct MapIter[type K, type V] {
+        hashes: ptr[u64],
+        keys  : ptr[K],
+        vals  : ptr[V],
+        slots : usize,
+        pos   : usize
+    }
+
+    pub struct MapKeys[type K] {
+        hashes: ptr[u64],
+        keys  : ptr[K],
+        slots : usize,
+        pos   : usize
+    }
+
+    pub struct MapValues[type V] {
+        hashes: ptr[u64],
+        vals  : ptr[V],
+        slots : usize,
+        pos   : usize
+    }
+}
+
+for static HashMap[type K, type V] => {
+    // an empty map; with a capacity, room for that many entries is allocated up front
+    pub func new(capacity: usize = 0) -> HashMap[K, V], ?void(!!core::strings::str) {
+        mut m := HashMap[K, V] { hashes: null_ptr() as ptr[u64], keys: null_ptr() as ptr[K], vals: null_ptr() as ptr[V], len: 0, used: 0, slots: 0 }
+        if capacity > 0 {
+            m.reserve(capacity) else { return core::errors::!!Error(err) }
+        }
+        return m
+    }
+
+    pub unsafe {
+        __ABI pub func drop(mut inst: HashMap[K, V]) -> void {
+            if inst.slots == 0 { return }
+            for i: usize := 0; i < inst.slots; i += 1 {
+                if inst.hashes[i] >= 2 {
+                    __DROP_IN_PLACE(inst.keys[i])
+                    __DROP_IN_PLACE(inst.vals[i])
+                }
+            }
+            free_grt(inst.hashes as ptr[void])
+            free_grt(inst.keys as ptr[void])
+            free_grt(inst.vals as ptr[void])
+            inst.slots = 0
+            inst.len = 0
+            inst.used = 0
+        }
+    }
+}
+
+for m: HashMap[type K, type V] => {
+    pub func len() -> usize {
+        return m.len
+    }
+
+    pub func is_empty() -> bool {
+        return m.len == 0
+    }
+
+    // entries the map holds before it has to grow
+    pub func capacity() -> usize {
+        return m.slots - m.slots / 8
+    }
+
+    // the slot holding `key`, or m.slots
+    func #find_slot(key: K, h: u64) -> usize {
+        if m.slots == 0 { return 0 }
+        mask := m.slots - 1
+        mut at := (h as usize) & mask
+        unsafe {
+            for {
+                sh := m.hashes[at]
+                if sh == #EMPTY { return m.slots }
+                if sh == h && m.keys[at] == key { return at }
+                at = (at + 1) & mask
+            }
+        }
+        return m.slots
+    }
+
+    pub func contains(key: K) -> bool {
+        h := #slot_hash(key.hash())
+        return m.#find_slot(key, h) < m.slots
+    }
+
+    // a reference to the value stored for `key`
+    pub func get(key: K) -> ?&V {
+        h := #slot_hash(key.hash())
+        i := m.#find_slot(key, h)
+        if i >= m.slots { return none }
+        unsafe { return &m.vals[i] }
+    }
+
+    // iterate with `for e in m.entries() { e.key, e.value }`
+    pub func entries() -> MapIter[K, V] {
+        return MapIter[K, V] { hashes: m.hashes, keys: m.keys, vals: m.vals, slots: m.slots, pos: 0 }
+    }
+
+    pub func keys() -> MapKeys[K] {
+        return MapKeys[K] { hashes: m.hashes, keys: m.keys, slots: m.slots, pos: 0 }
+    }
+
+    pub func values() -> MapValues[V] {
+        return MapValues[V] { hashes: m.hashes, vals: m.vals, slots: m.slots, pos: 0 }
+    }
+}
+
+for *mut m: HashMap[type K, type V] => {
+    // make room for `additional` more entries without growing again
+    pub func reserve(additional: usize) -> void, ?void(!!core::strings::str) {
+        need := m.len + additional
+        if need * 8 < m.slots * 7 { return }
+        m.#rebuild(#round_slots(need + need / 7 + 1)) else { return core::errors::!!Error(err) }
+    }
+
+    // move every entry into a fresh table of `n` slots (drops the tombstones)
+    func #rebuild(n: usize) -> void, ?void(!!core::strings::str) {
+        unsafe {
+            nh := malloc_grt(sizeof(u64) * n) as ptr[u64] else {
+                return core::errors::!!Error("[ERROR]: Not enough memory available for allocation (HashMap rebuild failure malloc_grt).")
+            }
+            nk := malloc_grt(sizeof(K) * n) as ptr[K] else {
+                free_grt(nh as ptr[void])
+                return core::errors::!!Error("[ERROR]: Not enough memory available for allocation (HashMap rebuild failure malloc_grt).")
+            }
+            nv := malloc_grt(sizeof(V) * n) as ptr[V] else {
+                free_grt(nh as ptr[void])
+                free_grt(nk as ptr[void])
+                return core::errors::!!Error("[ERROR]: Not enough memory available for allocation (HashMap rebuild failure malloc_grt).")
+            }
+            memset(nh as ptr[u8], 0, sizeof(u64) * n)
+            mask := n - 1
+            for i: usize := 0; i < m.slots; i += 1 {
+                sh := m.hashes[i]
+                if sh < 2 { continue }
+                mut j := (sh as usize) & mask
+                for nh[j] != #EMPTY { j = (j + 1) & mask }
+                nh[j] = sh
+                // raw byte moves: the entry changes place, nothing is dropped or copied
+                memcpy((nk + j) as ptr[u8], (m.keys + i) as ptr[u8], sizeof(K))
+                memcpy((nv + j) as ptr[u8], (m.vals + i) as ptr[u8], sizeof(V))
+            }
+            if m.slots > 0 {
+                free_grt(m.hashes as ptr[void])
+                free_grt(m.keys as ptr[void])
+                free_grt(m.vals as ptr[void])
+            }
+            m.hashes = nh
+            m.keys = nk
+            m.vals = nv
+            m.slots = n
+            m.used = m.len
+        }
+    }
+
+    // store `value` for `key`; hands back the value it replaces
+    pub func insert(key: K, value: V) -> ?V, ?void(!!core::strings::str) {
+        h := #slot_hash(key.hash())
+        if (m.used + 1) * 8 > m.slots * 7 {
+            // mostly tombstones: rebuild at the same size, otherwise double
+            n := if m.slots > 0 && m.len * 2 < m.slots then m.slots else #round_slots(m.slots * 2)
+            m.#rebuild(n) else { return core::errors::!!Error(err) }
+        }
+        mask := m.slots - 1
+        mut at := (h as usize) & mask
+        mut free := m.slots             // first tombstone met on the way
+        mut found := false
+        unsafe {
+            for {
+                sh := m.hashes[at]
+                if sh == #EMPTY { break }
+                if sh == #REMOVED {
+                    if free == m.slots { free = at }
+                } else if sh == h && m.keys[at] == key {
+                    found = true
+                    break
+                }
+                at = (at + 1) & mask
+            }
+            if found {
+                mut old: V                  // moved out, as raw bytes: reading a str would make a second reference to it
+                memcpy(&old as ptr[u8], (m.vals + at) as ptr[u8], sizeof(V))
+                m.vals[at] = value          // moved in; `key` is dropped (the stored key stays)
+                return old
+            }
+            if free < m.slots {
+                at = free
+            } else {
+                m.used += 1
+            }
+            m.hashes[at] = h
+            m.keys[at] = key
+            m.vals[at] = value
+        }
+        m.len += 1
+        return none
+    }
+
+    // take the entry for `key` out of the map; hands back its value
+    pub func remove(key: K) -> ?V {
+        h := #slot_hash(key.hash())
+        i := m.#find_slot(key, h)
+        if i >= m.slots { return none }
+        unsafe {
+            m.hashes[i] = #REMOVED
+            __DROP_IN_PLACE(m.keys[i])
+            mut old: V                       // moved out, as raw bytes: reading a str would make a second reference to it
+            memcpy(&old as ptr[u8], (m.vals + i) as ptr[u8], sizeof(V))
+            m.len -= 1
+            if m.len == 0 {                  // nothing left: every slot can be empty again
+                memset(m.hashes as ptr[u8], 0, sizeof(u64) * m.slots)
+                m.used = 0
+            }
+            return old
+        }
+    }
+
+    // drop every entry; the table keeps its size
+    pub func clear() -> void {
+        unsafe {
+            for i: usize := 0; i < m.slots; i += 1 {
+                if m.hashes[i] >= 2 {
+                    __DROP_IN_PLACE(m.keys[i])
+                    __DROP_IN_PLACE(m.vals[i])
+                }
+                m.hashes[i] = #EMPTY
+            }
+        }
+        m.len = 0
+        m.used = 0
+    }
+}
+
+for *mut it: MapIter[type K, type V] => {
+    pub func next() -> ?Entry[K, V] {
+        unsafe {
+            for it.pos < it.slots {
+                i := it.pos
+                it.pos += 1
+                if it.hashes[i] >= 2 { return Entry[K, V] { key: &it.keys[i], value: &it.vals[i] } }
+            }
+        }
+        return none
+    }
+}
+
+for *mut it: MapKeys[type K] => {
+    pub func next() -> ?&K {
+        unsafe {
+            for it.pos < it.slots {
+                i := it.pos
+                it.pos += 1
+                if it.hashes[i] >= 2 { return &it.keys[i] }
+            }
+        }
+        return none
+    }
+}
+
+for *mut it: MapValues[type V] => {
+    pub func next() -> ?&V {
+        unsafe {
+            for it.pos < it.slots {
+                i := it.pos
+                it.pos += 1
+                if it.hashes[i] >= 2 { return &it.vals[i] }
+            }
+        }
+        return none
+    }
+}
+
+//
+// HashSet
+//
+
+pub struct HashSet[type T: core::traits::Hash] {
+    map: HashMap[T, bool]
+}
+
+for static HashSet[type T] => {
+    pub func new(capacity: usize = 0) -> HashSet[T], ?void(!!core::strings::str) {
+        return HashSet[T] { map: HashMap[T, bool]::new(capacity) else { return core::errors::!!Error(err) } }
+    }
+}
+
+for s: HashSet[type T] => {
+    pub func len() -> usize {
+        return s.map.len()
+    }
+
+    pub func is_empty() -> bool {
+        return s.map.is_empty()
+    }
+
+    pub func contains(value: T) -> bool {
+        return s.map.contains(value)
+    }
+
+    pub func iter() -> MapKeys[T] {
+        return s.map.keys()
+    }
+}
+
+for *mut s: HashSet[type T] => {
+    // true if `value` was not in the set yet
+    pub func insert(value: T) -> bool, ?void(!!core::strings::str) {
+        old := s.map.insert(value, true) else { return core::errors::!!Error(err) }
+        return old == none
+    }
+
+    // true if `value` was in the set
+    pub func remove(value: T) -> bool {
+        old := s.map.remove(value)
+        return old != none
+    }
+
+    pub func clear() -> void {
+        s.map.clear()
+    }
+}

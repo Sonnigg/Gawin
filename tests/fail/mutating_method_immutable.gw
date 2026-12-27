@@ -1,0 +1,4 @@
+// error: cannot call mutating method 'bump' on an immutable value
+struct Counter { n: i32 }
+for mut c: Counter => { func bump() { c.n += 1 } }
+func main() { c := Counter { n: 0 }; c.bump(); println(c.n) }

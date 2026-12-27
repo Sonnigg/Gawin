@@ -1,0 +1,29 @@
+// atomic globals and fields: every kind of type, +=, the other operators, the methods, overflow
+enum Phase { off, on, over }
+struct Stats { pub: atomic hits: u32  name: str }
+atomic mut n: i32 := 5
+atomic mut big: u64
+atomic mut small: u8 = 250
+atomic mut flag: bool
+atomic mut f: f32 = 1.5
+atomic mut phase: Phase = Phase::off
+atomic mut where_: ptr[i32]
+pub atomic mut shown: i64 = -3
+func main() {
+    n += 1; n -= 3; n *= 7
+    a := n.fetch_add(10); b := n.swap(4); c := n.compare_swap(4, 9); d := n.compare_swap(4, 1)
+    println(a, " ", b, " ", c, " ", d, " ", n)
+    big = 18446744073709551615; big -= 5; big = big >> 1; big |= 1; big ^= 2; big &= 255
+    small +%= 10
+    println(big, " ", small, " ", shown)
+    flag = true; was := flag.swap(false); println(was, " ", flag, " ", if flag then 1 else 2)
+    f *= 2.0; f += 0.25; println(f)
+    phase = Phase::on; ok := phase.compare_swap(Phase::on, Phase::over); println(ok, " ", phase, " ", match phase { Phase::over then "over"  default then "?" })
+    mut s := Stats { hits: 1, name: "x" }
+    s.hits += 4; h := s.hits.fetch_add(1); println(h, " ", s.hits)
+    mut x := 7
+    unsafe { where_ = &x as ptr[i32]; *where_ = 8 }
+    println(x)
+    n = 2147483647
+    n += 1
+}

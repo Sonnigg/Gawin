@@ -1,0 +1,4 @@
+// error: function '#twice' is private to the file visshapes.gw
+import "../modules/visshapes"
+import "../modules/bad/visbad"
+func main() { println(visshapes::uses_file_private()) }

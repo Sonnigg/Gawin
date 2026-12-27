@@ -1,0 +1,6 @@
+// two files, each its own module, until a third one says that both names mean the same
+// error: function 'price' is defined twice in module 'one'
+// error: struct 'Tag' is defined twice in module 'one'
+import "../modules/merge/a"
+import "../modules/merge/b"
+func main() { println(two::price()) }

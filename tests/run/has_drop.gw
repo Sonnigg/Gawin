@@ -1,0 +1,14 @@
+// __HAS_DROP(T): T has a drop(), or something inside of it does
+import core::vector
+import core::map
+struct Team { names: core::vector::Vector[str] }
+struct Person { name: str  age: i32 }
+struct File { n: i32 }
+for f: File => { func drop() { } }
+struct Plain { a: i32  b: [3]f64 }
+variant V { A(i32), B(core::vector::Vector[i32]) }
+func q[type T]() { println("$(T): ", __HAS_DROP(T)) }
+func main() {
+    q[i32](); q[str](); q[Person](); q[Plain](); q[ptr[Team]](); q[&Team]()
+    q[core::vector::Vector[i32]](); q[Team](); q[File](); q[V](); q[core::map::HashMap[str, i32]]()
+}

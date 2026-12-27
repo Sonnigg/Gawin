@@ -1,0 +1,16 @@
+func main() {
+    mut v := core::vector::Vector[i32]::new(2) else { println("alloc failed: $(err)"); return }
+    v.push_back(10)
+    v.push_back(20)
+    v.push_back(30)
+    println("len=$(v.len()) cap=$(v.cap())")
+    x := v.oat(1) else -1
+    y := v.oat(9) else -1
+    println("at1=$(x) at9=$(y)")
+    s := v.as_slice()
+    println(s)
+    sub := v.sub_vec(1, none) else { println("sub failed"); return }
+    println("sub len=$(sub.len())")
+    c := v.clone()
+    println("clone len=$(c.len())")
+}

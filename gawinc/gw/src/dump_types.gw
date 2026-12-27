@@ -1,0 +1,169 @@
+// `gawinc --dump-types file.gw`: what the compiler knows after loading a program, before any code is generated: the same
+// text as gawinc/src/dump_types.hpp writes.
+module gawinc
+import core::vector
+
+func place(p: u32) -> Text { return "$(pos_line(p)):$(pos_col(p))" }
+func failure(e: &Diag) -> Text { return "error $(e.file):$(place(e.pos)) $(e.msg) [$(e.hint)]" }
+func joined(v: &Vector[Text]) -> Text { mut s: Text = ""; for x in v { s = "$(s) $(x)" }; return s }
+func sorted_texts(v: &Vector[Text]) -> Vector[Text] { r := v.clone(); core::sort::sort(r.as_slice()); return r }
+func hex16(v: u64) -> Text {
+    digits: Text := "0123456789abcdef"
+    mut s := String[u8]::new(16) else { return "" }
+    for i in 0..16 { s.push(digits.data[((v >> ((15 - i) * 4) as u64) & 15) as usize]) }
+    return "$(s)"
+}
+func value_text(v: Const) -> Text {
+    return match v {
+        Const::Int(i) then "int $(i)"
+        Const::Float(f) then "float $(hex16(f64_to_bits(f)))"
+        Const::Bool(b) then if b then "true" else "false"
+        Const::Str(s) then "str $(s.len) $(s)"
+    }
+}
+
+struct TypesDump {
+    c: &Compiler
+    o: String[u8]
+    nothing: Subst
+    no_args: Vector[usize]
+}
+for *mut d: TypesDump => {
+    func line(s: Text) { d.o.push_str(s); d.o.push('\n') }
+    func struct_text(id: usize) -> Text, !!Diag {
+        x := d.c.ast.structs.at(id)
+        t := d.c.struct_inst(id, &d.no_args, x.pos, x.file) else { return !!Error(err) }
+        d.c.define_struct(t) else { return !!Error(err) }
+        si := d.c.struct_infos.at(d.c.types.at(t).info)
+        mut s: Text = "$(d.c.show(t)) size $(si.size) align $(si.align)$(if si.is_union then " union" else "") {"
+        for i, f in si.fields { s = "$(s) $(f.name): $(d.c.show(f.ty))$(if f.is_mut then " mut" else "") #$(si.ll_idx.as_slice()[i]);" }
+        return "$(s) }"
+    }
+    func variant_text(id: usize) -> Text, !!Diag {
+        x := d.c.ast.variants.at(id)
+        t := d.c.variant_inst(id, &d.no_args, x.pos, x.file) else { return !!Error(err) }
+        d.c.define_variant(t) else { return !!Error(err) }
+        l := d.c.layout(t) else { return !!Error(err) }
+        vi := d.c.var_infos.at(d.c.types.at(t).info)
+        mut s: Text = "$(d.c.show(t)) words $(vi.words) size $(l.size)"
+        for k in vi.cases { s = "$(s) $(k.name)$(if k.is_err then "!" else "")("; for p in k.payload { s = "$(s) $(d.c.show(p))" }; s = "$(s) )" }
+        return s
+    }
+    func enum_text(id: usize) -> Text, !!Diag {
+        x := d.c.ast.enums.at(id)
+        mut s: Text = d.c.show(d.c.enum_ty(id))
+        for m in x.members {
+            s = "$(s) $(m.name)"
+            if m.value == 0 { continue }
+            v := d.c.ceval(m.value, x.file) else { return !!Error(err) }
+            s = "$(s)=$(shown_value(v, "?"))"
+        }
+        return s
+    }
+    func abilities(t: usize) -> Text, !!Diag {
+        names := d.c.method_names(t) else { return !!Error(err) }
+        mut s: Text = " methods$(joined(&names)) traits"
+        for n in sorted_keys(&d.c.traits) {
+            same := d.c.traits.get(n) else { continue }
+            for i in same {
+                tr := d.c.ast.traits.at(i)
+                why := d.c.lacks(t, i) else { return !!Error(err) }
+                s = "$(s) $(tr.module_name)::$(tr.name)$(if why.len > 0 then " ($(why))" else "")"
+            }
+        }
+        return s
+    }
+    func type_of(i: usize, module_name: Text, file: str) -> Text, !!Diag {
+        t := d.c.resolve_type(i, &d.nothing, module_name, file) else { return !!Error(err) }
+        return d.c.show(t)
+    }
+    func signature(f: &FuncDecl) -> Text, !!Diag {
+        mut s: Text = "("
+        for p in f.params { t := d.type_of(p.ty, f.module_name, f.file) else { return !!Error(err) }; s = "$(s)$(if s.len > 1 then ", " else "")$(p.name): $(t)" }
+        mut r: Text = "void"
+        if f.ret != 0 { r = d.type_of(f.ret, f.module_name, f.file) else { return !!Error(err) } }
+        s = "$(s)) -> $(r)"
+        for x in f.ret_more { t := d.type_of(x, f.module_name, f.file) else { return !!Error(err) }; s = "$(s), $(t)" }
+        return s
+    }
+    func value(i: usize, file: str) -> Text, !!Diag { v := d.c.ceval(i, file) else { return !!Error(err) }; return shown_value(v, "?") }
+
+    func all() {
+        c := d.c
+        for e in c.diags { d.line(failure(&e)) }
+        for s in c.skipped_std { d.line("skipped $(s)") }
+        for u in c.units { ms := sorted_texts(c.modules_in(u.file)); d.line("file $(u.file) module $(u.module_name) declares$(joined(&ms))") }
+        mut keys: Vector[Text]
+        for k in c.module_imports.keys() { keys.push_back(*k) }
+        core::sort::sort(keys.as_slice())
+        for k in keys { ms := c.module_imports.get(k) else { continue }; l := sorted_texts(ms); d.line("imports $(k) ->$(joined(&l))") }
+        for i in c.structs.sorted() {
+            e := &c.structs.all.as_slice()[i]
+            x := c.ast.structs.at(e.id)
+            w: Text = "struct $(e.key)$(if x.is_pub then " pub" else "")"
+            if x.generics.len() > 0 { d.line("$(w) generic"); continue }
+            d.line("$(w) = $(d.struct_text(e.id) else failure(&err))")
+            if !c.is_std(x.file) { t := c.struct_inst(e.id, &d.no_args, x.pos, x.file) else 0; d.line("$(w) = $(d.abilities(t) else failure(&err))") }
+        }
+        for i in c.enums.sorted() {
+            e := &c.enums.all.as_slice()[i]
+            x := c.ast.enums.at(e.id)
+            w: Text = "enum $(e.key)$(if x.is_pub then " pub" else "")"
+            d.line("$(w) = $(d.enum_text(e.id) else failure(&err))")
+            if !c.is_std(x.file) { d.line("$(w) = $(d.abilities(c.enum_ty(e.id)) else failure(&err))") }
+        }
+        for i in c.variants.sorted() {
+            e := &c.variants.all.as_slice()[i]
+            x := c.ast.variants.at(e.id)
+            w: Text = "variant $(e.key)$(if x.is_pub then " pub" else "")"
+            if x.generics.len() > 0 { d.line("$(w) generic"); continue }
+            d.line("$(w) = $(d.variant_text(e.id) else failure(&err))")
+            if !c.is_std(x.file) { t := c.variant_inst(e.id, &d.no_args, x.pos, x.file) else 0; d.line("$(w) = $(d.abilities(t) else failure(&err))") }
+        }
+        for i in c.aliases.sorted() {
+            e := &c.aliases.all.as_slice()[i]
+            x := c.ast.aliases.at(e.id)
+            if x.generics.len() > 0 { d.line("type $(e.key) generic"); continue }
+            d.line("type $(e.key) = $(d.type_of(x.target, x.module_name, x.file) else failure(&err))")
+        }
+        for i in c.consts.sorted() {
+            e := &c.consts.all.as_slice()[i]
+            x := c.ast.consts.at(e.id)
+            w: Text = "$(if x.is_var then "global" else "const") $(e.key)"
+            if x.ty != 0 { d.line("$(w) type = $(d.type_of(x.ty, x.module_name, x.file) else failure(&err))") }
+            d.line("$(w) = $(d.value(x.value, x.file) else failure(&err))")
+        }
+        for n in sorted_keys(&c.funcs) {
+            same := c.funcs.get(n) else { continue }
+            for i in same {
+                f := c.ast.fun(i)
+                w: Text = "func $(f.module_name)::$(f.name) $(place(f.pos))"
+                if f.generics.len() > 0 { d.line("$(w) generic"); continue }
+                d.line("$(w) = $(d.signature(f) else failure(&err))")
+            }
+        }
+        for n in sorted_keys(&c.methods) {
+            same := c.methods.get(n) else { continue }
+            for i in same {
+                f := c.ast.fun(i)
+                w: Text = "method $(c.type_text(f.recv_type)).$(f.name) $(place(f.pos))"
+                if f.generics.len() > 0 || c.has_binders(f.recv_type) { d.line("$(w) generic"); continue }
+                d.line("$(w) = $(d.type_of(f.recv_type, f.module_name, f.file) else failure(&err))")
+                d.line("$(w) = $(d.signature(f) else failure(&err))")
+            }
+        }
+        for t in c.type_defs { d.line(t) }
+    }
+}
+func shown_value(v: ?Const, other: Text) -> Text { x := v else { return other }; return value_text(x) }
+
+func dump_types(tg: Target, std_dir: str, dirs: &Vector[str], file: str) -> i32 {
+    mut c := new_compiler(tg, std_dir)
+    for d in dirs { c.include_dirs.push_back(d) }
+    c.load_std() else { println(failure(&err)); return 1 }
+    c.load_file(file) else { println(failure(&err)); return 1 }
+    mut d := TypesDump { c: &c, .. }
+    d.all()
+    print(d.o)
+    return 0
+}

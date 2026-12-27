@@ -1,0 +1,6 @@
+// error: '+' joins strings; this is a 'i32'
+// help: turn it into text with "$(x)"
+func main() {
+    n := 5
+    println("count: " + n)
+}

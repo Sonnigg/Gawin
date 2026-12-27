@@ -1,0 +1,2 @@
+// error: a local variable belongs to one thread
+func main() { atomic mut x := 5 }

@@ -1,0 +1,302 @@
+module std::core::unicode, core::unicode, unicode
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+//
+// Character properties, case mapping and grapheme clusters for all of Unicode (UNICODE_VERSION, currently 17.0.0).
+// The data is in Tables.gw, generated from the Unicode Character Database by tools/gen_unicode.py; regenerate it
+// for a new Unicode version. Lookups are binary searches over small tables: no allocation, no initialisation.
+// Grapheme segmentation implements every rule of UAX #29 (extended grapheme clusters), including Indic conjuncts
+// (GB9c), emoji ZWJ sequences (GB11) and regional-indicator flags (GB12/13); tests/run/unicode_conformance.gw checks
+// it against the UCD's own GraphemeBreakTest.txt.
+
+// the packed property word of a code point (bit layout: tools/gen_unicode.py)
+func prop(c: u32) -> u32 {
+    if c >= 0x110000 { return 0 }
+    mut lo: usize := 0
+    mut hi: usize := PROP_COUNT
+    for hi - lo > 1 {
+        mid := (lo + hi) / 2
+        if PROP_STARTS[mid] <= c { lo = mid } else { hi = mid }
+    }
+    return PROP_VALUES[lo]
+}
+
+// the value stored for `c` in a sorted key table, or `c` itself
+func mapped(keys: []u32, values: []u32, c: u32) -> u32 {
+    mut lo: usize := 0
+    mut hi: usize := keys.len
+    for lo < hi {
+        mid := (lo + hi) / 2
+        k := keys[mid]
+        if k == c { return values[mid] }
+        if k < c { lo = mid + 1 } else { hi = mid }
+    }
+    return c
+}
+
+func in_range(c: u32, lo: u32, hi: u32) -> bool {
+    return c >= lo && c <= hi
+}
+
+//
+// Classification
+//
+
+pub func category(c: core::chars::Char) -> Category {
+    return (prop(c) & 31) as Category
+}
+
+func cat(c: u32) -> u32 { return prop(c) & 31 }
+
+// a decimal digit of any script (general category Nd)
+pub func is_digit(c: core::chars::Char) -> bool {
+    if c < 0x80 { return in_range(c, 0x30, 0x39) }
+    return cat(c) == 9
+}
+
+// any number: decimal digits, letter numbers (Ⅻ), other numbers (½, ²)
+pub func is_numeric(c: core::chars::Char) -> bool {
+    k := cat(c)
+    return k >= 9 && k <= 11
+}
+
+pub func is_upper(c: core::chars::Char) -> bool {
+    if c < 0x80 { return in_range(c, 0x41, 0x5A) }
+    return prop(c) & 64 != 0
+}
+
+pub func is_lower(c: core::chars::Char) -> bool {
+    if c < 0x80 { return in_range(c, 0x61, 0x7A) }
+    return prop(c) & 128 != 0
+}
+
+// the Alphabetic property: letters, letter numbers and alphabetic marks
+pub func is_alpha(c: core::chars::Char) -> bool {
+    if c < 0x80 { return in_range(c, 0x41, 0x5A) || in_range(c, 0x61, 0x7A) }
+    return prop(c) & 32 != 0
+}
+
+pub func is_alnum(c: core::chars::Char) -> bool {
+    return is_alpha(c) || is_numeric(c)
+}
+
+// a letter (general category L*)
+pub func is_letter(c: core::chars::Char) -> bool {
+    k := cat(c)
+    return k >= 1 && k <= 5
+}
+
+// a combining mark (general category M*)
+pub func is_mark(c: core::chars::Char) -> bool {
+    k := cat(c)
+    return k >= 6 && k <= 8
+}
+
+pub func is_punct(c: core::chars::Char) -> bool {
+    k := cat(c)
+    return k >= 12 && k <= 18
+}
+
+pub func is_symbol(c: core::chars::Char) -> bool {
+    k := cat(c)
+    return k >= 19 && k <= 22
+}
+
+pub func is_control(c: core::chars::Char) -> bool {
+    return cat(c) == 26
+}
+
+// the White_Space property
+pub func is_whitespace(c: core::chars::Char) -> bool {
+    if c < 0x80 { return in_range(c, 9, 13) || c == 32 }
+    return prop(c) & 256 != 0
+}
+
+// emoji and other pictographs (Extended_Pictographic)
+pub func is_pictographic(c: core::chars::Char) -> bool {
+    return prop(c) & 512 != 0
+}
+
+// a code point that Unicode has assigned (not Cn)
+pub func is_assigned(c: core::chars::Char) -> bool {
+    return cat(c) != 0
+}
+
+//
+// Case conversion (simple, one code point to one code point)
+//
+
+pub func to_upper(c: core::chars::Char) -> core::chars::Char {
+    if c < 0x80 { return if in_range(c, 0x61, 0x7A) then c - 32 else c }
+    return mapped(UPPER_KEYS, UPPER_VALUES, c)
+}
+
+pub func to_lower(c: core::chars::Char) -> core::chars::Char {
+    if c < 0x80 { return if in_range(c, 0x41, 0x5A) then c + 32 else c }
+    return mapped(LOWER_KEYS, LOWER_VALUES, c)
+}
+
+// the title case of a code point: for most letters its upper case, for digraphs such as ǆ the mixed form ǅ
+pub func to_title(c: core::chars::Char) -> core::chars::Char {
+    if c < 0x80 { return to_upper(c) }
+    return mapped(TITLE_KEYS, TITLE_VALUES, c)
+}
+
+// simple case folding: compare text without case with case_fold(a) == case_fold(b)
+pub func case_fold(c: core::chars::Char) -> core::chars::Char {
+    if c < 0x80 { return if in_range(c, 0x41, 0x5A) then c + 32 else c }
+    return mapped(FOLD_KEYS, FOLD_VALUES, c)
+}
+
+//
+// Iteration
+//
+
+// iterator over a string; `T` is what each step yields (core::chars::Char or a grapheme string)
+pub struct __iterator[type T] {
+exposed mut:
+    __src: ptr[void]
+    __len: usize      // in code units
+    __pos: usize
+    __unit: usize     // 1 = UTF-8, 2 = UTF-16
+}
+
+for it: __iterator[type T] => {
+    // decode the code point at unit offset `pos`; writes its length in units to *used
+    func __decode_at(pos: usize, used: ptr[usize]) -> u32 {
+        if it.__unit == 1 { return utf8_decode(it.__src as ptr[u8], pos, it.__len, used) }
+        return utf16_decode(it.__src as ptr[u16], pos, it.__len, used)
+    }
+}
+
+for *mut it: __iterator[core::chars::Char] => {
+    pub func next() -> ?core::chars::Char {
+        if it.__pos >= it.__len { return none }
+        mut used: usize := 1
+        cp := it.__decode_at(it.__pos, &used as ptr[usize])
+        it.__pos += used
+        return cp
+    }
+}
+
+//
+// Grapheme clusters (UAX #29)
+//
+
+// Grapheme_Cluster_Break values (bits 10-13 of the property word)
+const GB_OTHER: u32 = 0
+const GB_CR: u32 = 1
+const GB_LF: u32 = 2
+const GB_CONTROL: u32 = 3
+const GB_EXTEND: u32 = 4
+const GB_ZWJ: u32 = 5
+const GB_RI: u32 = 6
+const GB_PREPEND: u32 = 7
+const GB_SPACING_MARK: u32 = 8
+const GB_L: u32 = 9
+const GB_V: u32 = 10
+const GB_T: u32 = 11
+const GB_LV: u32 = 12
+const GB_LVT: u32 = 13
+// Indic_Conjunct_Break values (bits 14-15)
+const INCB_CONSONANT: u32 = 1
+const INCB_EXTEND: u32 = 2
+const INCB_LINKER: u32 = 3
+
+// what the rules need to remember about the cluster so far
+struct GraphemeState {
+mut:
+    prev: u32         // Grapheme_Cluster_Break of the previous code point
+    emoji: u32        // 0, 1 after Extended_Pictographic Extend*, 2 after that and a ZWJ (GB11)
+    conjunct: u32     // 0, 1 after an InCB consonant [Extend|Linker]*, 2 once a linker followed it (GB9c)
+    regional: u32     // regional indicators in a row before this point (GB12/13)
+}
+
+// is there a cluster boundary between the code point described by `st` and the next one, `p` (its property word)?
+func grapheme_break(st: GraphemeState, p: u32) -> bool {
+    g := (p >> 10) & 15
+    incb := (p >> 14) & 3
+    pv := st.prev
+    if pv == GB_CR && g == GB_LF { return false }                                       // GB3
+    if pv == GB_CONTROL || pv == GB_CR || pv == GB_LF { return true }                   // GB4
+    if g == GB_CONTROL || g == GB_CR || g == GB_LF { return true }                      // GB5
+    if pv == GB_L && (g == GB_L || g == GB_V || g == GB_LV || g == GB_LVT) { return false }   // GB6
+    if (pv == GB_LV || pv == GB_V) && (g == GB_V || g == GB_T) { return false }         // GB7
+    if (pv == GB_LVT || pv == GB_T) && g == GB_T { return false }                       // GB8
+    if g == GB_EXTEND || g == GB_ZWJ { return false }                                   // GB9
+    if g == GB_SPACING_MARK { return false }                                            // GB9a
+    if pv == GB_PREPEND { return false }                                                // GB9b
+    if st.conjunct == 2 && incb == INCB_CONSONANT { return false }                      // GB9c
+    if st.emoji == 2 && p & 512 != 0 { return false }                                   // GB11
+    if pv == GB_RI && g == GB_RI && st.regional % 2 == 1 { return false }               // GB12, GB13
+    return true                                                                         // GB999
+}
+
+// the state after the code point `p`
+func grapheme_step(st: GraphemeState, p: u32) -> GraphemeState {
+    g := (p >> 10) & 15
+    incb := (p >> 14) & 3
+    mut n := st
+    n.prev = g
+    if p & 512 != 0 { n.emoji = 1 }
+    else if g == GB_EXTEND && st.emoji == 1 { n.emoji = 1 }
+    else if g == GB_ZWJ && st.emoji == 1 { n.emoji = 2 }
+    else { n.emoji = 0 }
+    if incb == INCB_CONSONANT { n.conjunct = 1 }
+    else if incb == INCB_LINKER && st.conjunct >= 1 { n.conjunct = 2 }
+    else if incb == INCB_EXTEND && st.conjunct >= 1 { n.conjunct = st.conjunct }
+    else { n.conjunct = 0 }
+    n.regional = if g == GB_RI then st.regional + 1 else 0
+    return n
+}
+
+for *mut it: __iterator[core::strings::str[type CodeUnit]] => {
+    pub func next() -> ?core::strings::str[CodeUnit] {
+        if it.__pos >= it.__len { return none }
+        start := it.__pos
+        mut used: usize := 1
+        first := it.__decode_at(it.__pos, &used as ptr[usize])
+        it.__pos += used
+        mut st := grapheme_step(GraphemeState { prev: GB_OTHER, emoji: 0, conjunct: 0, regional: 0 }, prop(first))
+        for it.__pos < it.__len {
+            mut u2: usize := 1
+            c := it.__decode_at(it.__pos, &u2 as ptr[usize])
+            p := prop(c)
+            if grapheme_break(st, p) { break }
+            st = grapheme_step(st, p)
+            it.__pos += u2
+        }
+        units := []CodeUnit { data: (it.__src as ptr[CodeUnit]) + start, len: it.__pos - start }
+        return units as core::strings::str[CodeUnit]
+    }
+}
+
+//
+// UTF decoding
+//
+
+pub func decode(
+    s: core::strings::str[type CodeUnit]
+) -> __iterator[Char] {
+    return __iterator[Char] { __src: s.ptr as ptr[void], __len: s.len, __pos: 0, __unit: sizeof(CodeUnit) }
+}
+
+//
+// Grapheme segmentation
+//
+
+pub func graphemes(
+    s: core::strings::str[type CodeUnit]
+) -> __iterator[core::strings::str[CodeUnit]] {
+    return __iterator[core::strings::str[CodeUnit]] { __src: s.ptr as ptr[void], __len: s.len, __pos: 0, __unit: sizeof(CodeUnit) }
+}
+
+//
+// Encoding
+//
+
+pub func encode(
+    c: core::chars::Char
+) -> core::strings::str {
+    return (char_to_str(c as char)).to_str()
+}

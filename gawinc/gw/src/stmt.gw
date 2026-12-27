@@ -1,0 +1,910 @@
+// Code generation: statements, loops, `if` and `match`.
+module gawinc
+import core::vector
+
+for *mut c: Compiler => {
+    // ---- statements. An error ends its statement; the next ones are still compiled
+    func stmt(i: usize) {
+        if c.failed || c.f().stopped { return }
+        s := c.ast.st(i)
+        f := c.f()
+        if s.pos != 0 { c.line_hint = s.pos; if c.debug { *mut f.dbg_line = s.pos } }
+        scopes := f.scopes.len()
+        loops := f.loops.len()
+        tm := c.temp_drops.len()                               // only this statement's temporaries end here, not those of an enclosing `for x in f().items()`
+        c.stmt_inner(i)
+        c.flush_temps_from(tm)
+        if !c.caught() { return }
+        c.keep_error()
+        c.let_go(0)
+        c.rewriting = 0
+        c.cut_scopes(scopes)
+        c.cut_loops(loops)
+        *mut f.terminated = false
+        if s.kind == StmtKind::let { f.poisoned.push_back(s.name) }
+    }
+    func keep_error() { d := take(&c.bad); if !d.silent { c.diags.push_back(d) } }
+    // the value of an expression statement: nobody takes it
+    func drop_result(e: usize, v0: Val, pos: u32) {
+        if c.failed || v0.t == 0 { return }
+        v := v0
+        if c.is_err_union(v.t) {
+            if !c.is_soft(v.t) { c.fail(pos, "the error of this call ('$(c.show(v.t))') is ignored", "handle it with `else { ... }` (the error is available as `err`), or `match` on it"); return }
+            u := c.unwrap_soft(v, pos)                         // `m.insert(k, v)`: the value it gives back (the old one) is dropped
+            if u.t != c.t_void && c.has_drop(u.t) && c.fresh(e) { c.temp_drops.push_back(TempDrop { t: u.t, addr: c.spill(u) }) }
+            return
+        }
+        if c.has_drop(v.t) && c.ekind(e) != ExprKind::ident && (!c.is_counted(v.t) || c.fresh(e)) { a := c.spill(v); c.temp_drops.push_back(TempDrop { t: v.t, addr: a }) }
+    }
+    func stmts(b: usize) { for s in c.ast.bl(b).stmts { c.stmt(s) } }
+    func scoped(b: usize) { if b == 0 { return }; c.push_scope(); c.stmts(b); c.pop_scope() }
+    func stmt_inner(i: usize) {
+        s := c.ast.st(i)
+        f := c.f()
+        match s.kind {
+            .let then c.let_stmt(s)
+            .assign then c.assign_stmt(s)
+            .expr then { v := c.expr(s.e); c.drop_result(s.e, v, s.pos) }
+            .give_back then c.return_stmt(s)
+            .leave, .next then {
+                leave := s.kind == StmtKind::leave
+                n := f.loops.len()
+                if n == 0 { c.fail(s.pos, if leave then "'break' outside of a loop" else "'continue' outside of a loop"); return }
+                c.drop_loop_temps()
+                l := &f.loops.as_slice()[n - 1]
+                c.drop_scopes_from(l.scopes)
+                c.note_jump(!leave)
+                c.br_out(if leave then l.leave else l.next)
+            }
+            .block then {
+                if s.is_unsafe { *mut f.unchecked += 1 }
+                c.scoped(s.body)
+                if s.is_unsafe { *mut f.unchecked -= 1 }
+            }
+            .if_else, .const_if then c.if_stmt(i)
+            .const_for then c.const_for(s)
+            .while_loop then c.while_stmt(s)
+            .for_c then c.for_c_stmt(s)
+            .for_in then { c.push_scope(); c.for_in_stmt(s); c.pop_scope() }
+            default then c.fail(s.pos, "statement not supported")
+        }
+    }
+    func br_out(to: Text) { c.term("br label %$(to)"); if !c.failed { *mut c.f().jumped = true } }
+    func let_stmt(s: &Stmt) {
+        mut t := if s.ty != 0 then c.rt(s.ty) else 0
+        if c.failed { return }
+        mut v := if s.e != 0 then c.expr(s.e, t) else val(c.zero(t), t)
+        if c.failed { return }
+        if t == 0 {
+            v = c.plain_value(v, s.pos)
+            if v.t == c.t_none { c.fail(s.pos, "cannot infer the type of '$(s.name)' from 'none'", "write the type: $(s.name): ?T := none") }
+            t = v.t
+        } else { v = c.conv(v, t, s.pos) }
+        if c.failed { return }
+        if t == c.t_void || t == c.t_never { c.fail(s.pos, "cannot bind a value of type '$(c.show(t))' to a variable"); return }
+        if s.e != 0 { c.consume(s.e, v) }
+        ss := c.f().scopes.as_slice()
+        old := ss[ss.len - 1].find(s.name)
+        if old != 0 { c.drop_local(old) }
+        if !is_snake(s.name) { c.warn(s.pos, "variable '$(s.name)' should be written in snake_case", "see the Gawin Style Guide (examples/style_guide.gw)") }
+        seen := c.view_of(v)
+        src := c.sources_of(s.e, t)
+        if c.failed { return }
+        l := c.decl_local(s.name, t, s.is_mut, s.pos)
+        c.watch(l, src, s.e)
+        *mut c.loc(l).warnable = true
+        *mut c.loc(l).view_of = seen
+        if c.k(t) == Kind::reference { *mut c.loc(l).fixed = c.fixed_of(v) }
+        c.store(v, c.loc(l).addr)
+        c.make_owned(l)                                        // without a value it holds the empty one, `0 as T`
+    }
+    func assign_stmt(s: &Stmt) {
+        x := c.e(s.e)
+        if s.op == "=" && x.kind == ExprKind::ident && x.path.len() <= 1 {
+            id := c.find_local(x.s)
+            if id != 0 && c.loc(id).owned {                    // the variable drops its old value and owns the new one
+                l := c.loc(id)
+                if !l.is_mut { c.fail(s.pos, "cannot assign to immutable variable '$(x.s)' (declare it with 'mut')"); return }
+                v := c.expr_as(s.e2, l.t, s.pos)
+                c.note_view_stored(s.e, v, s.pos)
+                c.consume(s.e2, v)
+                if c.failed { return }
+                src := c.sources_of(s.e2, l.t)
+                c.note_assigned(s.e, l.t, s.pos)
+                c.watch(id, src, s.e2)
+                if l.state != 1 { c.drop_local(id) }
+                c.store(v, l.addr)
+                *mut l.state = 0
+                c.store(val("true", c.t_bool), l.flag)
+                return
+            }
+        }
+        whole := if s.op == "=" && c.is_name(s.e) then c.find_local(x.s) else 0
+        c.rewriting = whole
+        l := c.place(s.e)
+        c.rewriting = 0
+        if c.failed { return }
+        if c.k(l.t) == Kind::reference && s.op == "=" && c.f().subst.names.len() == 0 && (x.kind == ExprKind::ident || x.kind == ExprKind::field) {
+            c.fail(s.pos, "a reference always looks at the same value, it cannot be pointed at another one", "write `*mut $(c.place_text(s.e)) = ...` to change the value it looks at")
+            return
+        }
+        if !l.is_mut && l.by_ref { c.fail(s.pos, "this changes a value through a reference", "write `*mut $(c.place_text(s.e)) $(s.op) ...`"); return }
+        if !l.is_mut {
+            named := x.kind == ExprKind::ident && x.s.len > 0
+            c.fail(s.pos, if x.kind == ExprKind::ident && x.s.len > 0 then "cannot assign to immutable variable '$(x.s)' (declare it with 'mut')" else "cannot assign to an immutable place", if !named && l.fixed.len > 0 then c.fixed_hint(l.fixed) else "")
+            return
+        }
+        if s.op != "=" && l.atomic {
+            r := c.expr(s.e2, if c.k(l.t) == Kind::pointer then c.t_usize else l.t)
+            if !c.failed { c.atomic_update(l, cut(s.op, 0, s.op.len - 1), r, s.pos) }
+            return
+        }
+        if s.op != "=" {
+            cur := c.load(l)
+            r := c.expr(s.e2, if c.k(cur.t) == Kind::pointer then c.t_usize else cur.t)
+            v := c.binop(cut(s.op, 0, s.op.len - 1), cur, r, s.pos)
+            c.store(v, l.addr)
+            return
+        }
+        v := c.expr_as(s.e2, l.t, s.pos)
+        c.note_view_stored(s.e, v, s.pos)
+        c.consume(s.e2, v)
+        if c.failed { return }
+        src := c.sources_of(s.e2, l.t)
+        c.note_assigned(s.e, l.t, s.pos)
+        if whole != 0 { c.watch(whole, src, s.e2) } else { c.add_view_to(s.e, src) }
+        global := x.kind == ExprKind::ident && l.addr.starts_with("@")         // a global always holds a value
+        if c.is_counted(l.t) { if c.live_place(s.e) || global || (l.live && !c.unsafe_ok()) { c.release_value(c.load(l)) } }          // the place gives up its old copy
+        else if c.has_drop(l.t) && x.kind != ExprKind::ident {
+            if c.live_place(s.e) || global || (l.live && !c.unsafe_ok()) { c.call_drop(l.t, l.addr, s.pos) }                             // the old value is dropped
+            else if !c.unsafe_ok() { c.warn(s.pos, "assigning over a value that has a drop(): the old value is not dropped", "this place may not hold a value yet (raw memory); assign it in an unsafe block to say so") }
+        }
+        if l.atomic { c.atomic_store(v, l); return }
+        c.store(v, l.addr)
+    }
+    func only_errors(t: usize) -> bool { if !c.is_err_union(t) { return false }; c.ensure_var(t); return c.vi(t).cases.as_slice()[0].payload.len() == 0 }
+    func return_stmt(s: &Stmt) {
+        ret := c.f().ret
+        if s.e == 0 && c.only_errors(ret) { v := c.empty_case(ret, s.pos); c.flush_temps(); c.drop_scopes_from(0); c.term_ret(v); return }
+        if s.e != 0 && c.ekind(s.e) == ExprKind::nothing && ret == c.t_void { c.flush_temps(); c.drop_scopes_from(0); c.term("ret void"); return }          // `return none` in a void function
+        if s.e == 0 {
+            if ret != c.t_void { c.fail(s.pos, "missing return value"); return }
+            c.flush_temps()
+            c.drop_scopes_from(0)
+            c.term("ret void")
+            return
+        }
+        if ret == c.t_void { c.fail(s.pos, "returning a value from a function declared without a return type"); return }
+        mut want := ret
+        k := c.ekind(s.e)
+        if c.is_err_union(ret) && (k == ExprKind::if_else || k == ExprKind::match_on || k == ExprKind::block) && !c.gives_error(s.e) && !c.only_errors(ret) {
+            want = c.vi(ret).cases.as_slice()[0].payload.as_slice()[0]          // the branches give the plain value
+        }
+        v := c.conv(c.expr(s.e, want), ret, s.pos)
+        c.check_view_leaves(v, if c.epos(s.e) != 0 then c.epos(s.e) else s.pos, "the result")
+        c.consume(s.e, v)
+        c.flush_temps()
+        c.drop_scopes_from(0)
+        c.term_ret(v)
+    }
+    // the condition of an if or a loop; its temporaries end with it
+    func condition(e: usize, pos: u32) -> Val { tm := c.temp_drops.len(); v := c.expr_as(e, c.t_bool, pos); c.flush_temps_from(tm); return v }
+    func left() -> bool { f := c.f(); return f.terminated && !f.jumped }
+    func if_stmt(i: usize) {
+        s := c.ast.st(i)
+        if s.kind == StmtKind::const_if {
+            c.guessed = true
+            cv := c.ce(s.e, c.cur_file)
+            v := cv else { c.fail(s.pos, "const if condition must be a compile-time constant"); return }
+            if c.rec_more() { c.look_aside(if truthy(v) then s.else_body else s.body, if truthy(v) then s.else_if else 0) }
+            if truthy(v) { c.scoped(s.body) } else if s.else_if != 0 { c.if_stmt(s.else_if) } else { c.scoped(s.else_body) }
+            return
+        }
+        v := c.condition(s.e, s.pos)
+        if c.failed { return }
+        yes := c.new_lbl("then")
+        no := c.new_lbl("else")
+        end := c.new_lbl("endif")
+        has_else := s.else_body != 0 || s.else_if != 0
+        c.br_if(v.v, yes, if has_else then no else end)
+        yes_names := c.narrow_names(s.e, true)
+        no_names := c.narrow_names(s.e, false)
+        snap := c.move_states()                                // a branch that leaves (return, break, panic) moves nothing for the code after the `if`
+        c.label(yes)
+        c.push_scope()
+        for n in yes_names { c.apply_narrow(n, s.pos) }
+        c.scoped(s.body)
+        c.pop_scope()
+        then_left := c.left()
+        c.leave_branch(&snap)
+        c.br(end)
+        mut else_left := false
+        if has_else {
+            after := c.move_states()
+            if !then_left { c.restore_moves(&snap) }
+            c.label(no)
+            c.push_scope()
+            for n in no_names { c.apply_narrow(n, s.pos) }
+            if s.else_if != 0 { c.if_stmt(s.else_if) } else { c.scoped(s.else_body) }
+            c.pop_scope()
+            else_left = c.left()
+            c.leave_branch(&snap)
+            if else_left { c.restore_moves(&after) } else { c.merge_moves(&after) }
+            c.br(end)
+        } else { c.merge_views(&snap) }
+        c.label(end)
+        // `if x == none { return }`: after the if, x is the plain value (only the other side reaches this point)
+        if then_left && !has_else { for n in no_names { c.apply_narrow_after(n, s.pos) } }
+        else if has_else && else_left && !then_left && s.else_if == 0 { for n in yes_names { c.apply_narrow_after(n, s.pos) } }
+    }
+
+    // ---- loops
+    func const_for(s: &Stmt) {                                 // unrolled at compile time; every round has its own scope
+        c.guessed = true
+        x := c.ast.ct(s.ct_for)
+        pk := if x.pack.len == 0 then 0 else c.lookup_pack(x.pack)
+        if x.pack.len > 0 && pk == 0 { c.fail(x.pos, "'$(x.pack)' is not a variadic type parameter here"); return }
+        start := c.ce(x.start, c.cur_file)
+        mut first: i64 = 0
+        mut ok := false
+        if start { match start { Const::Int(n) then { first = n; ok = true }
+            default then { } } }
+        if !ok { c.fail(x.pos, "the start of a const for must be a compile-time integer"); return }
+        f := c.f()
+        saved := f.subst.copy()
+        old := c.counter(x.idx)
+        mut i := first
+        for !c.failed {
+            if i - first >= 4096 { c.fail(x.pos, "const for runs more than 4096 rounds"); break }
+            if pk != 0 && (i - first) as usize >= c.y(pk).items.len() { break }
+            c.ct_ints.insert(x.idx, i)
+            if pk == 0 {
+                cv := c.ce(x.cond, c.cur_file)
+                go := cv else { c.fail(x.pos, "the condition of a const for must be a compile-time constant"); break }
+                if !truthy(go) { break }
+            } else { f.subst.set(x.ty_var, c.y(pk).items.as_slice()[(i - first) as usize]) }
+            if f.terminated { break }
+            c.scoped(s.body)
+            i += 1
+        }
+        c.counter_back(x.idx, old)
+        *mut f.subst = saved
+    }
+    func loop_body(b: usize, next: Text, leave: Text) -> bool {          // does the body leave the loop at its end?
+        c.push_loop(next, leave)
+        c.scoped(b)
+        c.check_loop_moves()
+        if !c.failed { c.pop_loop() }
+        return c.f().terminated
+    }
+    func while_stmt(s: &Stmt) {
+        cond := c.new_lbl("wcond")
+        body := c.new_lbl("wbody")
+        end := c.new_lbl("wend")
+        snap := c.move_states()
+        first := c.f().uses.len()
+        c.br(cond)
+        c.label(cond)
+        if s.e != 0 { v := c.condition(s.e, s.pos); c.br_if(v.v, body, end) } else { c.br(body) }
+        if c.failed { return }
+        c.label(body)
+        left := c.loop_body(s.body, cond, end)
+        c.br(cond)
+        c.label(end)
+        c.end_round(first, &snap, left)
+    }
+    func for_c_stmt(s: &Stmt) {
+        c.push_scope()
+        // `for i := 0; i < n; ...`: an untyped integer literal takes the type of what it is compared with
+        mut init := s.init
+        ini := c.ast.st(s.init)
+        if init != 0 && ini.kind == StmtKind::let && ini.ty == 0 && ini.e != 0 && c.is_literal_like(ini.e) && s.e != 0 && c.ekind(s.e) == ExprKind::binary {
+            x := c.e(s.e)
+            other := if c.ekind(x.a) == ExprKind::ident && c.e(x.a).s == ini.name then x.b else if c.ekind(x.b) == ExprKind::ident && c.e(x.b).s == ini.name then x.a else 0
+            t := c.peek_type(other)
+            if t != 0 && c.k(t) == Kind::int { ty := c.named_type(c.show(t)); init = c.ast.add_stmt(Stmt { kind: StmtKind::let, pos: ini.pos, name: ini.name, is_mut: ini.is_mut, e: ini.e, ty: ty, .. }) }
+        }
+        c.stmt(init)
+        cond := c.new_lbl("fcond")
+        body := c.new_lbl("fbody")
+        step := c.new_lbl("fstep")
+        end := c.new_lbl("fend")
+        snap := c.move_states()
+        first := c.f().uses.len()
+        c.br(cond)
+        c.label(cond)
+        if s.e != 0 { v := c.condition(s.e, s.pos); c.br_if(v.v, body, end) } else { c.br(body) }
+        if c.failed { return }
+        c.label(body)
+        left := c.loop_body(s.body, step, end)
+        c.br(step)
+        c.label(step)
+        if s.step != 0 { c.stmt(s.step) }
+        c.br(cond)
+        c.label(end)
+        c.end_round(first, &snap, left)
+        c.pop_scope()
+    }
+    func add_one(addr: Text, t: usize) {
+        v := c.load_at(addr, t)
+        n := c.new_tmp()
+        c.emit("$(n) = add $(c.ll(t)) $(v.v), 1")
+        c.store(val(n, t), addr)
+    }
+    func for_in_stmt(s: &Stmt) {
+        x := c.e(s.e)
+        cond := c.new_lbl("icond")
+        body := c.new_lbl("ibody")
+        step := c.new_lbl("istep")
+        end := c.new_lbl("iend")
+        if x.kind == ExprKind::range {
+            if x.b == 0 { c.fail(s.pos, "open-ended ranges are not supported in 'for'"); return }
+            mut lo := Val { .. }
+            mut hi := Val { .. }
+            if c.is_literal_like(x.a) && !c.is_literal_like(x.b) { hi = c.expr(x.b); lo = c.expr(x.a, hi.t) } else { lo = c.expr(x.a); hi = c.expr(x.b, lo.t) }
+            hi = c.conv(hi, lo.t, s.pos)
+            if c.failed { return }
+            t := lo.t
+            if c.k(t) != Kind::int { c.fail(s.pos, "range bounds must be integers"); return }
+            id := c.decl_local(s.name, t, false, s.pos)
+            at := c.alloca_(t, "i")
+            c.store(lo, at)
+            to := c.alloca_(t, "h")
+            c.store(hi, to)
+            snap := c.move_states()
+            first := c.f().uses.len()
+            c.br(cond)
+            c.label(cond)
+            cur := c.load_at(at, t)
+            h := c.load_at(to, t)
+            more := c.new_tmp()
+            c.emit("$(more) = icmp $(int_cmp(if x.s == "..=" then "<=" else "<", c.y(t).sign)) $(c.ll(t)) $(cur.v), $(h.v)")
+            c.br_if(more, body, end)
+            c.label(body)
+            c.store(cur, c.loc(id).addr)
+            left := c.loop_body(s.body, step, end)
+            c.br(step)
+            c.label(step)
+            c.add_one(at, t)
+            c.br(cond)
+            c.label(end)
+            c.end_round(first, &snap, left)
+            return
+        }
+        mut base := c.try_place(s.e)
+        if !base.ok {
+            v := c.expr(s.e)
+            if c.failed { return }
+            base = place_of(c.spill(v), v.t)
+            if v.v.len > 0 && c.has_drop(v.t) && c.fresh(s.e) {          // for x in make(): the loop owns what it goes through
+                h := c.decl_local("\x01iter", v.t, false, s.pos)
+                *mut c.loc(h).used = true
+                c.store(v, c.loc(h).addr)
+                c.make_owned(h)
+                base.addr = c.loc(h).addr
+            }
+        }
+        for c.k(base.t) == Kind::reference { r := c.load(base); base = place_of(r.v, c.y(r.t).elem) }          // through a reference
+        mut t := base.t
+        went := t
+        if c.k(t) == Kind::record {                            // a collection (Vector): its elements, as as_slice() shows them
+            mut sub := Subst { .. }
+            mut other := Subst { .. }
+            as_ := if c.method(t, "next", false, &other) != 0 then 0 else c.method(t, "as_slice", false, &sub)
+            if as_ != 0 {
+                f := c.ast.fun(as_)
+                if f.params.len() == 0 && c.k(c.ret_type_of(as_, &sub, f.module_name, f.file)) == Kind::slice {
+                    c.check_visible(as_, s.pos, t)
+                    v := c.call_plain(as_, &sub, t, val(base.addr, t), s.pos)
+                    base = place_of(c.spill(v), v.t)
+                    t = v.t
+                }
+            }
+        }
+        if c.failed { return }
+        k := c.k(t)
+        over := c.watch_loop(s.e, went, s.pos)
+        if k != Kind::slice && k != Kind::text && k != Kind::array { c.for_next(over, s, base, cond, body, step, end); return }
+        el := c.y(t).elem
+        mut data := base.addr
+        mut len: Text = "$(c.y(t).n)"
+        if k != Kind::array {
+            v := c.load(base)
+            data = c.new_tmp()
+            len = c.new_tmp()
+            c.emit("$(data) = extractvalue $(c.ll(t)) $(v.v), 0")
+            c.emit("$(len) = extractvalue $(c.ll(t)) $(v.v), 1")
+        }
+        at := c.alloca_(c.t_usize, "i")
+        c.store(c.mk_int(0, c.t_usize), at)
+        index := if s.name2.len > 0 then c.decl_local(s.name, c.t_usize, false, s.pos) else 0
+        value := c.decl_local(if s.name2.len > 0 then s.name2 else s.name, el, false, s.pos)
+        *mut c.loc(value).borrowed = "the element of what the loop goes through"
+        snap := c.move_states()
+        first := c.f().uses.len()
+        c.watch_element(value, over, s.pos)
+        c.br(cond)
+        c.label(cond)
+        cur := c.load_at(at, c.t_usize)
+        more := c.new_tmp()
+        c.emit("$(more) = icmp ult $(c.p()) $(cur.v), $(len)")
+        c.br_if(more, body, end)
+        c.label(body)
+        ep := c.new_tmp()
+        c.emit("$(ep) = getelementptr $(c.ll(el)), ptr $(data), $(c.p()) $(cur.v)")
+        ev := c.load_at(ep, el)
+        c.store(ev, c.loc(value).addr)
+        if index != 0 { c.store(cur, c.loc(index).addr) }
+        left := c.loop_body(s.body, step, end)
+        c.br(step)
+        c.label(step)
+        c.add_one(at, c.t_usize)
+        c.br(cond)
+        c.label(end)
+        c.end_round(first, &snap, left)
+    }
+    // the iterator protocol: any value with a `next() -> ?T` method
+    func for_next(over: usize, s: &Stmt, base: Place, cond: Text, body: Text, step: Text, end: Text) {
+        t := base.t
+        mut sub := Subst { .. }
+        id := c.method(t, "next", false, &sub)
+        if id != 0 { c.check_guarded_func(id, s.pos) }
+        if id == 0 { c.fail(s.pos, "type '$(c.show(t))' is not iterable", "iterate over a slice, array, str, Vector or range, or give the type a `next() -> ?T` or `as_slice() -> []T` method"); return }
+        f := c.ast.fun(id)
+        ret := c.ret_type_of(id, &sub, f.module_name, f.file)
+        if c.k(ret) != Kind::opt { c.fail(s.pos, "'$(c.show(t)).next()' must return an optional (?T) to be used in 'for ... in'"); return }
+        mut index: usize = 0
+        mut at: Text = ""
+        if s.name2.len > 0 {
+            index = c.decl_local(s.name, c.t_usize, false, s.pos)
+            *mut c.loc(index).used = true
+            at = c.alloca_(c.t_usize, "ix")
+            c.store(c.mk_int(0, c.t_usize), at)
+        }
+        snap := c.move_states()
+        first := c.f().uses.len()
+        c.br(cond)
+        c.label(cond)
+        recv := if c.k(t) == Kind::record then val(base.addr, t) else c.load(base)
+        o := c.call_plain(id, &sub, t, recv, s.pos)
+        if c.failed { return }
+        has := c.opt_has(o)
+        c.br_if(has, body, end)
+        c.label(body)
+        if index != 0 { cur := c.load_at(at, c.t_usize); c.store(cur, c.loc(index).addr) }
+        c.push_loop(step, end)
+        c.push_scope()
+        v := c.decl_local(if s.name2.len > 0 then s.name2 else s.name, c.y(ret).elem, false, s.pos)
+        *mut c.loc(v).used = true
+        c.store(c.opt_val(o), c.loc(v).addr)
+        if !c.has_drop(c.loc(v).t) { c.watch_element(v, over, s.pos) } else if over != 0 { c.f().uses.push_back(ViewUse { id: over, pos: s.pos }) }
+        c.make_owned(v)                                        // next() gives the value away: it lives for one round
+        c.scoped(s.body)
+        c.pop_scope()
+        c.check_loop_moves()
+        if c.failed { return }
+        c.pop_loop()
+        left := c.f().terminated
+        c.br(step)
+        c.label(step)
+        if index != 0 { c.add_one(at, c.t_usize) }
+        c.br(cond)
+        c.label(end)
+        c.end_round(first, &snap, left)
+    }
+
+    // ---- values of blocks, `if` and `match`
+    func block_value(b: usize, hint: usize) -> Val {
+        mut last := val("", c.t_void)
+        ss := c.ast.bl(b).stmts.as_slice()
+        for i in 0..ss.len {
+            if c.failed { return val("undef", c.t_never) }
+            s := c.ast.st(ss[i])
+            if i + 1 < ss.len || s.kind != StmtKind::expr { c.stmt(ss[i]); continue }
+            last = c.expr(s.e, hint)
+            seen := c.view_of(last)
+            if seen != 0 && seen != c.stack_place && c.loc(seen).scope_depth + 1 == c.f().scopes.len() { c.check_view_leaves(last, c.epos(s.e), "the value of this block") }
+            if c.block_owns_last(b) && c.has_drop(last.t) { c.consume(s.e, last) }          // it leaves the block: the block's scope no longer owns it
+        }
+        return last
+    }
+    func is_literal(i: usize) -> bool {
+        if i == 0 { return false }
+        e := c.e(i)
+        return e.kind == ExprKind::int || e.kind == ExprKind::float || e.kind == ExprKind::text || e.kind == ExprKind::interp || (e.kind == ExprKind::unary && e.s == "-" && e.a != 0 && (c.ekind(e.a) == ExprKind::int || c.ekind(e.a) == ExprKind::float))
+    }
+    func if_value(i: usize, hint0: usize) -> Val {
+        e := c.e(i)
+        if e.is_const {
+            c.guessed = true
+            cv := c.ce(e.a, c.cur_file)
+            x := cv else { return c.bad_val(e.pos, "const if condition must be a compile-time constant") }
+            b := if truthy(x) then e.b else e.c
+            if b == 0 { return val("", c.t_void) }
+            v := c.expr(b, hint0)
+            if c.is_counted(v.t) && !c.branch_fresh(b, 0) { c.retain_value(v) }          // an `if` hands out an owned value
+            return v
+        }
+        mut hint := hint0
+        cv := c.expr_as(e.a, c.t_bool, e.pos)
+        if c.failed { return cv }
+        yes := c.new_lbl("then")
+        no := c.new_lbl("else")
+        end := c.new_lbl("endif")
+        mut else_first := false
+        if hint == 0 {                                         // a literal branch takes the other branch's type: `if c then 4096 else cap * 2` is a usize
+            tb := c.peek_type(e.b)
+            tc := c.peek_type(e.c)
+            hint = if c.is_literal(e.b) && tc != 0 && !c.is_literal(e.c) then tc else if tb != 0 then tb else tc
+            if hint == c.t_void || hint == c.t_never { hint = 0 }
+            if c.is_literal(e.b) && e.c != 0 && !c.is_literal(e.c) && tc == 0 { hint = 0; else_first = true }          // the else branch decides: emit it first
+        }
+        c.br_if(cv.v, yes, if e.c != 0 then no else end)
+        mut slot := Slot { .. }
+        c.preset_slot(&slot, hint)
+        yes_names := c.narrow_names(e.a, true)
+        no_names := c.narrow_names(e.a, false)
+        snap := c.move_states()
+        if else_first { c.if_branch(&slot, e.c, no, end, &no_names, hint, e.pos) }
+        mut after := c.move_states()
+        c.restore_views(&snap)
+        c.if_branch(&slot, e.b, yes, end, &yes_names, hint, e.pos)
+        if e.c != 0 && !else_first {
+            after = c.move_states()
+            c.restore_views(&snap)
+            c.if_branch(&slot, e.c, no, end, &no_names, hint, e.pos)
+        }
+        c.merge_views(&after)
+        c.label(end)
+        return c.slot_load(&slot)
+    }
+    func if_branch(slot: &Slot, body: usize, at: Text, end: Text, names: &Vector[Text], hint: usize, pos: u32) {
+        c.label(at)
+        c.push_scope()
+        tm := c.temp_drops.len()
+        for n in names { c.apply_narrow(n, pos) }
+        v := c.expr(body, if hint != 0 then hint else slot.t)
+        c.slot_store_owned(slot, v, pos, c.branch_fresh(body, 0), body)
+        c.flush_temps_from(tm)
+        c.pop_scope()
+        c.br(end)
+    }
+    func arm_value(slot: &Slot, a: &Arm, hint: usize) {
+        tm := c.temp_drops.len()
+        want := if hint != 0 then hint else slot.t
+        v := if a.body != 0 then c.expr(a.body, want) else c.block_value(a.block, want)
+        c.slot_store_owned(slot, v, a.pos, c.branch_fresh(a.body, a.block), if a.body != 0 then a.body else c.block_last(a.block))
+        c.flush_temps_from(tm)
+    }
+    func match_value(i: usize, hint: usize) -> Val {
+        e := c.e(i)
+        if e.is_const { return c.const_match(e, hint) }
+        mut src: usize = 0
+        c.push_scope()
+        x := c.e(e.a)
+        mut l := Place { .. }
+        mut in_place := x.kind == ExprKind::deref || x.kind == ExprKind::index
+        if x.kind == ExprKind::field && x.a != 0 && x.s != "__name" {
+            in_place = true
+            if c.ekind(x.a) == ExprKind::ident { m := c.enum_path(x.a, x.s); if m { in_place = false } }
+        }
+        if in_place { l = c.place(e.a) }                       // a value inside another one is looked at in place
+        v := if l.ok then c.load(l) else c.expr(e.a)
+        if c.failed { return val("undef", c.t_never) }
+        if c.k(v.t) == Kind::union_of { c.ensure_var(v.t) }
+        if c.has_drop(v.t) {
+            if !l.ok && c.fresh(e.a) {                         // the result of a call belongs to the match
+                src = c.decl_local("\x01match", v.t, false, e.pos)
+                *mut c.loc(src).used = true
+                c.store(v, c.loc(src).addr)
+                c.make_owned(src)
+            } else if c.is_name(e.a) { src = c.find_local(x.s) }
+        }
+        r := c.match_on(i, hint, v, src)
+        c.pop_scope()
+        return r
+    }
+    func const_match(e: &Expr, hint: usize) -> Val {           // the arm is chosen at compile time
+        c.guessed = true
+        cv := c.ce(e.a, c.cur_file)
+        v := cv else { return c.bad_val(e.pos, "the value of a `const match` must be known at compile time") }
+        for a in e.arms {
+            mut hit := a.is_default
+            for p in a.pats {
+                if hit { break }
+                pv := c.ce(p, c.cur_file)
+                x := pv else { return c.bad_val(c.epos(p), "`const match` patterns must be compile-time constants") }
+                hit = same_const(v, x)
+            }
+            if !hit { continue }
+            c.push_scope()
+            r := if a.body != 0 then c.expr(a.body, hint) else c.block_value(a.block, hint)
+            if c.is_counted(r.t) && !c.branch_fresh(a.body, a.block) { c.retain_value(r) }
+            c.pop_scope()
+            return r
+        }
+        return c.bad_val(e.pos, "no arm of this `const match` matches", "add a `default` arm")
+    }
+    func match_on(i: usize, hint0: usize, v0: Val, src: usize) -> Val {
+        e := c.e(i)
+        mut hint := hint0
+        mut v := v0
+        // `match r` with a reference looks at the value behind it; bindings borrow from it, nothing is moved
+        for c.k(v.t) == Kind::reference { r := c.new_tmp(); el := c.y(v.t).elem; c.emit("$(r) = load $(c.ll(el)), ptr $(v.v)"); v = val(r, el) }
+        k := c.k(v.t)
+        if k == Kind::opt || k == Kind::union_of { return c.match_union(i, hint, v, src) }
+        if hint == 0 { for a in e.arms { t := c.peek_type(if a.body != 0 then a.body else c.block_last(a.block)); if t != 0 && t != c.t_void && t != c.t_never { hint = t; break } } }
+        end := c.new_lbl("mend")
+        mut slot := Slot { .. }
+        mut covered := false
+        if hint != 0 && c.is_err_union(hint) && c.gives_error(i) { c.preset_slot(&slot, hint) }          // some arms give an error
+        mut moves := c.arms_begin()
+        for a in e.arms {
+            if c.failed { return v }
+            body := c.new_lbl("marm")
+            next := c.new_lbl("mnext")
+            c.push_scope()
+            if a.is_default { covered = true; c.br(body) }
+            else {
+                mut tests: Vector[Text]                        // any pattern may match
+                mut name: Text = ""
+                for p in a.pats {
+                    x := c.e(p)
+                    if x.kind == ExprKind::ident && x.path.len() == 1 && c.find_local(x.s) == 0 && !c.consts.has(x.s, c.cur_module, c.cur_file) && !c.enums.has(x.s, c.cur_module, c.cur_file) && x.s != "default" { name = x.s; continue }
+                    tests.push_back(c.pattern_test(v, p))
+                }
+                if c.failed { return v }
+                if name.len > 0 {
+                    l := c.decl_local(name, v.t, false, a.pos)
+                    c.store(v, c.loc(l).addr)
+                    *mut c.loc(l).used = true
+                    if a.guard != 0 { g := c.condition(a.guard, a.pos); c.br_if(g.v, body, next) } else { c.br(body); covered = true }
+                } else {
+                    mut acc: Text = if tests.len() == 0 then "false" else tests.as_slice()[0]
+                    for n in 1..tests.len() { r := c.new_tmp(); c.emit("$(r) = or i1 $(acc), $(tests.as_slice()[n])"); acc = r }
+                    if a.guard != 0 {
+                        g1 := c.new_lbl("mg")
+                        c.new_lbl("mgo")
+                        c.br_if(acc, g1, next)
+                        c.label(g1)
+                        g := c.condition(a.guard, a.pos)
+                        c.br_if(g.v, body, next)
+                    } else { c.br_if(acc, body, next) }
+                }
+            }
+            c.label(body)
+            c.arm_start(&moves)
+            c.arm_value(&slot, &a, hint)
+            c.arm_end(&moves)
+            c.pop_scope()
+            c.br(end)
+            c.label(next)
+        }
+        if c.failed { return v }
+        if covered { c.br(end) }
+        else {                                                 // enums must list every member, bools both values, everything else needs `default`
+            missing := c.uncovered(e, v.t)
+            shown := c.show(v.t)
+            if k != Kind::choice && k != Kind::boolean { return c.bad_val(e.pos, "non-exhaustive match on '$(shown)': not every value is covered", "add a `default` arm for the remaining values") }
+            if missing.len > 0 { return c.bad_val(e.pos, "non-exhaustive match on '$(shown)': missing $(missing)", "add the missing case(s) or a `default` arm") }
+            c.panic_here("unreachable match arm (invalid enum value)", e.pos)
+            *mut c.f().terminated = true
+        }
+        c.label(end)
+        r := c.slot_load(&slot)
+        c.arms_done(&moves)
+        return r
+    }
+    func uncovered(e: &Expr, t: usize) -> str {
+        mut seen: Vector[Text]
+        for a in e.arms {
+            if a.guard != 0 { continue }
+            for p in a.pats {
+                x := c.e(p)
+                if x.kind == ExprKind::field && x.a == 0 { seen.push_back(x.s) }
+                else if x.kind == ExprKind::ident && x.path.len() >= 2 { seen.push_back(x.path.as_slice()[x.path.len() - 1]) }
+                else if x.kind == ExprKind::boolean { seen.push_back(if x.bv then "true" else "false") }
+            }
+        }
+        mut all: Vector[Text]
+        if c.k(t) == Kind::choice { for m in c.ast.enums.at(c.y(t).decl).members { all.push_back(m.name) } } else { all.push_back("true"); all.push_back("false") }
+        mut missing := ""
+        for n in all { if !has_text(&seen, n) { missing = "$(missing)$(if missing.len > 0 then ", " else "")`$(n)`" } }
+        return missing
+    }
+    func pattern_test(v: Val, p: usize) -> Text {
+        x := c.e(p)
+        if x.kind == ExprKind::range {
+            lo := c.expr(x.a, v.t)
+            hi := c.expr(x.b, v.t)
+            a := c.new_tmp()
+            b := c.new_tmp()
+            r := c.new_tmp()
+            sg := c.y(v.t).sign
+            c.emit("$(a) = icmp $(int_cmp(">=", sg)) $(c.ll(v.t)) $(v.v), $(lo.v)")
+            c.emit("$(b) = icmp $(int_cmp(if x.s == "..=" then "<=" else "<", sg)) $(c.ll(v.t)) $(v.v), $(hi.v)")
+            c.emit("$(r) = and i1 $(a), $(b)")
+            return r
+        }
+        pv := if x.kind == ExprKind::field && x.a == 0 then c.dot_shorthand(p, v.t) else c.expr(p, v.t)
+        return c.binop("==", v, if pv.t == v.t then pv else c.conv(pv, v.t, x.pos), x.pos).v
+    }
+
+    // ---- match over ?T, error unions and variants
+    // cases of an optional: 0 = none, 1 = the value
+    func case_name(t: usize, i: usize) -> Text {
+        if c.k(t) == Kind::opt { return if i == 0 then "none" else "some" }
+        x := &c.vi(t).cases.as_slice()[i]
+        if !c.vi(t).is_err_union { return x.name }
+        if x.is_err { return "!!$(c.show(x.payload.as_slice()[0]))" }
+        return if x.payload.len() == 0 then "success" else "a $(c.show(x.payload.as_slice()[0])) value"
+    }
+    // the cases that a pattern matches go to `mine`, the names it gives to parts of the value to `binds`
+    func union_pattern(p: usize, t: usize, mine: &Vector[usize], binds: &Vector[Bind]) {
+        x := c.e(p)
+        is_opt := c.k(t) == Kind::opt
+        is_err := c.is_err_union(t)
+        shown := c.show(t)
+        if x.kind == ExprKind::nothing {
+            if !is_opt { c.fail(x.pos, "'none' pattern used on a value of type '$(shown)', which is not optional"); return }
+            mine.push_back(0)
+            return
+        }
+        none_: Vector[Case]
+        cases := if is_opt then &none_ else &c.vi(t).cases
+        bang := x.kind == ExprKind::unary && x.s == "!!"
+        if bang && c.ekind(x.a) == ExprKind::ident {           // !!name: the error
+            n := c.e(x.a).s
+            if is_opt { c.fail(x.pos, "'!!$(n)' pattern used on a value of type '$(shown)', which cannot be an error"); return }
+            mut found := false
+            for i, k in cases { if k.is_err { mine.push_back(i); found = true; if k.payload.len() > 0 { binds.push_back(Bind { name: n, at: i, field: 0, t: k.payload.as_slice()[0] }) } } }
+            if !found { c.fail(x.pos, "'$(shown)' has no error case to match with '!!$(n)'") }
+            return
+        }
+        q := if bang then c.e(x.a) else x                      // Variant::Case, Variant::Case(a, b), !!Variant::Case(..)
+        mut name: Text = ""
+        mut args: Vector[usize]
+        if q.kind == ExprKind::call && c.ekind(q.a) == ExprKind::ident { y := c.e(q.a); name = if y.path.len() == 0 then y.s else y.path.as_slice()[y.path.len() - 1]; args = q.args.clone() }
+        else if q.kind == ExprKind::ident && q.path.len() >= 2 { name = q.path.as_slice()[q.path.len() - 1] }
+        else if q.kind == ExprKind::ident && !is_opt && !is_err { for k in cases { if k.name == q.s { name = q.s } } }
+        if name.len > 0 && !is_opt && !is_err {
+            mut at := cases.len()
+            for i, k in cases { if k.name == name { at = i } }
+            if at == cases.len() {
+                mut names: Vector[Text]
+                for k in cases { names.push_back(k.name) }
+                c.fail(x.pos, "variant '$(shown)' has no case '$(name)'", did_you_mean(name, &names))
+                return
+            }
+            mine.push_back(at)
+            if c.rec_more() && c.vi(t).decl != 0 {
+                d := c.ast.variants.at(c.vi(t).decl)
+                spot := if q.kind == ExprKind::call then c.epos(q.a) else q.pos
+                c.rec_ref(c.cur_file, spot, d.name, rec_key("v", d.file, d.pos, d.name), t)
+                c.rec_member("v", d.file, d.pos, d.name, name, spot, t)
+            }
+            parts := &cases.as_slice()[at].payload
+            if args.len() > 0 && args.len() != parts.len() { c.fail(x.pos, "case '$(name)' has $(parts.len()) value(s) but the pattern binds $(args.len())"); return }
+            for k, a in args {
+                if c.ekind(a) != ExprKind::ident { c.fail(c.epos(a), "patterns can only bind names, e.g. $(name)(value)"); return }
+                if c.e(a).s != "_" { binds.push_back(Bind { name: c.e(a).s, at: at, field: k, t: parts.as_slice()[k] }) }
+            }
+            return
+        }
+        if x.kind == ExprKind::ident && x.path.len() == 1 {    // a plain name: the success case, with its value
+            if is_opt { mine.push_back(1); if x.s != "_" { binds.push_back(Bind { name: x.s, at: 1, field: 0, t: c.y(t).elem }) }; return }
+            if is_err { mine.push_back(0); p0 := &cases.as_slice()[0].payload; if p0.len() > 0 && x.s != "_" { binds.push_back(Bind { name: x.s, at: 0, field: 0, t: p0.as_slice()[0] }) }; return }
+        }
+        c.fail(x.pos, "this pattern cannot be used to match a value of type '$(shown)'",
+            if is_opt then "use `none` or a name that binds the value, e.g. `value then ...`" else if is_err then "use `!!err` for the error and a plain name for the success value" else "use one of the cases, e.g. $(cases.as_slice()[0].name)")
+    }
+    func bind_names(v: Val, pp: Text, binds: &Vector[Bind], src: usize, pos: u32, of: usize) {
+        if binds.len() == 0 { return }
+        is_opt := c.k(v.t) == Kind::opt
+        first := binds.as_slice()[0].at
+        mut drops := false
+        mut one := true                                        // every name is a part of the same case
+        for b in binds { if c.has_drop(b.t) { drops = true }; if b.at != first { one = false } }
+        if drops && one && !is_opt {                           // parts with a drop() that got no name still need an owner
+            for k, t in c.vi(v.t).cases.as_slice()[first].payload {
+                mut named := !c.has_drop(t)
+                for b in binds { if b.field == k { named = true } }
+                if !named { binds.push_back(Bind { name: "\x01part$(k)", at: first, field: k, t: t }) }
+            }
+        }
+        mut parts: Vector[usize]
+        for b in binds {
+            x := if is_opt then c.opt_val(v) else c.payload_at(v.t, b.at, pp, b.field)
+            l := c.decl_local(b.name, b.t, false, pos)
+            c.store(x, c.loc(l).addr)
+            c.watch_part(l, of)
+            parts.push_back(l)
+        }
+        if drops { c.bind_parts(if one then src else 0, &parts, "a part of the value being matched") }
+        nothing: Vector[Bind]
+        *mut binds = nothing
+    }
+    func match_union(i: usize, hint0: usize, v: Val, src: usize) -> Val {
+        e := c.e(i)
+        mut hint := hint0
+        is_opt := c.k(v.t) == Kind::opt
+        if !is_opt { c.ensure_var(v.t) }
+        if c.failed { return v }
+        n := if is_opt then 2 as usize else c.vi(v.t).cases.len()
+        mut covered: Vector[bool]
+        for k in 0..n { covered.push_back(false) }
+        mut tag: Text = ""
+        mut pp: Text = ""
+        if is_opt { h := c.opt_has(v); tag = c.new_tmp(); c.emit("$(tag) = zext i1 $(h) to i32"); c.spill(v) }
+        else { tag = c.tag_of(v); pp = c.payload_ptr(v.t, c.spill(v)) }
+        if hint == 0 { for a in e.arms { t := c.peek_type(a.body); if t != 0 && t != c.t_void && t != c.t_never { hint = t; break } } }
+        end := c.new_lbl("mend")
+        mut slot := Slot { .. }
+        if hint != 0 && c.is_err_union(hint) && c.gives_error(i) { c.preset_slot(&slot, hint) }          // some arms give an error
+        mut any := false
+        mut moves := c.arms_begin()
+        f := c.f()
+        for a in e.arms {
+            body := c.new_lbl("marm")
+            next := c.new_lbl("mnext")
+            c.push_scope()
+            mut mine: Vector[usize]
+            mut binds: Vector[Bind]
+            if a.is_default { any = true; c.br(body) }
+            else {
+                for p in a.pats { c.union_pattern(p, v.t, &mine, &binds) }
+                if c.failed { return v }
+                mut acc: Text = ""
+                for k in mine {
+                    t := c.tag_is(tag, k)
+                    if acc.len == 0 { acc = t } else { o := c.new_tmp(); c.emit("$(o) = or i1 $(acc), $(t)"); acc = o }
+                }
+                if acc.len == 0 { acc = "false" }
+                if a.guard != 0 {
+                    g1 := c.new_lbl("mg")
+                    c.br_if(acc, g1, next)
+                    c.label(g1)
+                    c.bind_names(v, pp, &binds, src, a.pos, e.a)    // the guard can use the names
+                    g := c.condition(a.guard, a.pos)
+                    c.br_if(g.v, body, next)
+                } else { c.br_if(acc, body, next); for k in mine { covered.as_slice()[k] = true } }
+            }
+            c.label(body)
+            c.arm_start(&moves)
+            c.bind_names(v, pp, &binds, src, a.pos, e.a)
+            c.arm_value(&slot, &a, hint)
+            c.arm_end(&moves)
+            c.pop_scope()
+            if c.failed { return v }
+            c.br(end)
+            *mut f.terminated = false
+            c.label(next)
+        }
+        if any { c.br(end) }
+        else {
+            mut missing := ""
+            for k, x in covered { if !x { missing = "$(missing)$(if missing.len > 0 then ", " else "")`$(c.case_name(v.t, k))`" } }
+            if missing.len > 0 { return c.bad_val(e.pos, "non-exhaustive match on '$(c.show(v.t))': missing $(missing)", "add an arm for the missing case(s) or a `default` arm") }
+            c.emit("unreachable")                              // all cases covered: the tag can hold nothing else
+        }
+        *mut f.terminated = false
+        c.label(end)
+        r := c.slot_load(&slot)
+        c.arms_done(&moves)
+        return r
+    }
+}
+struct Bind { name: Text  at: usize  field: usize  t: usize }
+
+func same_const(a: Const, b: Const) -> bool {
+    if is_str(a) || is_str(b) { return is_str(a) && is_str(b) && text_in(a) == text_in(b) }
+    if is_float(a) || is_float(b) { return const_f64(a) == const_f64(b) }
+    if is_bool(a) || is_bool(b) { return truthy(a) == truthy(b) }
+    return const_int(a) == const_int(b)
+}
+func is_bool(c: Const) -> bool { return match c { Const::Bool(b) then true
+    default then false } }
+func no_hash(s: Text) -> Text { return if s.starts_with("#") then cut(s, 1, s.len) else s }
+func is_snake(s: Text) -> bool { for x in s { if is_upper(x) { return false } }; return true }
+func is_screaming(s: Text) -> bool { for x in s { if is_lower(x) { return false } }; return true }
+func is_pascal_name(s0: Text) -> bool { s := no_hash(s0); return s.starts_with("__") || (s.len > 0 && is_upper(s.data[0]) && !s.contains("_")) }

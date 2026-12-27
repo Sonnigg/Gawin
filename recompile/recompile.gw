@@ -1,0 +1,209 @@
+// recompile: builds gawinc, gwpm, gawinls and timer, all written in Gawin, and puts them into bin/.
+//
+//     recompile                    all four, starting with the gawinc in bin/
+//     recompile gawinc gwpm        only these
+//     recompile --back             puts the gawinc and gwpm from before the last recompile back
+//     recompile --setup            all four, starting with the ready-made gawinc for this system in boot/bin/ (what the setup scripts do)
+//     recompile --boot             gawinc, and then new ready-made ones for boot/bin/, for all eight systems
+//
+// gawinc:  the one at hand builds the source (stage 1), stage 1 builds it again (stage 2) and stage 2 once more (stage 3).
+//          Only if stage 2 and 3 are the same file it goes into bin/.
+// gwpm:    the new gawinc builds it, and the result builds it again.
+// gawinls: the new gawinc builds it (it contains the compiler's source, gawinc/gw/src).
+// timer:   the new gawinc builds src_exec/timer.gw.
+//
+// A tool that does not build stays as it is. The old gawinc and gwpm stay as gawinc-prev and gwpm-prev.
+//
+// boot/bin has to understand the source of gawinc and std. When these start to use something new in Gawin: first teach it to
+// gawinc and recompile, then `recompile --boot`, then use it.
+import os
+
+func ext() -> str {
+    const if __MYOS == "Windows" { return ".exe" }
+    return ""
+}
+
+// boot/bin/gawinc-<system>[.exe]
+const SYSTEMS: [8]str = ["windows-x64", "windows-x86", "windows-arm64", "windows-arm32", "linux-x64", "linux-x86", "linux-arm64", "linux-arm32"]
+func file_for(system: str) -> str { return "gawinc-$(system)$(if system.starts_with("windows") then ".exe" else "")" }
+
+struct Job {
+    root: str
+    bin: str
+    boot: bool                 // start with the gawinc in boot/bin
+}
+
+func seconds(since: u64) -> str {
+    ms := (os::monotonic_ns() - since) / 1000000
+    rest := ms % 1000 / 10
+    return "$(ms / 1000).$(if rest < 10 then "0" else "")$(rest) s"
+}
+func same_file(a: str, b: str) -> bool {
+    x := os::read_file(a) else { return false }
+    y := os::read_file(b) else { return false }
+    if x.len != y.len { return false }
+    for i in 0..x.len { if x[i] != y[i] { return false } }
+    return true
+}
+
+for j: Job => {
+    func tool(name: str) -> str { return os::path_join(j.bin, "$(name)$(ext())") }
+    func path(p: str) -> str {                       // "gwpm/gw" -> D:\gawin\gwpm\gw
+        mut r := j.root
+        for part in p.split('/') { r = os::path_join(r, part) }
+        return r
+    }
+
+    func ready_made() -> str { return j.path("boot/bin/$(file_for(__TARGET))") }          // recompile is built for the system that it runs on
+
+    // runs a command; when it fails, the error is what it printed
+    func step(what: str, argv: []str, dir: str = "") -> !!str {
+        r := os::run(argv, os::Output::capture_all, dir) else { return !!Error("$(what): $(err)") }
+        if r.code != 0 { return !!Error("$(what) failed (exit code $(r.code))\n$(r.out)") }
+    }
+
+    // leftovers of the last time: copies that were still running then
+    func clean() {
+        entries := os::list_dir(j.bin) else { return }
+        for e in entries {
+            if !e.is_dir && (e.name.contains(".old-") || e.name.contains(".stage")) { os::remove_file(os::path_join(j.bin, e.name)) else { } }
+        }
+    }
+
+    // puts `made` into bin/ as `name`. Windows does not let a running program be overwritten (gawinls runs inside VS Code),
+    // but it can be renamed: the old copy goes on until it is closed
+    func install(made: str, name: str, keep: bool) -> !!str {
+        target := j.tool(name)
+        prev := j.tool("$(name)-prev")
+        now := os::unix_time_ns() / 1000000
+        if os::is_file(target) {
+            if keep && os::is_file(prev) { os::rename(prev, "$(prev).old-$(now)") else { return !!Error("$(prev) cannot be replaced: $(err)") } }
+            os::rename(target, if keep then prev else "$(target).old-$(now)") else { return !!Error("$(target) cannot be replaced: $(err)") }
+        }
+        os::rename(made, target) else { return !!Error("cannot write $(target): $(err)") }
+        j.clean()
+    }
+
+    func gawinc() -> !!str {
+        src := j.path("gawinc/gw/src")
+        main_file := os::path_join(src, "main.gw")
+        std := j.path("std")
+        mut by := if j.boot then j.ready_made() else j.tool("gawinc")
+        for n in 1..4 {
+            made := j.tool("gawinc.stage$(n)")
+            j.step("gawinc, stage $(n)", [by, "build", "-O2", "--std", std, "-I", src, "-o", made, main_file]) else { return !!Error(err) }
+            by = made
+        }
+        if !same_file(j.tool("gawinc.stage2"), j.tool("gawinc.stage3")) { return !!Error("gawinc: stage 2 and stage 3 are different files, so it does not compile itself correctly") }
+        j.install(j.tool("gawinc.stage2"), "gawinc", true) else { return !!Error(err) }
+    }
+
+    func built_gwpm() -> str, !!str {
+        target := j.path("gwpm/gw/target")
+        entries := os::list_dir(target) else { return !!Error("gwpm: no $(target) after the build") }
+        for e in entries {
+            for kind in ["release", "debug", ""] {
+                exe := os::path_join(os::path_join(os::path_join(target, e.name), kind), "gwpm$(ext())")
+                if e.is_dir && os::is_file(exe) { return exe }
+            }
+        }
+        return !!Error("gwpm: the build made no gwpm$(ext())")
+    }
+    func gwpm() -> !!str {
+        dir := j.path("gwpm/gw")
+        os::set_env("GAWINC", j.tool("gawinc"))
+        os::set_env("GAWIN_STD", j.path("std"))
+        stage := j.tool("gwpm.stage1")
+        src := j.path("gwpm/gw/src")
+        j.step("gwpm, stage 1", [j.tool("gawinc"), "build", "-O2", "--std", j.path("std"), "-I", src, "-o", stage, os::path_join(src, "main.gw")]) else { return !!Error(err) }
+        os::remove_all(os::path_join(dir, "target")) else { return !!Error(err) }
+        j.step("gwpm, stage 2", [stage, "-q", "build", "--release"], dir) else { return !!Error(err) }
+        exe := j.built_gwpm() else { return !!Error(err) }
+        j.step("the new gwpm", [exe, "version"]) else { return !!Error(err) }
+        j.install(exe, "gwpm", true) else { return !!Error(err) }
+    }
+
+    func gawinls() -> !!str {
+        made := j.tool("gawinls.stage1")
+        j.step("gawinls", [j.tool("gawinc"), "build", "-O2", "--std", j.path("std"), "-o", made, j.path("gawinls/gw/src/main.gw")]) else { return !!Error(err) }
+        j.step("the new gawinls", [made, "--check", j.path("examples/hello.gw")]) else { return !!Error(err) }
+        j.install(made, "gawinls", false) else { return !!Error(err) }
+    }
+
+    func timer() -> !!str {
+        made := j.tool("timer.stage1")
+        j.step("timer", [j.tool("gawinc"), "build", "-O2", "--std", j.path("std"), "-o", made, j.path("src_exec/timer.gw")]) else { return !!Error(err) }
+        j.install(made, "timer", false) else { return !!Error(err) }
+    }
+
+    // the compilers that setup starts with on a computer that has none
+    func boot_files() -> !!str {
+        dir := j.path("boot/bin")
+        os::make_dirs(dir) else { return !!Error("$(dir): $(err)") }
+        src := j.path("gawinc/gw/src")
+        for t in SYSTEMS {
+            made := os::path_join(j.bin, "boot.stage1-$(file_for(t))")
+            j.step("gawinc for $(t)", [j.tool("gawinc"), "build", "-O2", "--std", j.path("std"), "-I", src, "--target", t, "-o", made, os::path_join(src, "main.gw")]) else { return !!Error(err) }
+        }
+        for t in SYSTEMS {                  // all of them were built: only now the old ones go
+            name := file_for(t)
+            os::rename(os::path_join(j.bin, "boot.stage1-$(name)"), os::path_join(dir, name)) else { return !!Error("cannot write $(name) into $(dir): $(err)") }
+        }
+    }
+
+    func back() -> i32 {
+        mut code: i32 = 0
+        for name in ["gawinc", "gwpm"] {
+            prev := j.tool("$(name)-prev")
+            if !os::is_file(prev) { println("$(name): there is no $(prev)"); code = 1; continue }
+            j.install(prev, name, false) else { println("$(name): $(err)"); code = 1; continue }
+            println("$(name): the one from before the last recompile is back")
+        }
+        return code
+    }
+}
+
+func main(args: []str) {
+    exe := os::exe_path() else { println(err); os::exit(1) }
+    bin := os::dir_name(exe)
+    mut want: core::vector::Vector[str]
+    mut mode := ""
+    for i, a in args {
+        if i == 0 { continue }             // the program itself
+        if a == "--back" || a == "--setup" || a == "--boot" { mode = a; continue }
+        if a != "gawinc" && a != "gwpm" && a != "gawinls" && a != "timer" { println("usage: recompile [gawinc] [gwpm] [gawinls] [timer] | --back | --setup | --boot"); os::exit(if a == "--help" then 0 else 2) }
+        want.push_back(a)
+    }
+    j := Job { root: os::dir_name(bin), bin: bin, boot: mode == "--setup" }
+    if !os::is_file(j.path("gawinc/gw/src/main.gw")) { println("recompile belongs into the bin folder of Gawin. Run setup first."); os::exit(1) }
+    start := if j.boot then j.ready_made() else j.tool("gawinc")
+    if !os::is_file(start) { println("There is no $(start).$(if j.boot then "" else " Run setup first.")"); os::exit(1) }
+    if mode == "--back" { os::exit(j.back()) }
+    if mode == "--boot" { want.push_back("gawinc"); want.push_back("boot") }
+    j.clean()
+    begin := os::monotonic_ns()
+    mut failed := 0
+    for name in ["gawinc", "gwpm", "gawinls", "timer", "boot"] {
+        mut asked := want.len() == 0 && name != "boot"
+        for w in want { if w == name { asked = true } }
+        if !asked { continue }
+        print("$(name) ... ")
+        t := os::monotonic_ns()
+        mut why := ""
+        if name == "gawinc" { j.gawinc() else { why = err } }
+        else if name == "gwpm" { j.gwpm() else { why = err } }
+        else if name == "timer" { j.timer() else { why = err } }
+        else if name == "boot" { j.boot_files() else { why = err } }
+        else { j.gawinls() else { why = err } }
+        if why.len == 0 { println("ok ($(seconds(t)))"); continue }
+        failed += 1
+        println("FAILED, $(name) stays as it was\n$(why)")
+        if name == "gawinc" {
+            if !j.boot { println("If the gawinc in bin is broken, `recompile --back` brings the one before it back, and setup starts again from boot/bin.") }
+            break                          // the others would be built with the old one
+        }
+    }
+    j.clean()
+    if failed > 0 { os::exit(1) }
+    println("done in $(seconds(begin))")
+}

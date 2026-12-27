@@ -1,0 +1,16 @@
+// error: only_ints is for integers, str is none
+// error: no name for bool
+// error: not finished yet
+// error: this must be a compile-time constant
+func only_ints[type T](x: T) -> T {
+    const if __KIND(T) != "int" { __COMPILE_STOP("only_ints is for integers, $(T) is none") }
+    const if __KIND(T) != "int" { x.nothing_here(1, 2) }        // not looked at any more
+    return x
+}
+func pick[type T]() -> str { return const if $(T) == "i32" then "int" else __COMPILE_STOP("no name for $(T)") }
+func plain() -> i32 { __COMPILE_STOP("not finished yet"); return nope }
+func variable(n: i32) { __COMPILE_STOP(n) }
+func main() {
+    println(only_ints(1), only_ints("abc"))
+    println(pick[i32](), pick[bool]())
+}

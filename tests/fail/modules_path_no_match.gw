@@ -1,0 +1,3 @@
+// error: no file or folder matches the import "../modules/nothing_*"
+import "../modules/nothing_*"
+func main() {}

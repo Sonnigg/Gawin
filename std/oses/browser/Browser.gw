@@ -1,0 +1,38 @@
+module browser
+// A picture on the page, the mouse and the keyboard (target browser-wasm32):  import browser
+//
+//   mut picture: [64000]u32                       // globals: `main` is over when the first frame comes
+//   func frame(ms: f64) {
+//       for i in 0..64000 { picture[i] = browser::rgb((ms / 10.0) as u64 as u8, 0, 80) }
+//       browser::draw(picture, 320, 200)
+//   }
+//   func main() { browser::on_frame(frame) }
+
+extern "gawin" func gw_frames() -> void
+extern "gawin" func gw_draw(p: ptr[u32], width: i32, height: i32) -> void
+extern "gawin" func gw_mouse_x() -> i32
+extern "gawin" func gw_mouse_y() -> i32
+extern "gawin" func gw_mouse_down() -> i32
+extern "gawin" func gw_key_down(p: ptr[u16], n: usize) -> i32
+extern "gawin" func gw_title(p: ptr[u16], n: usize) -> void
+
+// `f` is called before every picture the browser shows (mostly 60 times a second), with the milliseconds since the start.
+// `main` ends first, so what `f` needs belongs into globals
+pub func on_frame(f: func(f64) -> void) { grt::set_frame(f); gw_frames() }
+
+// one pixel
+pub func rgb(r: u8, g: u8, b: u8) -> u32 { return 0xFF000000 | (b as u32) << 16 | (g as u32) << 8 | (r as u32) }
+// shows width * height pixels, row by row from the top left. The canvas is made the first time
+pub func draw(pixels: []u32, width: i32, height: i32) {
+    if width <= 0 || height <= 0 || pixels.len != width as usize * height as usize { panic("browser::draw: $(pixels.len) pixels are not $(width) x $(height)") }
+    gw_draw(pixels.data, width, height)
+}
+
+// where the mouse (or a finger) is, in pixels of the picture; -1 before it was there
+pub func mouse_x() -> i32 { return gw_mouse_x() }
+pub func mouse_y() -> i32 { return gw_mouse_y() }
+pub func mouse_down() -> bool { return gw_mouse_down() != 0 }
+// is a key held down? By its JavaScript name: "a", "ArrowLeft", " ", "Enter"
+pub func key_down(name: str) -> bool { return gw_key_down(name.ptr, name.len) != 0 }
+// the title of the page
+pub func title(text: str) { gw_title(text.ptr, text.len) }

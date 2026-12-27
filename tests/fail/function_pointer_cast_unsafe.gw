@@ -1,0 +1,6 @@
+// error: casting a pointer to a function pointer requires an `unsafe` block
+func main() {
+    x := 5
+    p := &x as ptr[i32]
+    f := p as func() -> i32
+}

@@ -1,0 +1,92 @@
+// who owns what a `match`, `if opt`, `for ... in` or array literal gives a name to: nothing leaks, nothing is dropped twice
+import core::vector
+variant E {
+    N (i64)
+    A (Vector[i32])
+    B (Vector[i32], Vector[i32])
+    S (str)
+}
+struct H { pub: e: E }
+func vec(n: i32) -> Vector[i32] { mut v: Vector[i32]; v.push_back(n); return v }
+func one() -> E { return E::A(vec(1)) }
+func two() -> E { return E::B(vec(1), vec(2)) }
+func text(n: i32) -> E { return E::S("s$(n)") }
+func may_fail(e: bool) -> Vector[i32], !!str { if e { return !!Error("bad $(e)") }; return vec(1) }
+func text_or(x: i32) -> str, !!str { if x == 1 { return !!Error("bad $(x)") }; return "good $(x)" }
+func maybe() -> ?Vector[i32] { return vec(1) }
+func take(v: Vector[i32]) { print("take ", v.as_slice()[0], "  ") }
+
+func temporaries() {
+    match one() {
+        E::A(xs) then print(xs.len(), " ")
+        default then print("other ")
+    }
+    match two() {
+        E::B(x, _) then take(x)              // the second one is dropped here
+        default then print("other ")
+    }
+    match text(3) {
+        E::S(s) then print(s, " ")
+        default then print("other ")
+    }
+    match one() {
+        E::N(n) then print(n)
+        default then print("default ")
+    }
+    for i in 1..3 {
+        match text_or(i) {
+            !!err then print(err, " ")
+            s then print(s, " ")
+        }
+    }
+    match may_fail(false) {
+        !!err then print(err)
+        v then take(v)
+    }
+    match may_fail(true) {
+        !!err then print(err)
+        v then take(v)
+    }
+    println()
+}
+func variables(which: bool) {
+    a := one()
+    match a {
+        E::A(xs) then print(xs.len(), " ")   // a look: `a` keeps it
+        default then print("other ")
+    }
+    b := match a {                           // a move: `a` is gone
+        E::A(xs) then xs
+        default then vec(7)
+    }
+    take(b)
+    c := two()
+    match c {
+        E::B(x, y) then { if which { take(y) }; print(x.len(), " ") }
+        default then print("other ")
+    }
+    o := maybe()
+    if o { take(o) }
+    h := H { e: one() }
+    match h.e {
+        E::A(xs) then print(xs.len(), " ")
+        default then print("other ")
+    }
+    println()
+}
+func loops() {
+    mut all: Vector[Vector[i32]]
+    all.push_back(vec(1))
+    all.push_back(vec(2))
+    for x in all.as_slice() { print(x.as_slice()[0], " ") }
+    s := "x$(1)"
+    for x in [s, "lit", "y$(2)"] { print(x, " ") }
+    println(s)
+}
+func round() { temporaries(); variables(true); variables(false); loops() }
+func main() {
+    round()
+    before := grt::live_allocations()
+    round()
+    println("leaked blocks: ", grt::live_allocations() - before)
+}

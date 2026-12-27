@@ -1,0 +1,15 @@
+// error: 'e' may have been moved on some paths
+import core::vector
+variant E { A (Vector[i32])  N }
+func take(v: Vector[i32]) { println(v.len()) }
+func main() {
+    e := E::N
+    match e {
+        E::A(v) then take(v)
+        E::N then println(0)
+    }
+    match e {
+        E::A(v) then take(v)
+        E::N then println(0)
+    }
+}

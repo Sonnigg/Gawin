@@ -1,0 +1,145 @@
+// SHA-256 (FIPS 180-4) and the package checksum gwpm records in gawin.lock and in registry entries.
+//
+// The checksum of a package is the SHA-256 of its files in a fixed order, so it is the same on every machine:
+//     for every regular file, sorted by its '/'-separated path (byte order):  path NUL size NUL contents
+// `.git` and gwpm's own marker files are left out. It is written "sha256-" followed by 64 lowercase hex digits.
+module sha256
+
+const #K: [64]u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+
+pub struct Hasher {
+    h: [8]u32
+    buf: [64]u8
+    n: usize
+    len: u64
+}
+
+pub func new() -> Hasher {
+    mut b: [64]u8
+    for i in 0..64 { b[i] = 0 }
+    return Hasher { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], buf: b, n: 0, len: 0 }
+}
+
+func #ror(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32 - n)) }
+
+for mut s: Hasher => {
+    func block() {
+        mut w: [64]u32
+        for i in 0..16 {
+            w[i] = (s.buf[4 * i] as u32) << 24 | (s.buf[4 * i + 1] as u32) << 16 | (s.buf[4 * i + 2] as u32) << 8 | (s.buf[4 * i + 3] as u32)
+        }
+        for i in 16..64 {
+            s0 := #ror(w[i - 15], 7) ^ #ror(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            s1 := #ror(w[i - 2], 17) ^ #ror(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1
+        }
+        mut a := s.h[0]
+        mut b := s.h[1]
+        mut c := s.h[2]
+        mut d := s.h[3]
+        mut e := s.h[4]
+        mut f := s.h[5]
+        mut g := s.h[6]
+        mut h := s.h[7]
+        for i in 0..64 {
+            t1 := h +% (#ror(e, 6) ^ #ror(e, 11) ^ #ror(e, 25)) +% ((e & f) ^ (~e & g)) +% #K[i] +% w[i]
+            t2 := (#ror(a, 2) ^ #ror(a, 13) ^ #ror(a, 22)) +% ((a & b) ^ (a & c) ^ (b & c))
+            h = g
+            g = f
+            f = e
+            e = d +% t1
+            d = c
+            c = b
+            b = a
+            a = t1 +% t2
+        }
+        s.h[0] = s.h[0] +% a
+        s.h[1] = s.h[1] +% b
+        s.h[2] = s.h[2] +% c
+        s.h[3] = s.h[3] +% d
+        s.h[4] = s.h[4] +% e
+        s.h[5] = s.h[5] +% f
+        s.h[6] = s.h[6] +% g
+        s.h[7] = s.h[7] +% h
+    }
+    pub func update(data: []u8) {
+        s.len += data.len as u64
+        mut i: usize := 0
+        for i < data.len {
+            s.buf[s.n] = data[i]
+            s.n += 1
+            i += 1
+            if s.n == 64 { s.block(); s.n = 0 }
+        }
+    }
+    pub func update_byte(b: u8) {
+        mut one: [1]u8 := [b]
+        s.update(one)
+    }
+    // text as UTF-8 bytes (the same on every platform)
+    pub func update_text(t: str) { s.update(t.to_utf8().units()) }
+    pub func hex() -> str {
+        bits := s.len *% 8
+        s.update_byte(128)
+        for s.n != 56 { s.update_byte(0) }
+        mut lb: [8]u8
+        for i in 0..8 { lb[i] = (bits >> (56 - 8 * i as u64)) as u8 }
+        s.update(lb)
+        digits := "0123456789abcdef"
+        mut out := ""
+        for i in 0..8 {
+            word := s.h[i]
+            mut sh: i32 := 28
+            for sh >= 0 {
+                d := ((word >> sh as u32) & 15) as usize
+                out = "$(out)$(digits.substr(d, (d + 1) as isize))"
+                sh -= 4
+            }
+        }
+        return out
+    }
+}
+
+pub func of_text(t: str) -> str {
+    mut h := new()
+    h.update_text(t)
+    return h.hex()
+}
+
+func #skipped(name: str) -> bool { return name == ".git" || name == ".gwpm-ok" || name == ".gwpm-lock" }
+
+// every regular file below dir, as paths relative to it with '/' separators
+func #collect(dir: str, rel: str, mut out: &core::vector::Vector[str]) -> !!str {
+    entries := os::list_dir(dir) else { return !!Error("cannot read $(dir): $(err)") }
+    for e in entries.as_slice() {
+        if rel.len == 0 && #skipped(e.name) { continue }
+        r := if rel.len == 0 then e.name else "$(rel)/$(e.name)"
+        full := os::path_join(dir, e.name)
+        if e.is_dir { #collect(full, r, out) else { return !!Error(err) } }
+        else { out.push_back(r) }
+    }
+}
+
+// the checksum of the package in `dir` (see the top of this file)
+pub func tree(dir: str) -> str, !!str {
+    mut files := core::vector::Vector[str]::new(64) else { return !!Error("out of memory") }
+    #collect(dir, "", &files) else { return !!Error(err) }
+    core::sort::sort(files.as_slice())
+    mut h := new()
+    for rel in files.as_slice() {
+        h.update_text(rel)
+        h.update_byte(0)
+        path := os::path_join(dir, rel)
+        data := os::read_file(path) else { return !!Error("cannot read $(path): $(err)") }
+        h.update_text("$(data.len)")
+        h.update_byte(0)
+        h.update(data)
+    }
+    return "sha256-$(h.hex())"
+}

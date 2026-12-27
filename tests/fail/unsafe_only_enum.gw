@@ -1,0 +1,3 @@
+// error: __UNSAFE is for functions and structs
+__UNSAFE enum Color { red, blue }
+func main() { }

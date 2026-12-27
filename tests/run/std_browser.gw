@@ -1,0 +1,40 @@
+// targets: browser
+// the runtime in the browser: UTF-16 text, memory that is given back, os, what a page does not have
+import core::vector
+
+func main(args: []str) {
+    println(os::os_name(), " ", os::arch_name(), " ", sizeof(usize), " ", args.len, " ", args[0])
+    s := "grün 😭"
+    println(s, " ", s.len, " ", s.to_utf8().len)
+    line := readln()
+    println("read [", line, "]")
+    eprintln("to standard error")
+    // blocks of a few pages, freed in another order: the memory must not grow for ever
+    first := unsafe { grt::__gw_grow(0) }
+    mut sum: usize = 0
+    for round in 0..200 {
+        mut a: core::vector::Vector[u8]
+        mut b: core::vector::Vector[u32]
+        for i in 0..100000 { a.push_back(i as u8); if i % 4 == 0 { b.push_back(i as u32) } }
+        sum += a.len() + b.len() + round as usize * 0
+    }
+    println(sum, " pages ok: ", unsafe { grt::__gw_grow(0) } - first < 40)
+    t0 := os::monotonic_ns()
+    os::sleep_ms(20)
+    ms := (os::monotonic_ns() - t0) / 1000000
+    println("slept ", ms >= 19 && ms < 1000, " time ", os::unix_time_ns() > 1700000000000000000)
+    mut b: [16]u8
+    mut c: [16]u8
+    os::random_bytes(b) else { println(err) }
+    os::random_bytes(c) else { println(err) }
+    mut same := true
+    for i in 0..16 { if b[i] != c[i] { same = false } }
+    println("random ", !same)
+    os::set_env("NAME", "one")
+    os::set_env("NAME", "two")
+    println(os::getenv("NAME") else "-", " ", os::getenv("OTHER") else "-")
+    os::read_text("x.txt") else { println(err); "" }
+    os::run(["git"], os::Output::capture) else { println(err); os::Ran { code: 1, out: "" } }
+    println(os::is_file("x.txt"), " ", os::path_join("a", "b"))
+    os::exit(3)
+}

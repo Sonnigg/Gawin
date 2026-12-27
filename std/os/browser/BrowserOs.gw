@@ -1,0 +1,62 @@
+module os
+//@GRT-BROWSER
+// std::os in the browser (target browser-wasm32): time, random numbers and an environment of its own. A page has no files,
+// folders or processes: these functions exist, so that portable code compiles, and return an error.
+
+extern "gawin" func gw_now() -> f64                              // milliseconds since the page was opened
+extern "gawin" func gw_time() -> f64                             // milliseconds since 1970
+extern "gawin" func gw_random(p: ptr[u8], n: usize) -> i32
+
+const NO_FILES := "there are no files in the browser"
+const NO_PROGRAMS := "there are no other programs in the browser"
+
+// ---- time
+pub func monotonic_ns() -> u64 { return (gw_now() * 1000000.0) as u64 }
+pub func unix_time_ns() -> u64 { return (gw_time() as u64) * 1000000 }
+// the page and the other threads go on meanwhile
+pub func sleep_ms(ms: u64) { grt::flush(); grt::sys_sleep(ms as f64) }
+
+// ---- random bytes from the browser's cryptographic generator
+pub func random_bytes(buf: []u8) -> !!str {
+    if gw_random(buf.data, buf.len) == 0 { return !!Error("the browser has no secure random numbers here") }
+}
+
+// ---- the environment: empty at the start, and only this program sees what set_env puts into it
+mut os_env_names: core::vector::Vector[str]
+mut os_env_values: core::vector::Vector[str]
+pub func getenv(name: str) -> ?str {
+    for k, n in os_env_names { if n == name { return os_env_values.as_slice()[k] } }
+    return none
+}
+pub func set_env(name: str, value: str) {
+    for k in 0..os_env_names.len() { if os_env_names.as_slice()[k] == name { os_env_values.as_slice()[k] = value; return } }
+    os_env_names.push_back(name)
+    os_env_values.push_back(value)
+}
+
+pub func exit(code: i32) -> never { grt::exit(code) }
+pub func is_terminal(_fd: i32) -> bool { return false }
+pub func input_ready(_ms: u64) -> bool { return false }
+
+// ---- what a page does not have
+pub func open(_path: str, _mode: OpenMode) -> File, !!str { return !!Error(NO_FILES) }
+for f: File => {
+    pub func close() { }
+    pub func read_into(_buf: ptr[u8], _n: usize) -> usize, !!str { return !!Error(NO_FILES) }
+    pub func write_all_bytes(_p: ptr[u8], _n: usize) -> !!str { return !!Error(NO_FILES) }
+    pub func seek(_offset: isize, _whence: i32) -> usize, !!str { return !!Error(NO_FILES) }
+    pub func size() -> usize, !!str { return !!Error(NO_FILES) }
+}
+pub func file_exists(_path: str) -> bool { return false }
+pub func file_info(_path: str) -> FileInfo, !!str { return !!Error(NO_FILES) }
+pub func list_dir(_path: str) -> core::vector::Vector[DirEntry], !!str { return !!Error(NO_FILES) }
+pub func remove_file(_path: str) -> !!str { return !!Error(NO_FILES) }
+pub func make_dir(_path: str) -> !!str { return !!Error(NO_FILES) }
+pub func remove_dir(_path: str) -> !!str { return !!Error(NO_FILES) }
+pub func rename(_from: str, _to: str) -> !!str { return !!Error(NO_FILES) }
+pub func cwd() -> str, !!str { return !!Error(NO_FILES) }
+pub func exe_path() -> str, !!str { return !!Error(NO_FILES) }
+pub func run(_argv: []str, _mode: Output, _dir: str = "") -> Ran, !!str { return !!Error(NO_PROGRAMS) }
+pub func lock_file(_path: str) -> Lock, !!str { return !!Error(NO_FILES) }
+pub func try_lock_file(_path: str) -> Lock, !!str { return !!Error(NO_FILES) }
+for l: Lock => { pub func unlock() { } }

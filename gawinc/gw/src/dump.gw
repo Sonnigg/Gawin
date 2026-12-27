@@ -1,0 +1,181 @@
+// `gawinc --dump-ast file.gw`: the syntax tree as text, the same text as gawinc/src/dump.hpp writes.
+module gawinc
+import core::vector
+
+struct Dump {
+    a: &Ast
+    o: String[u8]
+}
+
+for *mut d: Dump => {
+    func w(s: Text) { d.o.push_str(s) }
+    func num(n: u64) { d.w(" $(n)") }
+    func pos(p: u32) { d.w("@$(pos_line(p)):$(pos_col(p))") }
+    func flag(on: bool, name: Text) { if on { d.w(" "); d.w(name) } }
+    func text(s: Text) {
+        d.w(" \"")
+        for c in s {
+            if c < 32 || c == '"' || c == '\\' || c > 126 {
+                d.o.push('\\')
+                hex: Text := "0123456789abcdef"
+                d.o.push(hex.data[(c >> 4) as usize])
+                d.o.push(hex.data[(c & 15) as usize])
+            } else { d.o.push(c) }
+        }
+        d.w("\"")
+    }
+    func texts(v: &Vector[Text]) { d.w(" <"); for s in v.as_slice() { d.text(s) }; d.w(">") }
+    func types(v: &Vector[usize]) { d.w(" ["); for x in v.as_slice() { d.ty(x) }; d.w("]") }
+    func exprs(v: &Vector[usize]) { d.w(" ["); for x in v.as_slice() { d.ex(x) }; d.w("]") }
+    func items(v: &Vector[usize]) { for x in v.as_slice() { d.item(x) } }
+    func missing(i: usize) -> bool { if i == 0 { d.w(" -") }; return i == 0 }
+
+    func ty(i: usize) {
+        if d.missing(i) { return }
+        t := d.a.ty(i)
+        d.w(" (t"); d.num(t.kind as u64); d.pos(t.pos); d.text(t.name)
+        d.flag(t.soft, "soft"); d.flag(t.pack_expand, "pack")
+        d.types(&t.args); if t.bounds.len() > 0 { d.types(&t.bounds) }; d.ty(t.inner); d.ex(t.len); d.w(")")
+    }
+    func generics(v: &Vector[GenericParam]) {
+        d.w(" [")
+        for g in v.as_slice() {
+            d.w(" (g"); d.text(g.name)
+            d.flag(g.is_const, "const"); d.flag(g.variadic, "variadic"); d.flag(g.default_variadic, "defvariadic")
+            d.types(&g.allowed); d.ty(g.default_type); d.ty(g.const_type); d.ex(g.const_default); d.w(")")
+        }
+        d.w("]")
+    }
+    func ct(i: usize) {
+        if d.missing(i) { return }
+        c := d.a.ct(i)
+        d.w(" (ct"); d.pos(c.pos); d.text(c.idx); d.text(c.ty_var); d.text(c.pack)
+        d.ex(c.start); d.ex(c.cond); d.ex(c.name_tmpl); d.ty(c.field_type); d.ex(c.value); d.w(")")
+    }
+    func ex(i: usize) {
+        if d.missing(i) { return }
+        e := d.a.ex(i)
+        d.w(" (e"); d.num(e.kind as u64); d.pos(e.pos); d.text(e.s); d.num(e.iv)
+        d.flag(e.bv, "true"); d.flag(e.is_const, "const"); d.flag(e.is_mut, "mut"); d.flag(e.is_unsafe, "unsafe"); d.flag(e.rest_zero, "rest")
+        if e.a != 0 { d.w(" a"); d.ex(e.a) }
+        if e.b != 0 { d.w(" b"); d.ex(e.b) }
+        if e.c != 0 { d.w(" c"); d.ex(e.c) }
+        if e.args.len() > 0 { d.exprs(&e.args) }
+        if e.kind == ExprKind::struct_lit || e.names.len() > 0 { d.texts(&e.names) }
+        for p in e.name_pos.as_slice() { d.pos(p) }
+        if e.ty != 0 { d.w(" type"); d.ty(e.ty) }
+        if e.path.len() > 0 { d.texts(&e.path) }
+        if e.block != 0 { d.block(e.block) }
+        for arm in e.arms.as_slice() {
+            d.w("\n (arm"); d.pos(arm.pos); d.flag(arm.is_default, "default")
+            d.exprs(&arm.pats); d.ex(arm.guard); d.ex(arm.body); d.block(arm.block); d.w(")")
+        }
+        if e.ct_for != 0 { d.ct(e.ct_for) }
+        if e.field_name != 0 { d.w(" name"); d.ex(e.field_name) }
+        if e.loop != 0 { d.stmt(e.loop) }
+        d.w(")")
+    }
+    func block(i: usize) {
+        if d.missing(i) { return }
+        b := d.a.bl(i)
+        d.w(" {"); d.pos(b.pos)
+        for s in b.stmts.as_slice() { d.stmt(s) }
+        d.w("}")
+    }
+    func stmt(i: usize) {
+        if d.missing(i) { return }
+        s := d.a.st(i)
+        d.w("\n (s"); d.num(s.kind as u64); d.pos(s.pos); d.text(s.name); d.text(s.name2); d.text(s.op)
+        d.flag(s.is_mut, "mut"); d.flag(s.is_unsafe, "unsafe")
+        d.ty(s.ty); d.ex(s.e); d.ex(s.e2)
+        if s.body != 0 { d.block(s.body) }
+        if s.else_body != 0 { d.w(" else"); d.block(s.else_body) }
+        if s.init != 0 { d.w(" init"); d.stmt(s.init) }
+        if s.step != 0 { d.w(" step"); d.stmt(s.step) }
+        if s.else_if != 0 { d.w(" elseif"); d.stmt(s.else_if) }
+        if s.ct_for != 0 { d.ct(s.ct_for) }
+        d.w(")")
+    }
+    func raws(v: &Vector[usize]) {
+        d.w(" [")
+        for i in v.as_slice() {
+            r := d.a.raw(i)
+            d.w(" (r"); d.text(r.text); d.exprs(&r.args)
+            if r.is_if { d.ex(r.cond); d.raws(&r.then_items); d.raws(&r.else_items) }
+            d.w(")")
+        }
+        d.w("]")
+    }
+    func fun(i: usize) {
+        f := d.a.fun(i)
+        d.w("\n(func"); d.pos(f.pos); d.text(f.module_name); d.text(f.name); d.text(f.cc); d.text(f.import_lib); d.text(f.raw_lang)
+        d.flag(f.is_pub, "pub"); d.flag(f.is_unsafe, "unsafe"); d.flag(f.is_guarded, "guarded"); d.flag(f.is_abi, "abi"); d.flag(f.is_llvm_abi, "llvm")
+        d.flag(f.is_const, "const"); d.flag(f.is_extern, "extern"); d.flag(f.is_format, "format"); d.flag(f.is_err_ctor, "errctor")
+        if f.has_receiver { d.w(" recv"); d.flag(f.recv_static, "static"); d.flag(f.recv_mut, "mut"); d.flag(f.recv_ref, "ref"); d.text(f.recv_name); d.ty(f.recv_type) }
+        d.generics(&f.generics)
+        d.w(" [")
+        for p in f.params.as_slice() {
+            d.w(" (p"); d.text(p.name); d.flag(p.is_mut, "mut"); d.flag(p.variadic, "variadic"); d.ty(p.ty); d.ex(p.default_value); d.w(")")
+        }
+        d.w("]")
+        d.ty(f.ret); d.types(&f.ret_more); d.raws(&f.raw_items); d.block(f.body); d.w(")")
+    }
+    func named(module_name: Text, name: Text, is_pub: bool) { d.text(module_name); d.text(name); d.flag(is_pub, "pub") }
+    func head(kind: u64, pos: u32) { d.w("\n(item"); d.num(kind); d.pos(pos) }
+    func item(i: usize) {
+        it := d.a.item(i)
+        match it.data {
+            ItemData::Func(f) then { d.head(0, it.pos); d.fun(f) }
+            ItemData::Struct(i) then {
+                s := d.a.structs.at(i)
+                d.head(1, it.pos); d.pos(s.pos); d.text(s.module_name); d.text(s.name); d.num(s.pack as u64)
+                d.flag(s.is_union, "union"); d.flag(s.is_guarded, "guarded"); d.flag(s.is_abi, "abi"); d.flag(s.is_pub, "pub"); d.flag(s.is_std_type, "std")
+                d.generics(&s.generics)
+                for f in s.fields.as_slice() {
+                    d.w("\n (f"); d.pos(f.pos); d.text(f.name); d.flag(f.is_mut, "mut"); d.flag(f.is_pub, "pub")
+                    d.ty(f.ty); d.ex(f.default_value); d.w(")")
+                }
+                for c in s.ct_fors.as_slice() { d.ct(c) }
+            }
+            ItemData::Enum(i) then {
+                e := d.a.enums.at(i)
+                d.head(2, it.pos); d.named(e.module_name, e.name, e.is_pub)
+                for m in e.members.as_slice() { d.pos(m.pos); d.text(m.name); d.ex(m.value) }
+            }
+            ItemData::Variant(i) then {
+                v := d.a.variants.at(i)
+                d.head(3, it.pos); d.named(v.module_name, v.name, v.is_pub); d.generics(&v.generics)
+                for c in v.cases.as_slice() { d.pos(c.pos); d.text(c.name); d.flag(c.is_error, "error"); d.types(&c.payload) }
+            }
+            ItemData::Alias(i) then { x := d.a.aliases.at(i); d.head(4, it.pos); d.named(x.module_name, x.name, x.is_pub); d.generics(&x.generics); d.ty(x.target); d.types(&x.more) }
+            ItemData::Const(i) then {
+                c := d.a.consts.at(i)
+                d.head(5, it.pos); d.named(c.module_name, c.name, c.is_pub)
+                d.flag(c.is_var, "var"); d.flag(c.is_mut, "mut"); d.ty(c.ty); d.ex(c.value)
+            }
+            ItemData::Stop(x) then { d.head(11, it.pos); d.ex(x) }
+            ItemData::ConstIf(b) then { d.head(6, it.pos); d.ex(b.cond); d.w(" then"); d.items(&b.then_items); d.w(" else"); d.items(&b.else_items) }
+            ItemData::Import(m) then { d.head(7, it.pos); d.flag(m.is_path, "path"); d.text(m.name) }
+            ItemData::Module(ns) then { d.head(8, it.pos); for n in ns { d.text(n) } }
+            ItemData::Receiver(v) then { d.head(9, it.pos); d.items(&v) }
+            ItemData::Trait(i) then {
+                t := d.a.traits.at(i)
+                d.head(10, it.pos); d.named(t.module_name, t.name, t.is_pub)
+                for f in t.methods.as_slice() { d.fun(f) }
+                d.w(" static")
+                for f in t.statics.as_slice() { d.fun(f) }
+            }
+        }
+        d.w(")")
+    }
+}
+
+func dump_ast(a: &Ast, u: &Unit, errors: []Diag) -> String[u8] {
+    mut d := Dump { a: a, .. }
+    for e in errors { d.w("error"); d.pos(e.pos); d.text(e.msg.to_utf8()); d.text(e.hint.to_utf8()); d.w("\n") }
+    d.w("unit")
+    d.text(u.module_name)
+    d.items(&u.items)
+    d.w("\n")
+    return take(&d.o)
+}

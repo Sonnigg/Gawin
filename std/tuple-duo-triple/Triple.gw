@@ -1,5 +1,4 @@
-module std::triple
-module triple
+module std::triple, triple
 
 pub struct Triple[type T1, type T2, type T3] {
 exposed mut: // exposed again means "only see-able in this module"
@@ -25,18 +24,10 @@ for static Triple[default, default, default] => {
     } // called via Triple::new(...) -> type inferred via parameters
 }
 
-for mut triple: Triple[type T1, type T2, type T3] => {
-    pub func to_str() -> str {
-        return "[$(triple.__first), $(triple.__second), $(triple.__third)]"
+for triple: Triple[type T1, type T2, type T3] => {
+    pub func as_str() -> str {
+        return "($(triple.__first), $(triple.__second), $(triple.__third))"
     }
-
-    for /* mut */ thing: &T1, &T2, &T3 => {
-        pub func set_to(new_val: typeof(thing)) -> void {
-            *mut thing = new_val // mutably dereference the value since thing is a reference and references are immutable-only
-        } // thus you need to dereference it to a mutable variable/value to then change what the reference is seeing while keeping it strictly immutable
-
-    } // This has to be done one triple.(T1 or T2 or T3) to work, (T1 or T2 or T3) won't work alone
-    // called via triple.first().set_to(value) or triple.second().set_to(value) or triple.third().set_to(value)
 
     pub func first() -> &T1 {
         return &triple.__first
@@ -49,14 +40,14 @@ for mut triple: Triple[type T1, type T2, type T3] => {
     pub func third() -> &T3 {
         return &triple.__third
     }
+}
 
-    pub func set_to(f: T1, s: T2, t: T3) -> void {
-        triple.__first = f
-        triple.__second = s
-        triple.__third = t
+for triple: Triple[type T1: Cloneable, type T2: Cloneable, type T3: Cloneable] => {
+    pub func reverse() -> Triple[T3, T2, T1] {
+        return Triple::new(triple.__third.clone(), triple.__second.clone(), triple.__first.clone())
     }
 
-    pub func reverse() -> Triple[T3, T2, T1] {
-        return Triple::new(triple.__third, triple.__second, triple.__first)
+    pub func clone() -> Triple[T1, T2, T3] {
+        return Triple::new(triple.__first.clone(), triple.__second.clone(), triple.__third.clone())
     }
 }

@@ -1,0 +1,145 @@
+// strings built at run time are reference counted: copies retain, owners release, the last release frees.
+// Every scenario must leave grt::live_allocations() where it started (no leak), and the runtime panics on a double
+// release, so a wrong count shows up here either way.
+struct Person { name: str, age: i32 }
+variant Shape { Circle(f64), Named(str) }
+
+func make(n: i64) -> str { return "item-$(n)" }
+func pass_through(s: str) -> str { return s }
+func first_word(s: str) -> str {
+    i := s.find(" ") else { return s }
+    return s.substr(0, i as isize)
+}
+func view_of_local() -> str {
+    s := "temporary $(7) text"
+    return s.substr(0, 9)           // the view keeps the text alive after `s` is gone
+}
+func pick(c: bool, a: str, b: str) -> str { return if c then a else b }
+func shout[type T](v: T) -> str { return "$(v)!" }
+func fails(n: i64) -> !!str { if n > 0 { return !!Error("bad $(n)") } }
+func pass_on(n: i64) -> !!str { fails(n) else { return !!Error(err) } }          // an error passed on
+func wrapped(n: i64) -> str, !!str { s := make(n); return s }                   // a local returned in `T, !!E`
+func branchy(n: i64) -> str {
+    return match n % 3 {
+        0 then "zero $(n)"                                                        // temporaries of one arm ...
+        1 then make(n).to_upper()
+        default then if n > 4 then make(n) else "small"                           // ... released in that arm only
+    }
+}
+
+func check(name: str, before: isize) {
+    left := grt::live_allocations() - before
+    println(name, ": ", if left == 0 then "ok" else "LEAKED $(left)")
+}
+
+func main() {
+    mut b := grt::live_allocations()
+    {
+        a := make(1)
+        c := a
+        d := c
+        println("counts ", a.ref_count(), " ", d.ref_count())
+    }
+    check("copies", b)
+
+    b = grt::live_allocations()
+    { x := pass_through(make(2)); y := pass_through(x); println(x, " ", y, " ", x.ref_count()) }
+    check("parameters and returns", b)
+
+    b = grt::live_allocations()
+    {
+        v := view_of_local()
+        println("view: '", v, "' count ", v.ref_count())
+        w := first_word(make(3).to_upper())
+        println("first word: ", w)
+    }
+    check("views outlive their parent", b)
+
+    b = grt::live_allocations()
+    {
+        mut p := Person { name: make(4), age: 30 }
+        q := p
+        p.name = make(5)                   // the old name is released, q keeps its own reference
+        println(p.name, " ", q.name, " ", q.name.ref_count())
+    }
+    check("struct fields", b)
+
+    b = grt::live_allocations()
+    {
+        mut acc := ""
+        mut i: i64 := 0
+        for i < 1000 { acc = "$(acc)$(i % 10)"; i += 1 }
+        println("built ", acc.len(), " characters, count ", acc.ref_count())
+    }
+    check("reassigning in a loop", b)
+
+    b = grt::live_allocations()
+    {
+        o: ?str := make(6)
+        n: ?str := none
+        p := o
+        println("optionals ", o, " ", n, " ", p)
+    }
+    check("optionals", b)
+
+    b = grt::live_allocations()
+    {
+        s := Shape::Named(make(7))
+        t := s
+        match t {
+            Named(x) then println("variant ", x)
+            Circle(r) then println(r)
+        }
+    }
+    check("variants", b)
+
+    b = grt::live_allocations()
+    {
+        arr: [3]str := [make(8), make(9), "literal"]
+        mut copy := arr
+        copy[0] = make(10)
+        println("arrays ", arr[0], " ", copy[0], " ", arr[2])
+    }
+    check("arrays", b)
+
+    b = grt::live_allocations()
+    {
+        x := make(11)
+        y := make(12)
+        println("if: ", pick(true, x, y), " ", pick(false, x, y), " generic: ", shout(x), " ", shout(3))
+        println("interpolation of a temporary: $(make(13).to_upper()) and $(x.trim())")
+        println(x == make(11), " ", make(12) == y, " ", x.to_upper().to_lower().trim().len())
+    }
+    check("temporaries", b)
+
+    b = grt::live_allocations()
+    {
+        mut words := core::vector::Vector[str]::new() else { return }
+        words.push_back(make(14))
+        words.push_back("plain")
+        w := words.at(0)
+        println("vector ", w, " ", words.len())
+    }
+    check("vector elements", b)
+
+    b = grt::live_allocations()
+    {
+        pass_on(3) else { println("passed on: ", err) }
+        w := wrapped(4) else { "?" }
+        println("wrapped ", w, " ", w.ref_count())
+        mut i: i64 := 0
+        for i < 7 { print(branchy(i), "|"); i += 1 }
+        println()
+        x := if make(1).len > 3 then make(2) else "short"                      // owned result of an if
+        y := wrapped(3) else "fallback"
+        println(x, " ", y, " ", x.ref_count())
+    }
+    check("errors and branches", b)
+
+    b = grt::live_allocations()
+    {
+        mut i: i64 := 0
+        for i < 100000 { s := "line $(i) $(i * 2)"; _t := s.to_upper().substr(0, 4); i += 1 }
+    }
+    check("100000 strings in a loop", b)
+}

@@ -1,0 +1,4 @@
+// error: struct 'A' contains itself, so it would never end
+struct A { b: B  n: i32 }
+struct B { a: ?A }
+func main() { r: A; println(r.n) }

@@ -1,3 +1,24 @@
 /bin
 /grt_boot/gstdobj
 /test-files-LLVM-IR/executables
+# build outputs
+/gawinc/gawinc
+/gawinc/gawinc.exe
+/gwpm/gwpm
+/gwpm/gwpm.exe
+/gawinls/gawinls
+/gawinls/gawinls.exe
+/gawinls/gw/gawinls
+/gawinls/gw/gawinls.exe
+node_modules/
+target/
+# leftovers of older gawinc versions, which wrote their intermediate files next to the output
+*.kernel32.def
+*.kernel32.lib
+# generated: the Win32 bindings are unpacked from tools/win32-bindings.zip by setup (or made by tools/gen_win32.py)
+/std/oses/windows/win32/
+/tools/.cache/
+/z_local-tests/
+__pycache__/
+/tests/abi/abi.o
+benchmark.csv

@@ -1,0 +1,9 @@
+// error: cannot move 'x'
+import core::vector
+func take(v: Vector[i32]) { println(v.len()) }
+func main() {
+    mut a: Vector[Vector[i32]]
+    mut b: Vector[i32]
+    a.push_back(b)
+    for x in a.as_slice() { take(x) }
+}

@@ -1,0 +1,724 @@
+// What the server answers about a name or a file: hover, definitions, references, rename, symbols, semantic tokens, inlay
+// hints and quick fixes. Completion and signature help are in complete.gw.
+module gawinc
+import core::vector
+
+struct Hit { loc: Loc  decl: bool }
+
+const LS_KEYWORDS: [33]str = ["func", "struct", "union", "enum", "variant", "type", "const", "mut", "pub", "exposed", "module", "import",
+    "for", "in", "if", "else", "match", "then", "default", "return", "break", "continue", "unsafe", "static", "as", "sizeof", "typeof",
+    "none", "true", "false", "extern", "atomic", "__UNSAFE"]
+const LS_PRIMS: [20]str = ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64", "f128", "bool", "char",
+    "void", "usize", "isize", "str", "ptr"]
+// print, println, panic, assert, ... are ordinary functions (std/core/io/Io.gw)
+const LS_BUILTINS: [12]str = ["sizeof", "typeof", "__KIND", "__SIGNED", "__BITS", "__HAS", "__LINE", "__FILE", "__COMPILE_STOP", "__HAS_DROP", "__SENDABLE", "__COPYABLE"]
+
+func builtin_signature(n: Text) -> Text {
+    return if n == "sizeof" then "sizeof(T) -> usize" else if n == "typeof" then "typeof(expr)" else if n == "__KIND" then "__KIND(T) -> str"
+        else if n == "__SIGNED" then "__SIGNED(T) -> bool" else if n == "__BITS" then "__BITS(T) -> i32" else if n == "__HAS" then "__HAS(T, \"method\") -> bool"
+        else if n == "__HAS_DROP" then "__HAS_DROP(T) -> bool"
+        else if n == "__SENDABLE" then "__SENDABLE(T) -> bool"
+        else if n == "__COPYABLE" then "__COPYABLE(T) -> bool"
+        else if n == "__COMPILE_STOP" then "__COMPILE_STOP(msg: str) -> never"
+        else n
+}
+func builtin_doc(n: Text) -> Text {
+    return if n == "sizeof" then "The size of a type in bytes (for a variadic type pack: the number of types). Compile time."
+        else if n == "typeof" then "The value type of an expression (references are looked through). Compile time."
+        else if n == "__KIND" then "What kind of type `T` is: \"int\", \"float\", \"bool\", \"char\", \"str\", \"ptr\", \"ref\", \"func\", \"struct\", \"union\", \"enum\", \"variant\", \"result\", \"optional\", \"array\", \"slice\", ... Compile time: use it in `const if`."
+        else if n == "__SIGNED" then "Whether `T` is a signed integer type. Compile time."
+        else if n == "__BITS" then "The width of `T` in bits: integers and floats, 32 for char, 1 for bool, 8 or 16 for a string's code unit, the pointer width for pointers. Compile time."
+        else if n == "__COPYABLE" then "Whether a value of `T` can be copied without a `clone()`: nothing in it has a `drop()` of its own. Texts count their owners, so they can."
+        else if n == "__SENDABLE" then "Whether a value of `T` may go to another thread: it holds no reference, slice, raw pointer or `dyn`. A type with its own `drop()` owns what its pointers point at. Compile time."
+        else if n == "__HAS_DROP" then "Whether a value of `T` has one owner that drops it: `T` has a `drop()`, or something inside of it does. Strings and structs of strings are counted, so for them it is false. Compile time."
+        else if n == "__COMPILE_STOP" then "Ends the compilation with this message when the compiler gets here: in a `const if` branch that is taken, or in generic code that is used. `msg` is known at compile time and may contain types: `\"no \$(T) please\"`."
+        else if n == "__HAS" then "Whether `T` has a method with that name. Compile time."
+        else if n == "__LINE" then "The current line; as a default argument (`line: i32 = __LINE`) the line of the caller."
+        else "The current file; as a default argument the file of the caller."
+}
+// what the language gives to types that have no such method or field
+func member_doc(n: Text) -> Text {
+    return if n == "len" || n == "length" then "The number of elements; for a `str` the number of its units."
+        else if n == "data" then "The elements themselves: the units of a `str`, the first element of a slice."
+        else if n == "ptr" then "The address of the first element."
+        else if n == "clone" then "A copy of the value."
+        else if n == "to_str" then "The value as text."
+        else if n == "to_utf8" then "The text in UTF-8 (`str[u8]`)."
+        else if n == "to_utf16" then "The text in UTF-16 (`str[u16]`)."
+        else if n == "unwrap" then "The value; panics when there is none."
+        else if n == "unwrap_or" then "The value, or the given one when there is none."
+        else if n == "is_none" then "Is there no value?"
+        else if n == "not_none" || n == "is_some" then "Is there a value?"
+        else if n == "is_ok" then "Did it work?"
+        else if n == "is_error" then "Did it fail?"
+        else if n == "fetch_add" then "Adds to the atomic variable and gives the value it had before, in one step."
+        else if n == "swap" then "Stores the new value in the atomic variable and gives the old one, in one step."
+        else if n == "compare_swap" then "Stores the second value in the atomic variable if it has the first one; tells whether it did. One step."
+        else if n == "volatile_read" || n == "volatile_write" then "Volatile access through a raw pointer (in `unsafe`): never merged, reordered or removed."
+        else ""
+}
+func keyword_doc(n: Text) -> Text {
+    return if n == "func" then "Declares a function: `func name(a: T) -> R { }`. A fallible function lists its error path: `-> T, !!E`."
+        else if n == "struct" then "Declares a struct. Fields are module-visible by default; `pub:` makes the following fields public."
+        else if n == "enum" then "Declares an enum: `enum Color { red, green, blue }`, used as `Color::red` or `.red`."
+        else if n == "variant" then "Declares a tagged union: `variant Shape { Circle(i32), Rect(i32, i32) }`."
+        else if n == "match" then "Pattern matching; every match must be exhaustive. Arms are `pattern then expression`."
+        else if n == "for" then "Loops (`for i in 0..10 { }`, `for cond { }`, `for { }`) or a receiver block: `for v: T => { func m() }`."
+        else if n == "unsafe" then "Gawin cannot guarantee what happens inside; unlocks raw pointers. An `unsafe func` may be called from safe code; mark it `__UNSAFE` instead when the caller has to be unsafe as well."
+        else if n == "__UNSAFE" then "Only for unsafe code: a function or struct marked `__UNSAFE` can only be used inside `unsafe { }`, an `unsafe func` or another `__UNSAFE func`. The body of the function is unsafe code too."
+        else if n == "pub" then "Visible wherever the module is imported."
+        else if n == "exposed" then "Visible inside the module (the default)."
+        else if n == "module" then "Names the module of this file: `module a::b`. More names for the same module follow after commas: `module a::b, b`."
+        else if n == "import" then "Loads a standard-library module or a project file: `import name`."
+        else if n == "atomic" then "For a global variable or a field that several threads use: every read, write and `+=` is one step that no other thread sees half of. `n.fetch_add(1)`, `n.swap(x)`, `n.compare_swap(old, new)`."
+        else if n == "mut" then "Makes a variable, field or receiver changeable."
+        else if n == "none" then "The empty value of an optional `?T`."
+        else if n == "else" then "Branch of an `if`; after a fallible call it handles the error (`f() else { ... }`, the error is `err`)."
+        else if n == "const" then "A compile-time constant, a `const if` / `const match` / `const for`, or a const generic parameter."
+        else if n == "type" then "A type alias (`type Id = u32`) or a type parameter (`[type T]`)."
+        else if n == "as" then "Explicit conversion: `x as i64`. Gawin has no implicit numeric conversions."
+        else ""
+}
+func prim_doc(n: Text) -> Text {
+    return if n == "str" then "A string view: `str[u8]` (UTF-8) everywhere except Windows, where it is `str[u16]` (UTF-16)."
+        else if n == "ptr" then "A raw pointer `ptr[T]`; dereferencing and arithmetic need `unsafe`."
+        else if n == "usize" || n == "isize" then "Pointer-sized unsigned / signed integer."
+        else if n == "char" then "A Unicode code point (32 bits)."
+        else if n == "f128" then "IEEE binary128, implemented in software on every target."
+        else if n == "void" then "No value."
+        else if n == "bool" then "`true` or `false`."
+        else "Built-in type."
+}
+func is_listed(list: []str, n: Text) -> bool { for x in list { if n == x.to_utf8() { return true } }; return false }
+func code_block(s: Text) -> Text { return "```gawin\n$(s)\n```\n" }
+func valid_name(n: Text) -> bool {
+    if n.len == 0 || !starts_name(n.data[0]) || n == "#" { return false }
+    for i in 1..n.len { if !is_word(n.data[i]) { return false } }
+    return !is_listed(LS_KEYWORDS, n)
+}
+// `a::b::c` up to and including the word [b, e)
+func module_path_at(line: Text, b: usize, e: usize) -> Text {
+    mut from := b
+    for from >= 2 && cut(line, from - 2, from) == "::" {
+        mut w := from - 2
+        for w > 0 && is_word(line.data[w - 1]) { w -= 1 }
+        if w == from - 2 { break }
+        from = w
+    }
+    m := cut(line, from, e)
+    return if m.starts_with("std::") then cut(m, 5, m.len) else m
+}
+func quoted_in(m: Text, from: usize) -> Text { a := m.find_from("'", from) else { return "" }; b := m.find_from("'", a + 1) else { return "" }; return cut(m, a + 1, b) }
+
+for *mut s: Server => {
+    // ---- definitions as text
+    func doc_comment(l: &Loc) -> Text {
+        if !l.valid() { return "" }
+        mut out: Vector[Text]                                  // from the last line to the first
+        mut n := l.line - 1
+        prev := s.line(l.file, n).trim()
+        if prev.starts_with("*/") || (prev.ends_with("*/") && !prev.contains("/*")) {
+            for n >= 0 {
+                mut t := s.line(l.file, n).trim()
+                first := t.contains("/*")
+                a := t.find("/*")
+                if a { t = cut(t, a + 2, t.len) }
+                b := t.rfind("*/")
+                if b { t = cut(t, 0, b) }
+                t = t.trim()
+                if t.starts_with("*") { t = cut(t, 1, t.len).trim() }
+                out.push_back(t)
+                if first { break }
+                n -= 1
+            }
+        } else {
+            for n >= 0 {
+                t := s.line(l.file, n).trim()
+                if !t.starts_with("//") || t.starts_with("//@") { break }
+                mut k: usize = 2
+                if t.len > k && t.data[k] == '/' { k += 1 }
+                if t.len > k && t.data[k] == ' ' { k += 1 }
+                out.push_back(cut(t, k, t.len))
+                n -= 1
+            }
+        }
+        if out.len() == 0 {                                    // behind the declaration
+            t := s.line(l.file, l.line)
+            cls := classify(t)
+            for i in l.col as usize..t.len { if cls.as_slice()[i] == COMMENT && t.data[i] == '/' && i + 1 < t.len && t.data[i + 1] == '/' { out.push_back(cut(t, i + 2, t.len).trim()); break } }
+        }
+        xs := out.as_slice()
+        mut a: usize = 0
+        mut b := xs.len
+        for a < b && xs[a].len == 0 { a += 1 }
+        for b > a && xs[b - 1].len == 0 { b -= 1 }
+        mut o: Buf
+        for b > a { b -= 1; o.add(xs[b]); o.add("\n") }
+        return o.text()
+    }
+    // a definition as code, for hover, completion and signature help
+    func render(a: &Analysis, d: &Def, t: usize) -> Text {
+        c := &a.c
+        pub_: Text = if d.is_pub then "pub " else ""
+        match d.kind {
+            .function, .method then {
+                h := if d.container.len > 0 && !c.ast.fun(d.decl).has_receiver then "for $(d.container) =>" else receiver_text(c, d.decl)          // a function of a trait
+                return "$(h)$(if h.len > 0 then "\n" else "")$(function_text_of(c, d.decl))"
+            }
+            .record then {
+                x := c.ast.structs.at(d.decl)
+                mut r: Text = "$(if x.is_guarded then "__UNSAFE " else "")$(pub_)$(if x.is_union then "union" else "struct") $(d.name)$(generic_names(&x.generics)) {\n"
+                for i, f in x.fields {
+                    if i == 40 { r = "$(r)    ...\n"; break }
+                    r = "$(r)    $(if f.is_pub then "pub " else "")$(if f.is_atomic then "atomic " else "")$(if f.is_mut then "mut " else "")$(f.name): $(c.type_text(f.ty))\n"
+                }
+                return "$(r)}"
+            }
+            .choice then {
+                x := c.ast.enums.at(d.decl)
+                mut r: Text = "$(pub_)enum $(d.name) { "
+                for i, m in x.members { if i == 24 { r = "$(r), ..."; break }; r = "$(r)$(if i > 0 then ", " else "")$(m.name)" }
+                return "$(r) }"
+            }
+            .variant then {
+                x := c.ast.variants.at(d.decl)
+                mut r: Text = "$(pub_)variant $(d.name)$(generic_names(&x.generics)) {\n"
+                for m in x.cases { r = "$(r)    $(if m.is_error then "!!" else "")$(m.name)$(payload_text(c, &m))\n" }
+                return "$(r)}"
+            }
+            .alias then return "$(pub_)type $(d.name) = $(c.type_text(c.ast.aliases.at(d.decl).target))"
+            .constant, .global then {
+                mut r := s.line(d.loc.file, d.loc.line).trim()
+                if !r.contains(d.name) { r = "$(if d.kind == DefKind::constant then "const " else "var ")$(d.name)" }
+                ty := c.ast.consts.at(d.decl).ty
+                return if ty != 0 && !r.contains(":") then "$(r)  // $(c.type_text(ty))" else r
+            }
+            .field then return "(field of $(d.container))\n$(pub_)$(if c.ast.structs.at(d.decl).fields.as_slice()[d.at].is_atomic then "atomic " else "")$(if d.is_mut then "mut " else "")$(d.name): $(c.type_text(c.ast.structs.at(d.decl).fields.as_slice()[d.at].ty))"
+            .member then {
+                v := c.ast.enums.at(d.decl).members.as_slice()[d.at].value
+                return "$(d.container)::$(d.name)$(if v != 0 && c.ekind(v) == ExprKind::int then " = $(c.e(v).iv)" else "")"
+            }
+            .case then return "$(d.container)::$(d.name)$(payload_text(c, &c.ast.variants.at(d.decl).cases.as_slice()[d.at]))"
+            .local, .param then { ty := if d.ty != 0 then d.ty else t; return "$(if d.kind == DefKind::param then "(parameter) " else "")$(if d.is_mut then "mut " else "")$(d.name): $(if ty != 0 then c.show(ty) else "?")" }
+            .trait then {
+                x := c.ast.traits.at(d.decl)
+                mut r: Text = ""
+                if x.methods.len() > 0 { r = "$(pub_)for $(d.name) => {\n"; for f in x.methods { r = "$(r)    $(without_func(function_text_of(c, f)))\n" }; r = "$(r)}" }
+                if x.statics.len() > 0 { r = "$(r)$(if r.len > 0 then "\n" else "")$(pub_)for static $(d.name) => {\n"; for f in x.statics { r = "$(r)    $(without_func(function_text_of(c, f)))\n" }; r = "$(r)}" }
+                return r
+            }
+        }
+        return d.name
+    }
+    func described(d: &Def) -> Text {
+        local := d.kind == DefKind::local || d.kind == DefKind::param
+        mut r: Text = "*$(kind_name_of(d.kind))*"
+        if d.module_name.len > 0 && !local { r = "$(r) in module `$(d.module_name)`" }
+        r = "$(r) · `$(base_of(d.loc.file))`$(if d.is_std then " (standard library)" else "")"
+        if !local && d.kind != DefKind::member && d.kind != DefKind::case && d.module_name != "grt" { r = "$(r) · $(if d.name.starts_with("#") then "file-private" else if d.is_pub then "pub" else "module-private")" }
+        return r
+    }
+    func markup(md: Text) -> Text { return obj(["kind", json_str(if s.markdown then "markdown" else "plaintext"), "value", json_str(md)]) }
+
+    // ---- hover
+    func hover(w: &Where) -> Text {
+        if !s.plain {
+            for x in wishes(s.text(w.path)) {
+                if x.line != w.line || w.col < x.col || w.col > x.col + 1 + x.name.len as i32 || x.target.len == 0 { continue }
+                g := target_named(x.target)
+                md: Text = "$(code_block("@$(x.name)"))gawinls looks at this file for `$(x.target)`: `__MYOS` is `$(g.os)`, `__ARCH` is `$(g.arch)`, `str` is UTF-$(if g.wide_text() then 16 else 8), `usize` has $(g.ptr_bits) bits.\n\n---\n*Only for the editor. gawinc takes `--target $(x.target)`.*"
+                return obj(["contents", s.markup(md), "range", s.range(w.path, x.line, x.col, x.line, x.col + 1 + x.name.len as i32)])
+            }
+        }
+        a := s.analysis(w.path)
+        r := a.ref_at(w.path, w.line, w.col)
+        d := def_in(a, w)
+        if d {
+            t := if r then r.ty else 0 as usize
+            mut md := code_block(s.render(a, d, t))
+            if d.kind == DefKind::field && t != 0 && a.c.ast.structs.at(d.decl).generics.len() > 0 { md = "$(md)\nhere: `$(a.c.show(t))`\n" }
+            doc := s.doc_comment(&d.loc)
+            if doc.len > 0 { md = "$(md)\n$(doc)" }
+            md = "$(md)\n---\n$(s.described(d))"
+            return obj(["contents", s.markup(md), "range", s.range_of(if r then &r.loc else &d.loc)])
+        }
+        t := s.line(w.path, w.line)
+        x := word_at(t, w.col)
+        if r {
+            if r.key.starts_with("b:") {                       // s.len, x.clone()
+                call := cut(t, x.e, x.e + 1) == "("
+                doc := member_doc(r.name())
+                md: Text = "$(code_block("$(r.name())$(if call then "()" else "")$(if r.ty != 0 then "$(if call then " -> " else ": ")$(a.c.show(r.ty))" else "")"))$(doc)$(if doc.len > 0 then "\n" else "")\n---\n*builtin*"
+                return obj(["contents", s.markup(md), "range", s.range_of(&r.loc)])
+            }
+        }
+        if x.b == x.e || classify(t).as_slice()[x.b] != CODE { return "null" }
+        word := cut(t, x.b, x.e)
+        mut md: Text = ""
+        name := module_path_at(t, x.b, x.e)
+        files := a.module_files(name)
+        if files != none && (cut(t, x.e, x.e + 2) == "::" || t.trim().starts_with("import ")) {
+            md = code_block("module $(name)")
+            for f in files { md = "$(md)\n`$(f)`" }
+        }
+        else if is_listed(LS_KEYWORDS, word) && keyword_doc(word).len > 0 { md = "$(code_block(word))$(keyword_doc(word))" }
+        else if is_listed(LS_BUILTINS, word) { md = "$(code_block(builtin_signature(word)))$(builtin_doc(word))\n\n---\n*builtin*" }
+        else if is_listed(LS_PRIMS, word) { md = "$(code_block(word))$(prim_doc(word))" }
+        else if !s.plain {
+            if t.trim().starts_with("module ") {
+                mut end := x.e
+                for end < t.len && (is_word(t.data[end]) || t.data[end] == ':') { end += 1 }
+                full := module_path_at(t, x.b, end)
+                md = code_block("module $(full)")
+                fs := a.module_files(full)
+                if fs { for f in fs { md = "$(md)\n`$(f)`" } }
+            }
+            else if word == "Self" { md = "$(code_block("Self"))The type that has the trait." }
+            else {
+                g := s.variable_at(w)
+                if g.valid() { gl := s.line(w.path, g.line); md = "$(code_block(cut(gl, g.col as usize, g.col as usize + g.len as usize)))$(if cut(gl, 0, g.col as usize).contains("const for") then "Counts the rounds of a `const for`, at compile time." else "A type variable.")" }
+            }
+        }
+        if md.len == 0 { return "null" }
+        return obj(["contents", s.markup(md), "range", s.range(w.path, w.line, x.b as i32, w.line, x.e as i32)])
+    }
+
+    // where the type variable (`type T: Display`) or the counter of a `const for` under the cursor is introduced: the nearest
+    // place above. The place covers `type T: Display`; line -1 when it is neither
+    func variable_at(w: &Where) -> Loc {
+        t := s.line(w.path, w.line)
+        x := word_at(t, w.col)
+        if x.b == x.e || s.plain { return nowhere() }
+        name := cut(t, x.b, x.e)
+        mut n := w.line
+        for n >= 0 && n > w.line - 2000 {
+            l := s.line(w.path, n)
+            if l.contains(name) && (l.contains("type") || l.contains("const for")) {
+                k := introduces(l, name, if n == w.line then x.e else l.len)
+                if k { return Loc { file: w.path, line: n, col: k.b as i32, len: (k.e - k.b) as i32 } }
+            }
+            n -= 1
+        }
+        return nowhere()
+    }
+    // ---- definition, references, highlights
+    func def_under(w: &Where) -> ?&Def {
+        return def_in(s.analysis(w.path), w)
+    }
+    func start_of(file: Text) -> Loc { return Loc { file: file, line: 0, col: 0, len: 0 } }
+    func definition(w: &Where) -> Text {
+        d := s.def_under(w)
+        if d { return s.location(&d.loc) }
+        a := s.analysis(w.path)
+        t := s.line(w.path, w.line)                            // module names: `import x` and `x::...`
+        x := word_at(t, w.col)
+        if x.b == x.e { return "null" }
+        mut out: Vector[Text]
+        files := a.module_files(module_path_at(t, x.b, x.e))
+        if files { for f in files { out.push_back(s.location(&s.start_of(f))) }; return arr(&out) }
+        g := s.variable_at(w)
+        if g.valid() {
+            k := find_word(s.line(w.path, g.line), cut(t, x.b, x.e), g.col) else 0
+            return s.location(&Loc { file: w.path, line: g.line, col: k as i32, len: (x.e - x.b) as i32 })
+        }
+        word := cut(t, x.b, x.e).to_lower()                    // an import by file name
+        mut found: Vector[Text]
+        for f in a.module_of.keys() { if name_only(*f).to_lower() == word { found.push_back(*f) } }
+        if found.len() == 0 { return "null" }
+        core::sort::sort(found.as_slice())
+        return s.location(&s.start_of(found.as_slice()[0]))
+    }
+    func type_definition(w: &Where) -> Text {
+        a := s.analysis(w.path)
+        r := a.ref_at(w.path, w.line, w.col)
+        mut t: usize = if r then r.ty else 0
+        d := def_in(a, w)
+        if d {
+            if t == 0 { t = d.ty }
+            if t == 0 && (d.kind == DefKind::record || d.kind == DefKind::choice || d.kind == DefKind::variant) { return s.location(&d.loc) }
+        }
+        x := a.def_of_type(t) else { return "null" }
+        return s.location(&x.loc)
+    }
+    // the uses of a definition in one analysis; with its declaration
+    func uses_in(a: &Analysis, target: &Def, seen: &core::map::HashSet[Text], out: &Vector[Hit]) {
+        ds := a.defs.as_slice()
+        mut keys: core::map::HashSet[Text]
+        for i in a.order {
+            if !same_loc(&ds[i].loc, &target.loc) || ds[i].name != target.name { continue }
+            keys.insert(ds[i].key)
+            if seen.insert("$(target.loc.file):$(target.loc.line):$(target.loc.col)") { out.push_back(Hit { loc: ds[i].loc, decl: true }) }
+        }
+        if keys.len() == 0 { return }
+        for r in a.refs { if keys.contains(r.key) && seen.insert("$(r.loc.file):$(r.loc.line):$(r.loc.col)") { out.push_back(Hit { loc: r.loc, decl: false }) } }
+    }
+    // every use that can be found: in the open documents, the package, the workspace; for the standard library also in all of it
+    func all_uses(target: &Def, path: Text) -> Vector[Hit] {
+        mut out: Vector[Hit]
+        mut seen: core::map::HashSet[Text]
+        if target.kind == DefKind::local || target.kind == DefKind::param { s.uses_in(s.analysis(path), target, &seen, &out); return out }
+        mut roots: Vector[Text]
+        for p in s.open_paths() { roots.push_back(p) }
+        if !s.docs.contains(path) { roots.push_back(path) }
+        pr := find_project(path)
+        in_std := inside_dir(path, s.std_dir)
+        if in_std && !s.plain { s.uses_in(s.kept(s.whole_std(path)), target, &seen, &out) }
+        else { files_under(if pr.dir.len > 0 then pr.dir else folder_of(path), roots.len() + 300, &roots) }
+        for w in s.folders { if inside_dir(path, w) || in_std { files_under(w, roots.len() + 300, &roots) } }
+        core::sort::sort(roots.as_slice())
+        mut covered: core::map::HashSet[Text]                  // an analysis looks at every file that it loads
+        for p in roots {
+            if (inside_dir(p, s.std_dir) && !(s.docs.contains(p) && !s.plain)) || (!covered.insert(p) && s.wish(p).len == 0) { continue }
+            start := s.root_of(p)
+            fresh := !s.analyses.contains(start)
+            a := s.analysis(p)
+            for f in a.module_of.keys() { if !a.std_files.contains(*f) { covered.insert(*f) } }
+            s.uses_in(a, target, &seen, &out)
+            if fresh && !s.docs.contains(p) { s.analyses.remove(start) }          // one is enough to keep in memory
+        }
+        return out
+    }
+    func kept(key: Text) -> &Analysis { r := s.analyses.get(key) else { panic("unreachable") }; return r }
+    func references(w: &Where, with_decl: bool) -> Text {
+        mut out: Vector[Text]
+        d := s.def_under(w)
+        if d {
+            target := copy_def(d)
+            for h in s.all_uses(&target, w.path) { if with_decl || !h.decl { out.push_back(s.location(&h.loc)) } }
+        }
+        return arr(&out)
+    }
+    func highlights(w: &Where) -> Text {
+        mut out: Vector[Text]
+        mut hits: Vector[Hit]
+        mut seen: core::map::HashSet[Text]
+        a := s.analysis(w.path)
+        d := def_in(a, w)
+        if d { s.uses_in(a, d, &seen, &hits) }
+        for h in hits { if h.loc.file == w.path { out.push_back(obj(["range", s.range_of(&h.loc), "kind", num(if h.decl then 3 else 2)])) } }
+        return arr(&out)
+    }
+
+    // ---- rename
+    func may_rename(w: &Where) -> ?&Def {
+        d := s.def_under(w) else { s.fail("nothing to rename here"); return none }
+        if d.is_std && (s.plain || !s.docs.contains(d.loc.file)) { s.fail("'$(d.name)' belongs to the standard library and cannot be renamed"); return none }
+        return d
+    }
+    func prepare_rename(w: &Where) -> Text {
+        found := s.may_rename(w) else { return "null" }
+        d := copy_def(found)
+        r := s.analysis(w.path).ref_at(w.path, w.line, w.col)
+        return obj(["range", s.range_of(if r then &r.loc else &d.loc), "placeholder", json_str(d.name)])
+    }
+    func rename(w: &Where, name: Text) -> Text {
+        d := s.may_rename(w) else { return "null" }
+        if !valid_name(name) { return s.fail("'$(name)' is not a valid Gawin name") }
+        target := copy_def(d)
+        mut files: Vector[Text]
+        mut edits: core::map::HashMap[Text, Vector[Text]]
+        for h in s.all_uses(&target, w.path) {
+            if inside_dir(h.loc.file, s.std_dir) && !target.is_std { continue }
+            u := s.uri(h.loc.file)
+            if !edits.contains(u) { none_: Vector[Text]; edits.insert(u, none_); files.push_back(u) }
+            l := edits.get(u) else { continue }
+            l.push_back(obj(["range", s.range_of(&h.loc), "newText", json_str(name)]))
+        }
+        mut kv: Vector[Text]
+        core::sort::sort(files.as_slice())
+        for u in files { l := edits.get(u) else { continue }; kv.push_back(u); kv.push_back(arr(l)) }
+        return obj(["changes", obj(kv.as_slice())])
+    }
+
+    // ---- symbols, formatting
+    func symbol_json(path: Text, x: &Symbol) -> Text {
+        mut kids: Vector[Text]
+        for k in x.children { kids.push_back(s.symbol_json(path, &k)) }
+        return obj(["name", json_str(if x.name.len == 0 then "?" else x.name), "detail", if x.detail.len > 0 then json_str(x.detail) else "", "kind", num(x.kind), "range", s.range(path, x.from.line, x.from.col, x.to.line, x.to.col),
+            "selectionRange", s.range(path, x.at.line, x.at.col, x.at.line, x.at.col + x.len), "children", if kids.len() > 0 then arr(&kids) else ""])
+    }
+    func symbol_info(path: Text, x: &Symbol, container: Text) -> Text {
+        l := Loc { file: path, line: x.at.line, col: x.at.col, len: x.len }
+        owner := if x.container.len > 0 then x.container else container
+        return obj(["name", json_str(x.name), "kind", num(x.kind), "location", s.location(&l), "containerName", if owner.len > 0 then json_str(owner) else ""])
+    }
+    func document_symbols(path: Text) -> Text {
+        mut out: Vector[Text]
+        for x in outline_of(s.text(path), path) {
+            if s.nested_symbols { out.push_back(s.symbol_json(path, &x)); continue }
+            if x.kind != SK_BLOCK { out.push_back(s.symbol_info(path, &x, "")) }
+            for k in x.children { out.push_back(s.symbol_info(path, &k, x.name)) }
+        }
+        return arr(&out)
+    }
+    func outline(path: Text) -> &Vector[Symbol] {
+        now := if s.docs.contains(path) then 0 as u64 else file_time(path)
+        k := s.outlines.get(path)
+        if k { if now != 0 && k.time == now { return &k.list } }
+        s.outlines.insert(path, Outlined { time: now, list: outline_of(s.text(path), path) })
+        r := s.outlines.get(path) else { panic("unreachable") }
+        return &r.list
+    }
+    // the project first; the standard library (with the generated Win32 modules) for 3 characters or more, best matches first
+    func workspace_symbols(q: Text) -> Text {
+        limit: usize = 1000
+        mut own: Vector[Text]
+        for w in s.folders { files_under(w, own.len() + 3000, &own) }
+        for p in s.docs.keys() { own.push_back(*p) }
+        core::sort::sort(own.as_slice())
+        mut seen: core::map::HashSet[Text]
+        mut out: Vector[Text]
+        for p in own {
+            if !seen.insert(p) { continue }
+            for x in *s.outline(p) {
+                for i in 0..x.children.len() + 1 {
+                    y := if i == 0 then &x else &x.children.as_slice()[i - 1]
+                    if y.kind == SK_BLOCK || (q.len > 0 && !fuzzy(q, y.name)) || (q.len == 0 && (y.kind == SK_FIELD || y.kind == SK_MEMBER)) { continue }
+                    out.push_back(s.symbol_info(p, y, if i > 0 then x.name else ""))
+                    if out.len() >= limit { return arr(&out) }
+                }
+            }
+        }
+        if q.len < 3 || s.std_dir.len == 0 { return arr(&out) }
+        mut lib: Vector[Text]
+        files_under(s.std_dir, 3000, &lib)
+        core::sort::sort(lib.as_slice())
+        low := q.to_lower()
+        mut ranked: Vector[Vector[Text]]
+        for _i in 0..8 { nothing: Vector[Text]; ranked.push_back(nothing) }
+        for p in lib {
+            if seen.contains(p) { continue }
+            for x in *s.outline(p) {
+                for i in 0..x.children.len() + 1 {
+                    y := if i == 0 then &x else &x.children.as_slice()[i - 1]
+                    if y.kind == SK_BLOCK || !fuzzy(q, y.name) { continue }
+                    n := y.name.to_lower()
+                    mut rank: usize = if n == low then 0 else if n.starts_with(low) then 1 else if n.contains(low) then 2 else 3
+                    if y.kind == SK_FIELD || y.kind == SK_MEMBER { rank += 4 }
+                    if ranked.as_slice()[rank].len() < limit { ranked.as_slice()[rank].push_back(s.symbol_info(p, y, if i > 0 then x.name else "")) }
+                }
+            }
+        }
+        for v in ranked { for x in v { if out.len() < limit { out.push_back(x) } } }
+        return arr(&out)
+    }
+    func format(path: Text, tab: i32, spaces: bool) -> Text {
+        t := s.text(path)
+        f := formatted(t, tab, spaces)
+        if !s.formatting || f == t { return "[]" }
+        l := s.lines(path)
+        last := l.count() as i32 - 1
+        end: Text = if t.ends_with("\n") then obj(["line", num(last + 1), "character", "0"]) else s.pos(path, last, l.line(last).len as i32)
+        return "[$(obj(["range", obj(["start", "{\"line\":0,\"character\":0}", "end", end]), "newText", json_str(f)]))]"
+    }
+
+    // ---- semantic tokens: 5 numbers each, relative to the one before
+    func tokens(path: Text) -> Text {
+        if !s.semantic_tokens { return "{\"data\":[]}" }
+        a := s.analysis(path)
+        t := s.text(path)
+        l := s.lines(path)
+        mut ts: Vector[Token5]
+        for d in a.defs { if d.loc.file == path { ts.push_back(Token5 { line: d.loc.line, col: d.loc.col, len: d.loc.len, kind: token_kind(d.kind), mods: token_mods(&d) + 1 }) } }
+        for r in a.refs { if r.loc.file == path { d := a.def(r.key) else {
+            if r.key.starts_with("b:") { end := l.offset(r.loc.line, r.loc.col + r.loc.len); ts.push_back(Token5 { line: r.loc.line, col: r.loc.col, len: r.loc.len, kind: if cut(t, end, end + 1) == "(" then 6 else 9, mods: 4 }) }
+            continue
+        }
+        ts.push_back(Token5 { line: r.loc.line, col: r.loc.col, len: r.loc.len, kind: token_kind(d.kind), mods: token_mods(d) }) } }
+        cls := classify(t)
+        kinds := cls.as_slice()
+        mut variables: core::map::HashSet[Text]                // names that `type T` introduces somewhere in the file
+        if !s.plain { mut was: Text = ""; for z in words_in(t, kinds) { n := cut(t, z.b, z.e); if was == "type" { variables.insert(n) }; was = if cut(t, z.e, z.e + 1) == ":" && n == "type" then "" else n } }
+        mut firsts: core::map::HashSet[Text]                   // names that start a module path
+        firsts.insert("std")
+        for m in a.modules { firsts.insert(m.name); k := m.name.find("::"); if k { firsts.insert(cut(m.name, 0, k)) } }
+        mut i: usize = 0
+        for i < t.len {                                        // module names in paths and imports
+            if kinds[i] != CODE || !starts_name(t.data[i]) || (i > 0 && is_word(t.data[i - 1])) { i += 1; continue }
+            mut e := i + 1
+            for e < t.len && is_word(t.data[e]) { e += 1 }
+            w := cut(t, i, e)
+            at := l.spot(i)
+            line := l.line(at.line)
+            imports := line.trim().starts_with("import ") && at.col as usize >= (line.find("import") else 0) + 7
+            if (cut(t, e, e + 2) == "::" && firsts.contains(w)) || (imports && w != "import") { ts.push_back(Token5 { line: at.line, col: at.col, len: (e - i) as i32, kind: 0, mods: 0 }) }
+            else if variables.contains(w) { ts.push_back(Token5 { line: at.line, col: at.col, len: (e - i) as i32, kind: 10, mods: 0 }) }
+            i = e
+        }
+        core::sort::sort_with(ts.as_slice(), before_token)
+        mut o: Buf
+        mut line := 0
+        mut col := 0
+        mut last_line := -1
+        mut last_end := -1
+        for k in ts {
+            if k.line == last_line && k.col < last_end { continue }          // the same place twice
+            x := l.line(k.line)
+            from := client_col(x, k.col)
+            if o.len > 0 { o.byte(',') }
+            o.add("$(k.line - line),$(if k.line == line then from - col else from),$(client_col(x, k.col + k.len) - from),$(k.kind),$(k.mods)")
+            line = k.line
+            col = from
+            last_line = k.line
+            last_end = k.col + k.len
+        }
+        return "{\"data\":[$(o.text())]}"
+    }
+
+    // ---- inlay hints: the types that := and loops give
+    func hints(path: Text, from: i32, to: i32) -> Text {
+        mut out: Vector[Text]
+        if !s.inlay_hints { return "[]" }
+        a := s.analysis(path)
+        ds := a.defs.as_slice()
+        for i in a.order {
+            d := &ds[i]
+            if d.kind != DefKind::local || d.ty == 0 || d.loc.line < from || d.loc.line > to || d.loc.file != path { continue }
+            t := s.line(path, d.loc.line)
+            mut k := (d.loc.col + d.loc.len) as usize
+            for k < t.len && (t.data[k] == ' ' || t.data[k] == '\t') { k += 1 }
+            rest := cut(t, k, t.len)
+            head := cut(t, 0, d.loc.col as usize).trim()
+            in_loop := (head.starts_with("for") && (rest.starts_with("in") || rest.starts_with(","))) || head.ends_with("for")
+            if !rest.starts_with(":=") && !in_loop { continue }
+            mut ty := a.c.show(d.ty)
+            if ty.len > 48 { ty = "$(cut(ty, 0, 45))..." }
+            out.push_back(obj(["position", s.pos(path, d.loc.line, d.loc.col + d.loc.len), "label", json_str(": $(ty)"), "kind", "1", "paddingLeft", "false"]))
+        }
+        return arr(&out)
+    }
+
+    // ---- quick fixes
+    func fix(title: Text, path: Text, line: i32, from: i32, to: i32, text: Text, diag: Text) -> Text {
+        edit := obj(["range", s.range(path, line, from, line, to), "newText", json_str(text)])
+        return obj(["title", json_str(title), "kind", json_str("quickfix"), "diagnostics", "[$(diag)]", "edit", obj(["changes", obj([s.uri(path), "[$(edit)]"])]), "isPreferred", "true"])
+    }
+    func code_actions(j: &Json, p: usize) -> Text {
+        path := s.path_in(j, p)
+        a := s.analysis(path)
+        ds := a.defs.as_slice()
+        mut out: Vector[Text]
+        for x in j.list(p, "context.diagnostics") {
+            msg := j.text(x, "message")
+            diag := j.written(x)
+            w := s.where_in(path, j, j.get(x, "range.start"))
+            t := s.line(path, w.line)
+            word := word_at(t, w.col)
+            if msg.starts_with("unused variable") {
+                n := quoted_in(msg, 0)
+                k := find_word(t, n, w.col)
+                if k { out.push_back(s.fix("Prefix '$(n)' with an underscore", path, w.line, k as i32, k as i32, "_", diag)) }
+            }
+            dym := msg.find("did you mean '")
+            if dym {
+                better := quoted_in(msg, dym)
+                if word.b < word.e && better.len > 0 {
+                    mut bad: Text = ""                         // the misspelt name is the last quoted one before "did you mean"
+                    mut q := msg.find("'") else msg.len
+                    for q < dym {
+                        q2 := msg.find_from("'", q + 1) else { break }
+                        if q2 > dym { break }
+                        bad = cut(msg, q + 1, q2)
+                        q = msg.find_from("'", q2 + 1) else { break }
+                    }
+                    k := find_word(t, bad, w.col) else word.b
+                    len := if bad.len == 0 then word.e - word.b else bad.len
+                    out.push_back(s.fix("Change to '$(better)'", path, w.line, k as i32, (k + len) as i32, better, diag))
+                }
+            }
+            if msg.contains("(declare it with 'mut')") || msg.contains("declare the variable with 'mut'") {
+                n := if msg.contains("mutating method") && word.b < word.e then cut(t, word.b, word.e) else quoted_in(msg, 0)          // the receiver stands before the '.'
+                mut best := ds.len
+                for i in a.order { if ds[i].name == n && ds[i].kind == DefKind::local && ds[i].loc.file == path && ds[i].loc.line <= w.line && (best == ds.len || ds[i].loc.line > ds[best].loc.line) { best = i } }
+                if best < ds.len { if !ds[best].is_mut { l := &ds[best].loc; out.push_back(s.fix("Make '$(n)' mutable", path, l.line, l.col, l.col, "mut ", diag)) } }
+            }
+            if msg.contains("is private to module") {
+                n := quoted_in(msg, 0)
+                for i in a.order {
+                    d := &ds[i]
+                    if d.name != n || d.is_pub || d.is_std || d.kind == DefKind::local || d.kind == DefKind::param { continue }
+                    dl := s.line(d.loc.file, d.loc.line)
+                    mut at := d.loc.col as usize
+                    if d.kind != DefKind::field {
+                        kw: Text = if d.kind == DefKind::function || d.kind == DefKind::method then "func" else if d.kind == DefKind::record then (if a.c.ast.structs.at(d.decl).is_union then "union" else "struct") else if d.kind == DefKind::choice then "enum"
+                            else if d.kind == DefKind::variant then "variant" else if d.kind == DefKind::alias then "type" else if d.kind == DefKind::constant then "const" else ""
+                        mut first: usize = 0
+                        for first < dl.len && (dl.data[first] == ' ' || dl.data[first] == '\t') { first += 1 }
+                        found: ?usize = if kw.len > 0 then cut(dl, 0, at).rfind(kw) else none
+                        at = found else first
+                        if cut(dl, at, at + 4) == "pub " { continue }
+                    }
+                    out.push_back(s.fix("Make '$(n)' public (pub)", d.loc.file, d.loc.line, at as i32, at as i32, "pub ", diag))
+                    break
+                }
+            }
+        }
+        return arr(&out)
+    }
+}
+
+func file_time(path: Text) -> u64 { info := os::file_info("$(path)") else { return 0 }; return info.mtime_ns }
+// `type T: Display` or `const for i := 0` in a line, before `to`: from `type` or `i` on
+func introduces(l: Text, name: Text, to: usize) -> ?Span {
+    mut from: usize = 0
+    for true {
+        k := word_from(l, name, from) else { return none }
+        if k >= to { return none }
+        from = k + name.len
+        before := cut(l, 0, k)
+        rest := cut(l, from, l.len)
+        head := before.trim()
+        if head.ends_with("const for") && rest.trim().starts_with(":=") { return Span { b: k, e: from } }
+        mut start := before.rfind("type") else { continue }
+        between := cut(l, start + 4, k).trim()
+        if (between.len > 0 && between != "...") || (start > 0 && is_word(l.data[start - 1])) || rest.trim().starts_with("=") && !head.contains("[") { continue }
+        mut e := from                                          // with its bounds
+        if rest.trim().starts_with(":") { for e < l.len && l.data[e] != ',' && l.data[e] != ']' && l.data[e] != '=' { e += 1 }; for e > from && l.data[e - 1] == ' ' { e -= 1 } }
+        return Span { b: start, e: e }
+    }
+    return none
+}
+func words_in(t: Text, kinds: []u8) -> Vector[Span] {
+    mut r: Vector[Span]
+    mut i: usize = 0
+    for i < t.len {
+        if kinds[i] != CODE || !starts_name(t.data[i]) || (i > 0 && is_word(t.data[i - 1])) { i += 1; continue }
+        mut e := i + 1
+        for e < t.len && is_word(t.data[e]) { e += 1 }
+        r.push_back(Span { b: i, e: e })
+        i = e
+    }
+    return r
+}
+struct Token5 { line: i32  col: i32  len: i32  kind: i32  mods: i32 }
+func before_token(x: &Token5, y: &Token5) -> bool { return if x.line != y.line then x.line < y.line else if x.col != y.col then x.col < y.col else x.mods > y.mods }
+func token_kind(k: DefKind) -> i32 {
+    return match k {
+        .alias, .trait then 1
+        .record then 2
+        .choice, .variant then 3
+        .member, .case then 4
+        .function then 5
+        .method then 6
+        .local, .constant, .global then 7
+        .param then 8
+        .field then 9
+    }
+}
+func token_mods(d: &Def) -> i32 { return (if d.kind == DefKind::constant || ((d.kind == DefKind::local || d.kind == DefKind::param) && !d.is_mut) then 2 else 0) + (if d.is_std then 4 else 0) }
+func generic_names(gens: &Vector[GenericParam]) -> Text {
+    if gens.len() == 0 { return "" }
+    mut r: Text = "["
+    for i, g in gens { r = "$(r)$(if i > 0 then ", " else "")$(g.name)" }
+    return "$(r)]"
+}
+func without_func(t: Text) -> Text { return cut(t, 4, t.len) }          // the C++ version cuts here too: " name(...)"
+func copy_def(d: &Def) -> Def {
+    return Def { key: d.key, name: d.name, kind: d.kind, loc: Loc { file: d.loc.file, line: d.loc.line, col: d.loc.col, len: d.loc.len }, module_name: d.module_name, container: d.container, is_mut: d.is_mut, is_pub: d.is_pub, is_std: d.is_std, decl: d.decl, at: d.at, ty: d.ty }
+}
+// the definition of the name at a position
+func def_in(a: &Analysis, w: &Where) -> ?&Def {
+    r := a.ref_at(w.path, w.line, w.col)
+    if r { d := a.def(r.key); if d { return d } }
+    return a.def_at(w.path, w.line, w.col)
+}

@@ -1,0 +1,10 @@
+i32 Point Pair[i32, str] ptr[u8] []u8 [4]f64 ?bool
+Color i32 Vector[Pair[Point, bool]] func(i32) -> bool void char
+i32 f64 str Point
+u8, a list: Vector[u8] ?u8 []u8 &u8
+n is 3
+0 i32; 1 str; 2 Point; 
+the one, not i32 but Point
+Point i32 Point
+Point { x: 5 } 6 7 [1, 2] inside green
+Point! 6 $(Point)

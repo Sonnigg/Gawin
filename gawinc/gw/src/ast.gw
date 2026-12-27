@@ -1,0 +1,316 @@
+// The syntax tree. Nodes live in the tables of `Ast` and refer to each other by index; index 0 is "nothing".
+module gawinc
+import core::vector
+
+enum TypeKind { named, pointer, reference, slice, opt, error, array, binder, constant, type_of, function, dynamic }
+
+struct TypeExpr {
+    kind: TypeKind
+    soft: bool                  // error: `?void(!!E)`, an error the caller may leave unhandled (it then panics)
+    pack_expand: bool           // named: `Types...`
+    bounds: Vector[usize]        // binder: the traits it needs, `type T: Display + Hash`
+    name: Text                   // named, binder; function: the calling convention; dynamic: the trait
+    args: Vector[usize]         // named: generic arguments; function: parameter types
+    inner: usize                // pointer ... constant: the type inside; function: the result (0: void)
+    len: usize                  // array: the length (an expression); type_of: the expression
+    pos: u32
+}
+
+struct GenericParam {
+    name: Text
+    allowed: Vector[usize]
+    default_type: usize
+    is_const: bool
+    const_type: usize
+    const_default: usize
+    variadic: bool
+    default_variadic: bool
+}
+struct Param {
+    name: Text
+    ty: usize
+    default_value: usize
+    is_mut: bool
+    variadic: bool
+}
+
+enum ExprKind {
+    int, float, text, char, boolean, nothing, ident, unary, binary, call, field, index, cast, if_else, match_on,
+    struct_lit, range, raw, size_of, type_of, stop, block, interp, addr_of, deref, array_lit, type_value, else_handler, for_loop, return_value
+}
+
+struct Arm {
+    pats: Vector[usize]
+    is_default: bool
+    guard: usize
+    body: usize                 // `then x`
+    block: usize                // `{ ... }`
+    pos: u32
+}
+struct Expr {
+    kind: ExprKind
+    pos: u32
+    s: Text                      // identifier / operator / field name / string body
+    iv: u64
+    bv: bool
+    a: usize                    // operands
+    b: usize
+    c: usize
+    args: Vector[usize]         // call arguments / interpolation parts / array elements / struct literal values
+    names: Vector[Text]          // call: argument names ("" = by position); struct_lit: field names
+    name_pos: Vector[u32]       // struct_lit: where each field name is
+    ty: usize                   // cast target, struct_lit type, size_of argument, type_value
+    path: Vector[Text]           // ident: a::b::c
+    block: usize
+    arms: Vector[Arm]
+    is_const: bool              // const if / const match
+    is_mut: bool                // *mut x / &mut x
+    is_unsafe: bool             // unsafe { }
+    rest_zero: bool             // struct_lit ending in `..`
+    ct_for: usize               // struct_lit: a `const for` field generator
+    field_name: usize           // field `x.( name )`: the compile-time name
+    loop: usize                 // for_loop: the statement
+}
+
+enum StmtKind { let, assign, expr, give_back, leave, next, if_else, while_loop, for_c, for_in, block, const_if, defer, const_for }
+
+struct Stmt {
+    kind: StmtKind
+    pos: u32
+    name: Text
+    name2: Text                  // for_in: `for i, x in ...`
+    is_mut: bool
+    ty: usize
+    e: usize                    // let value / assign target / condition / result
+    e2: usize                   // assign value
+    op: Text
+    body: usize
+    else_body: usize
+    init: usize                 // for_c
+    step: usize
+    else_if: usize
+    ct_for: usize
+    is_unsafe: bool
+}
+struct Block {
+    stmts: Vector[usize]
+    pos: u32
+}
+struct CtFor {
+    idx: Text
+    start: usize
+    ty_var: Text
+    pack: Text
+    cond: usize
+    name_tmpl: usize
+    field_type: usize
+    value: usize
+    pos: u32
+}
+
+struct RawItem {                // one line of a raw IR body, or a `const if` over lines
+    text: Text
+    args: Vector[usize]
+    is_if: bool
+    cond: usize
+    then_items: Vector[usize]
+    else_items: Vector[usize]
+}
+struct FuncDecl {
+    name: Text
+    generics: Vector[GenericParam]
+    params: Vector[Param]
+    ret: usize
+    ret_more: Vector[usize]     // the error types
+    body: usize
+    raw_lang: Text
+    raw_items: Vector[usize]
+    is_pub: bool
+    is_unsafe: bool
+    is_guarded: bool            // __UNSAFE: only for unsafe code (its own body is unsafe code too)
+    is_abi: bool
+    is_llvm_abi: bool
+    is_const: bool
+    is_extern: bool
+    is_format: bool
+    is_err_ctor: bool
+    cc: Text
+    import_lib: Text
+    has_receiver: bool
+    recv_static: bool
+    recv_mut: bool              // for mut x:
+    recv_ref: bool              // for *mut x: (also through a reference)
+    recv_name: Text
+    recv_type: usize
+    module_name: Text
+    file: str
+    pos: u32
+}
+struct FieldDecl {
+    name: Text
+    ty: usize
+    is_mut: bool
+    is_atomic: bool
+    is_pub: bool
+    default_value: usize
+    pos: u32
+}
+struct StructDecl {
+    name: Text
+    generics: Vector[GenericParam]
+    fields: Vector[FieldDecl]
+    is_union: bool
+    is_abi: bool
+    is_guarded: bool            // __UNSAFE: only for unsafe code
+    is_pub: bool
+    is_std_type: bool
+    module_name: Text
+    file: str
+    pos: u32
+    ct_fors: Vector[usize]
+    pack: u32                   // __PACK[n], 0 = natural layout
+}
+struct EnumMember {
+    name: Text
+    value: usize
+    pos: u32
+}
+struct EnumDecl {
+    name: Text
+    members: Vector[EnumMember]
+    is_pub: bool
+    module_name: Text
+    file: str
+    pos: u32
+}
+struct VariantCase {
+    name: Text
+    payload: Vector[usize]
+    is_error: bool
+    pos: u32
+}
+struct VariantDecl {
+    name: Text
+    generics: Vector[GenericParam]
+    cases: Vector[VariantCase]
+    is_pub: bool
+    module_name: Text
+    file: str
+    pos: u32
+}
+struct TypeAlias {
+    name: Text
+    generics: Vector[GenericParam]
+    target: usize
+    more: Vector[usize]
+    is_pub: bool
+    module_name: Text
+    file: str
+    pos: u32
+}
+struct ConstDecl {              // a constant, or a global variable (is_var)
+    name: Text
+    is_mut: bool
+    is_atomic: bool
+    is_var: bool
+    is_pub: bool
+    ty: usize
+    value: usize
+    module_name: Text
+    file: str
+    pos: u32
+}
+struct TraitDecl {
+    name: Text
+    is_pub: bool
+    methods: Vector[usize]
+    statics: Vector[usize]
+    module_name: Text
+    file: str
+    pos: u32
+}
+
+struct Branches { cond: usize  then_items: Vector[usize]  else_items: Vector[usize] }
+struct Import { name: Text  is_path: bool }
+
+// what an item is; declarations are indices into the tables of the Ast
+variant ItemData {
+    Func (usize)
+    Struct (usize)
+    Enum (usize)
+    Variant (usize)
+    Alias (usize)
+    Const (usize)
+    ConstIf (Branches)
+    Import (Import)
+    Module (Vector[Text])       // its name and the other names it has: `module core::vector, vector`
+    Receiver (Vector[usize])
+    Trait (usize)
+    Stop (usize)                // __COMPILE_STOP(msg) outside of a function
+}
+struct Item {
+    data: ItemData
+    pos: u32
+}
+
+struct Ast {
+    types: Table[TypeExpr]
+    exprs: Table[Expr]
+    stmts: Table[Stmt]
+    blocks: Table[Block]
+    ct_fors: Table[CtFor]
+    raws: Table[RawItem]
+    items: Table[Item]
+    funcs: Table[FuncDecl]
+    structs: Table[StructDecl]
+    enums: Table[EnumDecl]
+    variants: Table[VariantDecl]
+    aliases: Table[TypeAlias]
+    consts: Table[ConstDecl]
+    traits: Table[TraitDecl]
+}
+func new_ast() -> Ast {
+    mut a: Ast                                     // index 0 of every table stays empty
+    a.types.push(TypeExpr { .. })
+    a.exprs.push(Expr { .. })
+    a.stmts.push(Stmt { .. })
+    a.blocks.push(Block { .. })
+    a.ct_fors.push(CtFor { .. })
+    a.raws.push(RawItem { .. })
+    { nothing: Vector[Text]; a.items.push(Item { data: ItemData::Module(nothing), pos: 0 }) }
+    a.funcs.push(FuncDecl { .. })
+    a.structs.push(StructDecl { .. })
+    a.enums.push(EnumDecl { .. })
+    a.variants.push(VariantDecl { .. })
+    a.aliases.push(TypeAlias { .. })
+    a.consts.push(ConstDecl { .. })
+    a.traits.push(TraitDecl { .. })
+    return a
+}
+for *mut a: Ast => {
+    func add_type(x: TypeExpr) -> usize { return a.types.push(x) }
+    func add_expr(x: Expr) -> usize { return a.exprs.push(x) }
+    func add_stmt(x: Stmt) -> usize { return a.stmts.push(x) }
+    func add_block(x: Block) -> usize { return a.blocks.push(x) }
+    func add_ct_for(x: CtFor) -> usize { return a.ct_fors.push(x) }
+    func add_raw(x: RawItem) -> usize { return a.raws.push(x) }
+    func add_func(x: FuncDecl) -> usize { return a.funcs.push(x) }
+    func add_item(x: Item) -> usize { return a.items.push(x) }
+}
+for a: Ast => {
+    func ty(i: usize) -> &TypeExpr { return a.types.at(i) }
+    func ex(i: usize) -> &Expr { return a.exprs.at(i) }
+    func st(i: usize) -> &Stmt { return a.stmts.at(i) }
+    func bl(i: usize) -> &Block { return a.blocks.at(i) }
+    func ct(i: usize) -> &CtFor { return a.ct_fors.at(i) }
+    func raw(i: usize) -> &RawItem { return a.raws.at(i) }
+    func fun(i: usize) -> &FuncDecl { return a.funcs.at(i) }
+    func item(i: usize) -> &Item { return a.items.at(i) }
+}
+
+struct Unit {
+    file: str
+    module_name: Text
+    items: Vector[usize]
+    grt_auto: bool
+}

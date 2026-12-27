@@ -1,4 +1,4 @@
-func possible_error(input: str) -> !!str {
+func possible_error(input: str) -> str, !!str {
     return if input.length() > 5 { !!Error("Why do you want to input such a long word?") } else { input }
 }
 

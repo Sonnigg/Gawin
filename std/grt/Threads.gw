@@ -1,0 +1,238 @@
+module grt
+//@GRT-GW
+// What the runtime keeps for every thread, and the locks for what they share. Programs use `import thread` (std/thread).
+//
+// Until the first thread is started nothing here costs anything: `threaded` is false, there is one state, and no lock is
+// taken. From then on every thread has its own lists of free memory blocks, its own random numbers and its own line of
+// output; blocks that pile up in one thread go to the others in batches.
+//
+// The platform layer provides:
+//     sys_threads_begin(main) -> bool     before the first thread: makes sys_state() work in the main thread
+//     sys_state() -> ptr[ThreadState]     the state of the thread that asks
+//     sys_thread(st) -> bool              starts a thread that calls thread_body(st)
+//     sys_join(st)                        waits for its end and gives its stack back
+//     sys_wait(p, v)                      sleeps while *p == v (it may also return earlier)
+//     sys_wake(p, all)                    wakes one or all that sleep at p
+//     sys_cores() -> usize
+
+struct ThreadState {
+    self: ptr[ThreadState]              // must be first: x86 reads it through a segment register
+    free_lists: [8]ptr[u8]
+    free_count: [8]u32
+    bump: ptr[u8]
+    bump_left: usize
+    live: isize                         // blocks allocated minus blocks freed by this thread
+    line: ptr[u8]                       // what print, println, ... of this thread wrote so far in the current call
+    line_len: usize
+    line_cap: usize
+    line_fd: i32
+    line_depth: i32
+    rng: [4]u64
+    rng_ready: bool
+    id: u32                             // 0: the main thread
+    tid: u32                            // for the platform: 0 when the thread is over (Linux)
+    handle: ptr[void]                   // (Windows)
+    stack: ptr[u8]
+    stack_size: usize
+    run: func(ptr[void]) -> void
+    arg: ptr[void]
+    joined: bool
+}
+
+mut main_state: ThreadState
+mut threaded: bool                      // a thread was started (stays true)
+mut thread_count: u32
+
+func me() -> ptr[ThreadState] { return if threaded then sys_state() else &main_state as ptr[ThreadState] }
+
+// ---------------------------------------------------------------- atomic steps
+__ABI __LLVM func __gw_cas32(p: ptr[u32], old: u32, new: u32) -> u32 {
+    "LLVM" => {
+        r'%r = cmpxchg ptr $0, i32 $1, i32 $2 seq_cst seq_cst'(p, old, new)
+        r'extractvalue { i32, i1 } %r, 0'()
+    }
+}
+__ABI __LLVM func __gw_swap32(p: ptr[u32], new: u32) -> u32 { "LLVM" => { r'atomicrmw xchg ptr $0, i32 $1 seq_cst'(p, new) } }
+__ABI __LLVM func __gw_add32(p: ptr[u32], n: u32) -> u32 { "LLVM" => { r'atomicrmw add ptr $0, i32 $1 seq_cst'(p, n) } }
+__ABI __LLVM func __gw_load32(p: ptr[u32]) -> u32 { "LLVM" => { r'load atomic i32, ptr $0 seq_cst, align 4'(p) } }
+const if __PTR_SIZE == 64 {
+    __ABI __LLVM func __gw_add_word(p: ptr[usize], n: usize) -> usize { "LLVM" => { r'atomicrmw add ptr $0, i64 $1 seq_cst'(p, n) } }
+    __ABI __LLVM func __gw_load_word(p: ptr[usize]) -> usize { "LLVM" => { r'load atomic i64, ptr $0 seq_cst, align 8'(p) } }
+    __ABI __LLVM func __gw_cas_word(p: ptr[usize], old: usize, new: usize) -> usize {
+        "LLVM" => {
+            r'%r = cmpxchg ptr $0, i64 $1, i64 $2 seq_cst seq_cst'(p, old, new)
+            r'extractvalue { i64, i1 } %r, 0'()
+        }
+    }
+}
+const if __PTR_SIZE == 32 {
+    __ABI __LLVM func __gw_add_word(p: ptr[usize], n: usize) -> usize { "LLVM" => { r'atomicrmw add ptr $0, i32 $1 seq_cst'(p, n) } }
+    __ABI __LLVM func __gw_load_word(p: ptr[usize]) -> usize { "LLVM" => { r'load atomic i32, ptr $0 seq_cst, align 4'(p) } }
+    __ABI __LLVM func __gw_cas_word(p: ptr[usize], old: usize, new: usize) -> usize {
+        "LLVM" => {
+            r'%r = cmpxchg ptr $0, i32 $1, i32 $2 seq_cst seq_cst'(p, old, new)
+            r'extractvalue { i32, i1 } %r, 0'()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- a lock in one u32: 0 free, 1 taken, 2 taken and somebody waits
+func lock(p: ptr[u32]) {
+    if !threaded {
+        if *p != 0 { panic("this thread waits for a lock that it holds itself", 0) }
+        *p = 1
+        return
+    }
+    if __gw_cas32(p, 0, 1) == 0 { return }
+    mut tries := 0
+    for tries < 100 {                   // most locks are free again in no time
+        if __gw_load32(p) == 0 && __gw_cas32(p, 0, 1) == 0 { return }
+        tries += 1
+    }
+    for __gw_swap32(p, 2) != 0 { sys_wait(p, 2) }
+}
+func try_lock(p: ptr[u32]) -> bool { return __gw_cas32(p, 0, 1) == 0 }
+func unlock(p: ptr[u32]) {
+    if !threaded { *p = 0; return }
+    if __gw_swap32(p, 0) == 2 { sys_wake(p, false) }
+}
+
+// ---------------------------------------------------------------- memory blocks on their way from one thread to another
+// A thread that frees more than it allocates (it reads what others wrote) would hoard blocks for ever: beyond a limit it
+// puts a batch here, where threads without blocks look before they ask the system for more memory.
+//   batch      the blocks of one class, linked by their first word; the second word of its first block links the batches
+//   leftover   the unused end of a chunk whose thread is over: first word the next one, second word its size
+mut shared_lock: u32
+mut shared_batches: [8]ptr[u8]
+mut shared_leftovers: ptr[u8]
+mut shared_live: isize                  // of the threads that are over
+
+func batch_size(c: usize) -> u32 { return (1024 >> c) as u32 }          // 32 KiB of blocks
+func second_word(p: ptr[u8]) -> ptr[usize] { return (p + sizeof(usize)) as ptr[usize] }
+
+func give_batch(c: usize, first: ptr[u8]) {
+    lock(&shared_lock as ptr[u32])
+    *second_word(first) = shared_batches[c] as usize
+    shared_batches[c] = first
+    unlock(&shared_lock as ptr[u32])
+}
+// after a free: more than two batches in the list of this thread
+func share_blocks(st: ptr[ThreadState], c: usize) {
+    first := st.free_lists[c]
+    mut last := first
+    mut n := batch_size(c)
+    st.free_count[c] -= n
+    for n > 1 { last = *(last as ptr[ptr[u8]]); n -= 1 }
+    st.free_lists[c] = *(last as ptr[ptr[u8]])
+    *(last as ptr[ptr[u8]]) = null_ptr()
+    give_batch(c, first)
+}
+// the list of this thread is empty: is there a batch?
+func take_batch(st: ptr[ThreadState], c: usize) -> bool {
+    lock(&shared_lock as ptr[u32])
+    first := shared_batches[c]
+    if !is_null(first) { shared_batches[c] = *second_word(first) as ptr[u8] }
+    unlock(&shared_lock as ptr[u32])
+    if is_null(first) { return false }
+    mut n: u32 = 0
+    mut p := first
+    for !is_null(p) { n += 1; p = *(p as ptr[ptr[u8]]) }
+    st.free_lists[c] = first
+    st.free_count[c] = n
+    return true
+}
+// memory to cut blocks from
+func new_chunk(st: ptr[ThreadState], need: usize) {
+    if threaded {
+        lock(&shared_lock as ptr[u32])
+        p := shared_leftovers
+        ok := !is_null(p) && *second_word(p) >= need
+        if ok { shared_leftovers = *(p as ptr[ptr[u8]]) }
+        unlock(&shared_lock as ptr[u32])
+        if ok { st.bump_left = *second_word(p); st.bump = p; return }
+    }
+    chunk := sys_alloc(CHUNK)
+    if is_null(chunk) { panic("out of memory", 0) }
+    st.bump = chunk
+    st.bump_left = CHUNK
+}
+// a thread is over: what it has goes to the others
+func give_all(st: ptr[ThreadState]) {
+    if st.line_cap > 0 { free(st.line); st.line_cap = 0 }
+    mut c: usize = 0
+    for c < 8 {
+        if !is_null(st.free_lists[c]) { give_batch(c, st.free_lists[c]); st.free_lists[c] = null_ptr() }
+        c += 1
+    }
+    lock(&shared_lock as ptr[u32])
+    if st.bump_left >= 32 {
+        *(st.bump as ptr[ptr[u8]]) = shared_leftovers
+        *second_word(st.bump) = st.bump_left
+        shared_leftovers = st.bump
+    }
+    st.bump_left = 0
+    shared_live += st.live
+    unlock(&shared_lock as ptr[u32])
+}
+
+// ---------------------------------------------------------------- output: what one print or println writes stays together
+mut out_lock: u32
+mut in_lock: u32
+
+func print_begin() { if threaded { st := me(); st.line_depth += 1 } }
+func print_end() {
+    if !threaded { return }
+    st := me()
+    if st.line_depth > 0 { st.line_depth -= 1 }
+    if st.line_depth == 0 {
+        line_out(st)
+        if st.line_cap > 0 { st.line_cap = 0; free(st.line) }
+    }
+}
+func line_out(st: ptr[ThreadState]) {
+    if st.line_len == 0 { return }
+    n := st.line_len
+    st.line_len = 0
+    lock(&out_lock as ptr[u32])
+    write_now(st.line_fd, st.line, n)
+    unlock(&out_lock as ptr[u32])
+}
+func line_add(st: ptr[ThreadState], fd: i32, p: ptr[u8], n: usize) {
+    if fd != st.line_fd { line_out(st); st.line_fd = fd }
+    if st.line_len + n > st.line_cap {
+        cap := (st.line_len + n) * 2 + 256
+        st.line = if st.line_cap == 0 then alloc(cap) else realloc(st.line, cap)
+        st.line_cap = cap
+    }
+    memcpy(st.line + st.line_len, p, n)
+    st.line_len += n
+}
+
+// ---------------------------------------------------------------- threads
+// starts run(arg) in a new thread; null when the system refuses. thread_join waits for its end, thread_free also gives its state back
+func thread_start(run: func(ptr[void]) -> void, arg: ptr[void]) -> ptr[ThreadState] {
+    if !threaded {
+        main_state.self = &main_state as ptr[ThreadState]
+        if !sys_threads_begin(&main_state as ptr[ThreadState]) { return 0 as ptr[ThreadState] }
+        threaded = true
+    }
+    st := alloc(sizeof(ThreadState)) as ptr[ThreadState]
+    memset(st as ptr[u8], 0, sizeof(ThreadState))
+    st.self = st
+    st.id = __gw_add32(&thread_count as ptr[u32], 1) + 1
+    st.run = run
+    st.arg = arg
+    if !sys_thread(st) { free(st as ptr[u8]); return 0 as ptr[ThreadState] }
+    return st
+}
+func thread_body(st: ptr[ThreadState]) {
+    f := st.run
+    f(st.arg)
+    st.line_depth = 0
+    line_out(st)
+    give_all(st)
+}
+func thread_join(st: ptr[ThreadState]) {
+    if !st.joined { st.joined = true; sys_join(st) }
+}
+func thread_free(st: ptr[ThreadState]) { thread_join(st); free(st as ptr[u8]) }

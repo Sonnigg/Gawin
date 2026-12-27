@@ -1,0 +1,2 @@
+// error: a reference always looks at the same value
+func main() { mut a := 1; mut b := 2; mut r := &a; r = &b; println(*r, a, b) }
