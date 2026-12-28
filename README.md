@@ -10,7 +10,7 @@
 
 ### What is Gawin?
 
-**Gawin** (or **GLang**) is a highly performant systems language designed for fast prototyping and development—built so you don't have to fight the compiler for a week just to catch a logic bug. 
+**Gawin** (or **GLang**) is a highly performant systems language designed for fast prototyping and development — built so you don't have to fight the compiler for a week just to catch a logic bug. 
 
 While Gawin is a new and growing language, it offers a robust ecosystem focused on developer convenience:
 
