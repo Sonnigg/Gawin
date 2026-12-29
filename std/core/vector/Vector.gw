@@ -73,7 +73,7 @@ for vec: Vector[type T] => {
             const if __COPYABLE(T) { return vec.data[idx] }
             else { const if T: core::traits::Cloneable { return vec.data[idx].clone() }
             else {
-                const if !__HAS(T, "clone") { __COMPILE_STOP("a '$(T)' cannot be copied out of a Vector: give it a clone()") }
+                const if !__HAS(T, "clone") { __COMPILE_STOP("(oat):: a '$(T)' cannot be copied out of a Vector: give it a clone()") }
                 return vec.data[idx].clone() else { return none }
             } }
         }
@@ -87,7 +87,7 @@ for vec: Vector[type T] => {
             const if __COPYABLE(T) { return vec.data[idx] }
             else { const if T: core::traits::Cloneable { return vec.data[idx].clone() }
             else {
-                const if !__HAS(T, "clone") { __COMPILE_STOP("a '$(T)' cannot be copied out of a Vector: give it a clone()") }
+                const if !__HAS(T, "clone") { __COMPILE_STOP("(eat):: a '$(T)' cannot be copied out of a Vector: give it a clone()") }
                 return vec.data[idx].clone() else { return !!Error(err) }
             } }
         }
@@ -103,6 +103,9 @@ for vec: Vector[type T] => {
         ) -> Vector[T],
         !!str
         {
+            if vec.len == 0 {
+                return !!Error("[ERROR]: Vector has to have a length of at least 1, got a length of 0 instead.")
+            }
             mut new_end := end.unpack() else { vec.len - 1 }
 
             if start >= vec.len {
@@ -122,7 +125,13 @@ for vec: Vector[type T] => {
             mut result := Vector[T]::new(slice_len) else { return !!Error(err) }
 
             for i := start; i <= new_end; i += 1 {
-                result.push_back(vec.data[i]) else { return !!Error(err) }
+                const if __COPYABLE(T) {
+                    result.push_back(vec.data[i]) else { return !!Error(err) }
+                } else if T: Cloneable {
+                    result.push_back(vec.data[i].clone()) else { return !!Error(err) }
+                } else {
+                    return __COMPILE_STOP("(sub_vec):: a '$(T)' cannot be copied out of a Vector: give it a clone()")
+                }
             }
 
             return result
@@ -155,9 +164,7 @@ for vec: Vector[type T] => {
     __ABI pub func as_str() -> str {
         return vec.as_slice().as_str()
     }
-}
 
-for vec: Vector[type T: Cloneable] => {
     pub unsafe {
         // ?void(...) in return signature means you do not have to explicitly use else { ... } everytime you call this function
         //
@@ -175,8 +182,13 @@ for vec: Vector[type T: Cloneable] => {
 
             // Loop through the existing elements and deeply clone each one
             for i := 0; i < new_len; i += 1 {
-                // Assuming T has its own .clone() method defined -> has to have .clone() due to Cloneable
-                current_data[i] = vec.data[i].clone()
+                const if __COPYABLE(T) {
+                    current_data[i] = vec.data[i]
+                } else if T: Cloneable {
+                    current_data[i] = vec.data[i].clone()
+                } else {
+                    __COMPILE_STOP("(clone):: a '$(T)' cannot be copied out of a Vector: give it a clone()")
+                }
             }
 
             return Vector[T] {

@@ -32,7 +32,7 @@ pub for static Default => {
 
 // can be cloned via a clone method that returns Self (optionally-accessed errors via ?void(!!E))
 pub for Cloneable => {
-    func clone() -> Self
+    func clone() -> Self, !!str
 }
 
 // can be dropped via .drop()
