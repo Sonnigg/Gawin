@@ -17,7 +17,7 @@ func #less[type T](a: &T, b: &T) -> bool { return *a < *b }
 // gets by value: a type that frees something in its drop() needs sort_with.
 pub func sort_by[type T](items: []T, less: func(T, T) -> bool) {
     const if T: core::traits::Droppable {
-        panic("Type '$(T)' implements a drop method, therefore cannot be used by sort_by use sort_with instead.")
+        __COMPILE_STOP("Type '$(T)' implements a drop method, therefore cannot be used by sort_by use sort_with instead.")
     }
     #merge[T](items, less, none)
 }

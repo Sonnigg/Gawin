@@ -1,0 +1,10 @@
+# What GitHub shows for this repository (Linguist).
+
+# GitHub does not know Gawin yet and leaves it out of the language bar, so the bar would only show the helper scripts.
+# This leaves out everything.
+* -linguist-detectable
+
+# Colours for .gw files on GitHub, borrowed from Go, whose syntax is close (func, :=, struct). Not counted as Go.
+*.gw linguist-language=Go
+
+# Once GitHub knows Gawin, delete both rules: .gw files are then found and counted by themselves.
