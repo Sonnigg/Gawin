@@ -109,7 +109,7 @@ pub unsafe {
         //
 
         pub func clone() -> String[CodeUnit],
-           !!core::strings::str
+           ?void(!!core::strings::str)
         {
             return String[CodeUnit] {
                 data: string.data.clone() else { return core::errors::!!Error(err) }
