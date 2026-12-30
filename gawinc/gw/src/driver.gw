@@ -272,7 +272,7 @@ func compile_ir(o: &Options, c: &Compiler, ll: str, obj: str) -> bool {
 func check_symbols(o: &Options, c: &Compiler, obj: str) -> bool {
     mut known: core::map::HashSet[str]
     for i in c.imports { known.insert("$(i.name)"); known.insert("_$(i.name)@$(i.arg_bytes)"); known.insert("__imp_$(i.name)") }
-    if c.tg.os == "Browser" { known.insert("__stack_pointer") }          // the linker makes it
+    if c.tg.os == "Browser" { known.insert("__stack_pointer"); known.insert("__indirect_function_table") }          // the linker makes them (LLVM 20 and newer names the second one)
     if c.tg.os == "None" { for s in ["__gw_load_start", "__gw_load_end", "__gw_bss_start", "__gw_bss_end", "__gw_kernel_end"] { known.insert(s) } }          // from the linker script
     if c.tg.os == "MacOS" { for i in c.imports { known.insert("_$(i.name)"); known.insert("_$(i.name)$INODE64") } }          // C names have a _ in front there
     nm := o.tool("llvm-nm")
