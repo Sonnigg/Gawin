@@ -190,7 +190,7 @@ func parse_manifest(text: str, label: str, dir: str) -> Manifest, !!Fail {
             if v.kind != plconf::Kind::list { return !!Error(fail("$(at_line(file, v)): \"targets\" must be a list of target names")) }
             for t in v.list.as_slice() {
                 tn := want_str(file, &t, "a target") else { return !!Error(err) }
-                if !known_target(tn) { return !!Error(fail("$(at_line(file, &t)): unknown target \"$(tn)\"", "valid targets: linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 browser-wasm32 none-x64 none-arm64")) }
+                if !known_target(tn) { return !!Error(fail("$(at_line(file, &t)): unknown target \"$(tn)\"", "valid targets: linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 macos-arm64 macos-x64 browser-wasm32 none-x64 none-arm64")) }
                 m.targets.push_back(tn)
             }
         }

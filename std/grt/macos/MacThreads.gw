@@ -1,0 +1,58 @@
+module grt
+//@GRT-GW
+// Threads on macOS: pthreads of libSystem. Waiting for a value uses a small table of locks and condition variables, as on Windows
+// (the calls that wait for an address are private to Apple before macOS 14.4).
+
+import libsystem
+
+const THREAD_STACK: usize = 2097152
+
+struct Parking { mutex: [8]u64  cond: [6]u64 }               // pthread_mutex_t is 64 bytes, pthread_cond_t 48
+mut parking: [64]Parking
+mut state_key: usize
+
+func sys_threads_begin(main: ptr[ThreadState]) -> bool {
+    if libsystem::pthread_key_create(&state_key as ptr[usize], 0 as ptr[void]) != 0 { return false }
+    mut i: usize = 0
+    for i < 64 {
+        libsystem::pthread_mutex_init(&parking[i].mutex as ptr[void], 0 as ptr[void])
+        libsystem::pthread_cond_init(&parking[i].cond as ptr[void], 0 as ptr[void])
+        i += 1
+    }
+    return libsystem::pthread_setspecific(state_key, main as ptr[void]) == 0
+}
+func sys_state() -> ptr[ThreadState] { return libsystem::pthread_getspecific(state_key) as ptr[ThreadState] }
+
+func thread_entry(p: ptr[void]) -> ptr[void] {
+    libsystem::pthread_setspecific(state_key, p)
+    thread_body(p as ptr[ThreadState])
+    return 0 as ptr[void]
+}
+func sys_thread(st: ptr[ThreadState]) -> bool {
+    mut attr: [8]u64                                         // pthread_attr_t
+    a := &attr[0] as ptr[void]
+    if libsystem::pthread_attr_init(a) != 0 { return false }
+    libsystem::pthread_attr_setstacksize(a, THREAD_STACK)
+    r := libsystem::pthread_create(&st.handle as ptr[ptr[void]], a, thread_entry, st as ptr[void])
+    libsystem::pthread_attr_destroy(a)
+    return r == 0
+}
+func sys_join(st: ptr[ThreadState]) { libsystem::pthread_join(st.handle, 0 as ptr[ptr[void]]) }
+
+func parking_at(p: ptr[u32]) -> ptr[Parking] { return &parking[((p as usize) >> 4) * 31 % 64] as ptr[Parking] }
+func sys_wait(p: ptr[u32], v: u32) {
+    k := parking_at(p)
+    libsystem::pthread_mutex_lock(&k.mutex as ptr[void])
+    if __gw_load32(p) == v { libsystem::pthread_cond_wait(&k.cond as ptr[void], &k.mutex as ptr[void]) }
+    libsystem::pthread_mutex_unlock(&k.mutex as ptr[void])
+}
+func sys_wake(p: ptr[u32], all: bool) {                      // others may wait at the same place in the table: wake them all, they look again
+    k := parking_at(p)
+    libsystem::pthread_mutex_lock(&k.mutex as ptr[void])
+    libsystem::pthread_mutex_unlock(&k.mutex as ptr[void])
+    libsystem::pthread_cond_broadcast(&k.cond as ptr[void])
+}
+func sys_cores() -> usize {
+    n := libsystem::sysconf(58)                                         // _SC_NPROCESSORS_ONLN
+    return if n < 1 then 1 else n as usize
+}

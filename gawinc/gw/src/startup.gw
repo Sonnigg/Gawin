@@ -74,6 +74,7 @@ func asm_escaped(s: Text) -> Text {
     return o.text()
 }
 func arch_asm(t: &Target) -> Text {
+    if t.os == "MacOS" { return "" }                           // the system calls __gw_start(argc, argv, envp) like a function
     if t.os == "Browser" {                                     // the pointer to the stack that compiled code keeps in memory (threads switch it)
         w := ".globaltype __stack_pointer, i32\n.globl __gw_get_sp\n.type __gw_get_sp,@function\n__gw_get_sp:\n.functype __gw_get_sp () -> (i32)\nglobal.get __stack_pointer\nend_function\n"
         s := ".globl __gw_set_sp\n.type __gw_set_sp,@function\n__gw_set_sp:\n.functype __gw_set_sp (i32) -> ()\nlocal.get 0\nglobal.set __stack_pointer\nend_function\n"

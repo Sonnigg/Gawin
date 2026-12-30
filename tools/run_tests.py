@@ -11,10 +11,14 @@
 
 usage: tools/run_tests.py [--targets linux-x64,windows-arm32] [--only name] [--update] [--gawinc path] [-j N]
 """
-import argparse, concurrent.futures as cf, os, re, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, importlib.util, os, platform, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALL = ["linux-x64", "linux-x86", "linux-arm64", "linux-arm32", "windows-x64", "windows-x86", "windows-arm64", "windows-arm32"]
+# macOS: on a Mac the programs run as they are, elsewhere in tools/macho_emurun.py (skipped without unicorn and lief)
+MAC = {"arm64": "macos-arm64", "x86_64": "macos-x64"}.get(platform.machine()) if sys.platform == "darwin" else None
+if MAC: ALL = [MAC]
+elif all(importlib.util.find_spec(m) for m in ("unicorn", "lief")): ALL += ["macos-x64", "macos-arm64"]
 # WebAssembly, in Node with the gawin.js of std (skipped without Node)
 if shutil.which("node"): ALL.append("browser-wasm32")
 # bare-metal targets: run in QEMU (only tests with `// targets: none`, and only when QEMU is installed)
@@ -24,7 +28,7 @@ HAVE_QEMU = all(shutil.which(q) for q in QEMU.values())
 # With Wine and qemu-user installed, programs run there instead of in the small emulators of tools/ (which know no threads)
 WINE = os.path.exists("/usr/lib/wine/wine64") and not os.environ.get("GAWIN_NO_WINE")
 QEMU_USER = {t: shutil.which(q) for t, q in (("linux-arm64", "qemu-aarch64"), ("linux-arm32", "qemu-arm")) if shutil.which(q)}
-THREADS = {"linux-x64", "linux-x86"} | set(QEMU_USER) | ({"windows-x64", "windows-x86"} if WINE else set())
+THREADS = {"linux-x64", "linux-x86"} | set(QEMU_USER) | ({"windows-x64", "windows-x86"} if WINE else set()) | {"macos-x64", "macos-arm64"}
 XFAIL = {("int64_on_32bit", "windows-x86"): "Unicorn's x87 emulation formats one float differently (linux-x86 runs the same code natively)"}
 
 def sh(cmd, cwd=None, inp=None, timeout=300):
@@ -56,7 +60,9 @@ def run_bin(path, target):
             rc, out = sh([QEMU_USER[target], path], cwd=work)
         elif target.startswith("browser"):
             rc, out = sh(["node", os.path.join(ROOT, "tools", "run_browser.mjs"), path + ".wasm"], cwd=work, inp=b"")
-        elif target == "linux-x64" or target == "linux-x86":
+        elif target.startswith("macos") and target != MAC:
+            rc, out = sh([sys.executable, os.path.join(ROOT, "tools", "macho_emurun.py"), path], cwd=work)
+        elif target in ("linux-x64", "linux-x86", MAC):
             rc, out = sh([path], cwd=work)
         elif target.startswith("linux"):
             rc, out = sh([sys.executable, os.path.join(ROOT, "tools", "emurun.py"), path], cwd=work)

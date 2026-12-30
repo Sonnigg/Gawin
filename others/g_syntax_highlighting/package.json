@@ -113,6 +113,8 @@
             "windows-x86",
             "windows-arm64",
             "windows-arm32",
+            "macos-arm64",
+            "macos-x64",
             "browser-wasm32",
             "none-x64",
             "none-arm64"

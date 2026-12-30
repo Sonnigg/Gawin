@@ -340,3 +340,14 @@ Found on the way, for every target:
 * `gawinc` reports errors in generic functions, methods and types of the program that nothing uses. Before, it said nothing: only gawinls
   looked at them, and only for unknown names. Both use the same check now (`try_the_rest` in `gawinc/gw/src/tools.gw`): see LANGUAGE.md, "Traits".
 * It tries such a function with two different types for `T`. An error counts when it is the same both times and does not name `T`.
+
+## macOS
+
+* Two new targets, `macos-arm64` (Apple Silicon) and `macos-x64` (Intel), with everything that Linux and Windows have: files, programs, locks,
+  threads, `-g` (DWARF, in a `.dSYM`). `--target all` and `recompile --boot` include them. They can be built on every system, without an Apple SDK.
+* The runtime is `std/grt/macos`, `std::os` is in `std/os/macos`. Everything goes through libSystem, as everything on Windows goes through
+  kernel32: Apple does not keep the numbers of its system calls stable. No C runtime is linked into the program.
+* `oses::macos` has contents now. `libsystem` is the module with the functions of libSystem that std uses.
+* `extern` functions tell LLVM to widen small integers (`i8`, `u16`, `bool`), which C compilers rely on. On every target.
+* `tools/macho_emurun.py` runs Mac programs elsewhere, in an emulator: `tools/run_tests.py` uses it. `.github/workflows/macos.yml` runs setup and
+  the tests on real Macs.

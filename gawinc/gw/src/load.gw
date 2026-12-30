@@ -226,6 +226,7 @@ for *mut c: Compiler => {
             }
         }
         if found == 0 && name == "browser" && c.tg.os != "Browser" { return !!Error(diag(from_file, 0, "module 'browser' only exists for the browser", "build with --target browser-wasm32, or put the import in a `const if __MYOS == \"Browser\"` block")) }
+        if found == 0 && name.ends_with("oses::macos") && c.tg.os != "MacOS" { return !!Error(diag(from_file, 0, "module 'oses::macos' only exists for macOS", "build with --target macos-arm64 or macos-x64, or put the import in a `const if __MYOS == \"MacOS\"` block")) }
         if found == 0 && (name == "win32" || name.starts_with("win32::")) {
             if c.tg.os != "Windows" { return !!Error(diag(from_file, 0, "module '$(name)' only exists for Windows targets", "build with --target windows-x64 (or another windows-* target), or put the import in a `const if __MYOS == \"Windows\"` block")) }
             if !os::is_file(join_file(c.std_dir, "oses/windows/win32/win32.gw")) { return !!Error(diag(from_file, 0, "the Win32 bindings are not installed, so module '$(name)' cannot be found", "run setup.ps1 (or setup.sh), which unpacks tools/win32-bindings.zip into std/oses/windows/win32, or run `python tools/gen_win32.py`")) }

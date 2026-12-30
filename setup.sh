@@ -29,12 +29,14 @@ AdvancedBuild=0
 SecurityAudit=0
 
 # Status Tracking
-declare -A ReportCard
-ReportCard["Security Scan"]="Skipped"
-ReportCard["Health Audit"]="Skipped"
-ReportCard["LLVM Toolchain"]="Unchanged"
-ReportCard["System PATH"]="Unchanged"
-ReportCard["Compiler Engine"]="Skipped"
+# (no `declare -A`: the bash of a Mac is version 3.2, which has no such tables)
+Set-Report() { eval "Report_${1// /_}=\$2"; }
+Get-Report() { local name="Report_${1// /_}"; printf '%s' "${!name}"; }
+Set-Report "Security Scan" "Skipped"
+Set-Report "Health Audit" "Skipped"
+Set-Report "LLVM Toolchain" "Unchanged"
+Set-Report "System PATH" "Unchanged"
+Set-Report "Compiler Engine" "Skipped"
 
 # Order of items for printing the final summary
 ReportCardKeys=(
@@ -162,7 +164,22 @@ Get-ClangVersion() {
     clang --version | grep -oE "version [0-9]+\.[0-9]+\.[0-9]+" | awk '{print $2}' || echo "unknown"
 }
 
+# On a Mac: the folder of an LLVM that has the linker for Mac programs, ld64.lld (the clang of Apple comes without). gawinc looks there too
+Get-MacLLVM() {
+    local d
+    for d in /opt/homebrew/opt/lld/bin /usr/local/opt/lld/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin "$DefaultLLVMPath/bin"; do
+        if [ -x "$d/ld64.lld" ]; then echo "$d"; return 0; fi
+    done
+    return 1
+}
+
 Test-Clang() {
+    if [ "$(uname -s)" = Darwin ]; then
+        local mac_llvm
+        if mac_llvm=$(Get-MacLLVM); then Write-Log "OK" "LLVM is available at: $mac_llvm"; return 0; fi
+        Write-Log "WARN" "LLVM (clang and lld) was not found. The clang that comes from Apple has no lld, which Gawin needs."
+        return 1
+    fi
     if command -v clang >/dev/null 2>&1; then
         Write-Log "OK" "Clang is available at: $(command -v clang)"
         return 0
@@ -233,7 +250,7 @@ Invoke-Doctor() {
         Write-Log "WARN" "The bin folder is empty. Run a build to generate compiler files."
     fi
 
-    ReportCard["Health Audit"]="Completed"
+    Set-Report "Health Audit" "Completed"
     Write-Log "OK" "Health check finished."
     Write-Log "BLANK" ""
 }
@@ -283,7 +300,7 @@ Invoke-SecurityAudit() {
         Write-Log "ERROR" "Cannot write to workspace! Try running this script as Administrator."
     fi
 
-    ReportCard["Security Scan"]="Verified"
+    Set-Report "Security Scan" "Verified"
     Write-Log "SECURE" "Security check complete."
     Write-Log "BLANK" ""
 }
@@ -411,7 +428,7 @@ Add-ToPathSafe() {
     
     export PATH="$PATH:$path_to_add"
     Write-Log "OK" "Successfully added folder to PATH: $path_to_add"
-    ReportCard["System PATH"]="Updated"
+    Set-Report "System PATH" "Updated"
 }
 
 # ==========================================================
@@ -420,16 +437,16 @@ Add-ToPathSafe() {
 Install-LLVM() {
     if command -v brew >/dev/null 2>&1; then
         Write-Log "INFO" "Attempting silent install via homebrew package manager..."
-        if brew install llvm; then
+        if brew install llvm lld; then
             Write-Log "OK" "LLVM toolchain installed successfully via homebrew."
-            ReportCard["LLVM Toolchain"]="Installed (Homebrew)"
+            Set-Report "LLVM Toolchain" "Installed (Homebrew)"
             return
         fi
     elif command -v apt-get >/dev/null 2>&1; then
         Write-Log "INFO" "Attempting silent install via apt package manager..."
         if apt-get update -qq && apt-get install -y clang lld llvm; then
             Write-Log "OK" "LLVM toolchain installed successfully via apt."
-            ReportCard["LLVM Toolchain"]="Installed (Apt)"
+            Set-Report "LLVM Toolchain" "Installed (Apt)"
             return
         fi
     fi
@@ -444,9 +461,9 @@ Install-LLVM() {
         Linux-linux-x64)   archive="LLVM-$version-Linux-X64.tar.xz" ;;
         Linux-linux-arm64) archive="LLVM-$version-Linux-ARM64.tar.xz" ;;
         Linux-linux-arm32) version="$FallbackLLVM"; archive="clang+llvm-$version-armv7a-linux-gnueabihf.tar.gz" ;;          # newer ones do not come for it
-        Darwin-*)          archive="LLVM-$version-macOS-ARM64.tar.xz" ;;
+        Darwin-macos-arm64) archive="LLVM-$version-macOS-ARM64.tar.xz" ;;
         *)
-            Write-Log "ERROR" "LLVM has no download for this system ($(uname -sm)). Install clang and lld with the package manager, then start setup again."
+            Write-Log "ERROR" "LLVM has no download for this system ($(uname -sm)). Install clang and lld with the package manager (on a Mac: Homebrew, https://brew.sh), then start setup again."
             exit 1 ;;
     esac
 
@@ -461,7 +478,7 @@ Install-LLVM() {
     }
     rm -f "$tmp"
     Write-Log "OK" "LLVM has been installed successfully!"
-    ReportCard["LLVM Toolchain"]="Installed (Standalone)"
+    Set-Report "LLVM Toolchain" "Installed (Standalone)"
 }
 
 # ==========================================================
@@ -476,9 +493,9 @@ Invoke-AdvancedCompilationPipeline() {
     local total_timer_start
     total_timer_start=$(Get-Time)
 
-    if ! command -v clang >/dev/null 2>&1; then
+    if ! Test-Clang >/dev/null; then
         Write-Log "ERROR" "Clang is missing. Cannot build the pipeline."
-        ReportCard["Compiler Engine"]="Failed (Missing Clang)"
+        Set-Report "Compiler Engine" "Failed (Missing Clang)"
         return
     fi
 
@@ -496,7 +513,7 @@ Invoke-AdvancedCompilationPipeline() {
     local target
     target=$(gawin_target)
     if [ -z "$target" ]; then
-        Write-Log "ERROR" "Gawin runs on Linux (x64, x86, arm64, arm32) and Windows, not on this system: $(uname -sm)"
+        Write-Log "ERROR" "Gawin runs on Linux (x64, x86, arm64, arm32), macOS and Windows, not on this system: $(uname -sm)"
         exit 1
     fi
     local boot_gawinc="$PSScriptRoot/boot/bin/gawinc-$target"
@@ -609,7 +626,7 @@ Invoke-AdvancedCompilationPipeline() {
     local total_timer_end
     total_timer_end=$(Get-Time)
     TotalBuildTime=$(Compute-Duration "$total_timer_start" "$total_timer_end")
-    ReportCard["Compiler Engine"]="Fully Functional"
+    Set-Report "Compiler Engine" "Fully Functional"
     Write-Log "OK" "All build stages successfully finished!"
     Write-Log "BLANK" ""
 }
@@ -728,7 +745,8 @@ main() {
 
         # Synchronize Paths
         local llvm_bin="$DefaultLLVMPath/bin"
-        command -v clang >/dev/null 2>&1 && llvm_bin=$(dirname "$(command -v clang)")
+        if [ "$(uname -s)" = Darwin ]; then llvm_bin=""          # gawinc finds it by itself, and Apple's clang stays the one in PATH
+        elif command -v clang >/dev/null 2>&1; then llvm_bin=$(dirname "$(command -v clang)"); fi
 
         Write-Log "INFO" "Updating environmental path configs..."
         if [ "$SkipLLVM" -ne 1 ] && [ -d "$llvm_bin" ]; then Add-ToPathSafe "$llvm_bin" "$scopeEnv"; fi
@@ -765,7 +783,7 @@ main() {
     Write-Log "BLANK" "=========================================================="
     
     for item in "${ReportCardKeys[@]}"; do
-        local status="${ReportCard[$item]}"
+        local status; status=$(Get-Report "$item")
         local color_code="\033[0;36m" # Cyan
         
         if [[ "$status" =~ Verified|Completed|Functional|Updated|Installed ]]; then
@@ -780,7 +798,7 @@ main() {
     done
 
     # Live Performance Metrics
-    if [ "${ReportCard["Compiler Engine"]}" = "Fully Functional" ]; then
+    if [ "$(Get-Report "Compiler Engine")" = "Fully Functional" ]; then
         Write-Log "BLANK" ""
         echo -e "\033[0;37m==========================================================\033[0m"
         echo -e "\033[1;37mBuild Summary Data\033[0m"

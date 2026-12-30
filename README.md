@@ -107,9 +107,10 @@ and the "Bare metal" section of [docs/LANGUAGE.md](./docs/LANGUAGE.md).
 To install **Gawin**, run the correct setup script depending on your operating system.
 
 * **Windows (PowerShell):** `.\setup.ps1`
-* **Linux (Shell):** `chmod +x ./setup.sh && ./setup.sh`
+* **Linux and macOS (Shell):** `chmod +x ./setup.sh && ./setup.sh`
 
-Both work on x64, x86, arm64 and arm32. macOS is not supported yet.
+On Windows and Linux they work on x64, x86, arm64 and arm32, on macOS (11 or newer on Apple Silicon, 10.15 or newer on Intel) on both kinds of Mac.
+macOS is new: it needs [Homebrew](https://brew.sh) for LLVM.
 
 ### Verify Installation
 

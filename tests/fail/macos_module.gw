@@ -1,0 +1,4 @@
+// error: module 'oses::macos' only exists for macOS
+// help: build with --target macos-arm64 or macos-x64
+import oses::macos
+func main() { }

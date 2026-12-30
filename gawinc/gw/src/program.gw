@@ -116,7 +116,7 @@ for *mut c: Compiler => {
             if c.rec_more() { for i, p in ps { c.rec_local(p.name, p.t, p.is_mut, c.ast.ty(f.params.as_slice()[i].ty).pos, true) } }
             mut d: Text = ""
             if lowered { d = c.abi_param_list(&s.abi, ret, &pts, &names, false) }
-            else { for p in ps { d = "$(d)$(comma(d))$(if p.by_ptr then "ptr" else c.ll(p.t))" } }
+            else { for p in ps { d = "$(d)$(comma(d))$(if p.by_ptr then "ptr" else "$(c.ll(p.t))$(c.widened(p.t))")" } }
             if fi.sym != "__gw_user_main" && !c.failed && c.declared.insert(fi.sym) {
                 from: Text = if c.tg.os == "Browser" && f.import_lib.len > 0 then " \"wasm-import-module\"=\"$(f.import_lib)\" \"wasm-import-name\"=\"$(f.name)\"" else ""
                 c.decls_out.add("declare $(cc)$(ret_text) $(sym(fi.sym))($(d))$(from)\n")

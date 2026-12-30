@@ -14,8 +14,9 @@ func usage() {
     eprintln("  -o <file>          output file (default: <name>[.exe] in the current folder)")
     eprintln("  --target <t>       linux-x64 | linux-x86 | linux-arm64 | linux-arm32 |")
     eprintln("                     windows-x64 | windows-x86 | windows-arm64 | windows-arm32 |")
+    eprintln("                     macos-arm64 | macos-x64 (Apple Silicon, Intel) |")
     eprintln("                     browser-wasm32 (WebAssembly; -o page.html makes a page that runs by itself) |")
-    eprintln("                     none-x64 | none-arm64 (bare metal, no OS) | all (the 8 for Linux and Windows)")
+    eprintln("                     none-x64 | none-arm64 (bare metal, no OS) | all (the 10 for Linux, Windows and macOS)")
     eprintln("                     (default: the host, falling back to linux-x64)")
     eprintln("  --emit-ir          stop after writing <name>.ll next to the output")
     eprintln("  --emit-obj         stop after writing the object file next to the output")
@@ -25,7 +26,7 @@ func usage() {
     eprintln("  -I <dir>           add an import search directory (packages use this)")
     eprintln("  --link <file>      link an object file or library (.o .obj .a .lib) into the program (repeatable)")
     eprintln("  -O0|-O1|-O2|-O3    optimisation level (default -O2, with -g: -O0)")
-    eprintln("  -g, --debug        debug information: DWARF (Linux, gdb/lldb) or CodeView + a .pdb next to the .exe (Windows)")
+    eprintln("  -g, --debug        debug information: DWARF (Linux, macOS: gdb/lldb) or CodeView + a .pdb next to the .exe (Windows)")
     eprintln("  --check            type-check only (no main needed, nothing is written)")
     eprintln("  --check-all        type-check every declaration of every loaded file, the standard library included")
     eprintln("  --parse-only       syntax check only")
@@ -34,7 +35,7 @@ func usage() {
     eprintln("  --linker-script <f> linker script for none-* targets (default: x86-64 at 1 MiB with a Multiboot header,")
     eprintln("                     arm64 at 0x40080000 for QEMU virt)")
     eprintln("  --code-model <m>   LLVM code model, e.g. kernel for a higher-half x86-64 kernel (default: small)")
-    eprintln("  --llvm <dir>       directory of clang / ld.lld / lld-link / llvm-dlltool ($GAWIN_LLVM)")
+    eprintln("  --llvm <dir>       directory of clang / ld.lld / ld64.lld / lld-link / llvm-dlltool ($GAWIN_LLVM)")
     eprintln("  -v                 print the tool commands that are run")
     eprintln("Intermediate files never land next to your sources: they go to a fresh folder in TEMP that is removed after")
     eprintln("the build (also when it fails), unless --save-temps is given.")
@@ -166,7 +167,15 @@ for o: Options => {
         mut dirs: Vector[str]
         if o.llvm_dir.len > 0 { dirs.push_back(o.llvm_dir) }
         if os::os_name() == "Windows" { dirs.push_back("C:\\Program Files\\LLVM\\bin") }
+        if os::os_name() == "MacOS" { for d in ["/opt/homebrew/opt/llvm/bin", "/opt/homebrew/opt/lld/bin", "/usr/local/opt/llvm/bin", "/usr/local/opt/lld/bin", "/opt/llvm/bin"] { dirs.push_back(d) } }          // Homebrew keeps LLVM out of PATH
         for d in dirs { p := os::path_join(d, name); if os::is_file(p) { return p }; if os::is_file("$(p).exe") { return "$(p).exe" } }
+        if name == "ld64.lld" && os::os_name() == "Linux" {    // Debian and Ubuntu keep it out of PATH
+            mut newest := ""
+            for e in os::list_dir("/usr/lib") else { return name } {
+                if e.name.starts_with("llvm-") && os::is_file("/usr/lib/$(e.name)/bin/$(name)") { if e.name.len > newest.len || (e.name.len == newest.len && e.name > newest) { newest = e.name } }
+            }
+            if newest.len > 0 { return "/usr/lib/$(newest)/bin/$(name)" }
+        }
         return name                                            // from PATH
     }
     // what a tool prints, none when it failed
@@ -194,7 +203,7 @@ func make_temp(base: str) -> ?str {
 }
 func host_target() -> str {
     a := os::arch_name()
-    return "$(if os::os_name() == "Windows" then "windows" else "linux")-$(if a == "x86_64" then "x64" else if a == "aarch64" then "arm64" else if a == "arm" then "arm32" else "x86")"
+    return "$(if os::os_name() == "Windows" then "windows" else if os::os_name() == "MacOS" then "macos" else "linux")-$(if a == "x86_64" then "x64" else if a == "aarch64" then "arm64" else if a == "arm" then "arm32" else "x86")"
 }
 func find_std() -> str {
     exe := dir_of(to_slash(os::exe_path() else "."))
@@ -239,7 +248,7 @@ func build(o: &Options, t: Target, tmp: str, many: bool) -> ?str {
     obj := "$(if o.emit_obj then name else work)$(if windows then ".obj" else ".o")"
     if !compile_ir(o, &c, ll, obj) || !check_symbols(o, &c, obj) { return none }
     if o.emit_obj { eprintln("wrote ", obj); for d in c.diags { render(&d) }; return "" }
-    linked := if browser then link_wasm(o, obj, exe) && web_files(o, exe, if page then name else "") else if windows then link_windows(o, &c, work, obj, exe) else link_elf(o, &c, work, obj, exe)
+    linked := if browser then link_wasm(o, obj, exe) && web_files(o, exe, if page then name else "") else if windows then link_windows(o, &c, work, obj, exe) else if t.os == "MacOS" then link_macos(o, &c, work, obj, exe) else link_elf(o, &c, work, obj, exe)
     if !linked { return none }
     if page { exe = name }
     if !o.run_after { eprintln("built ", exe, if browser && !page then " and $(script_name(exe))" else "", " (", target_name, ")") }
@@ -250,7 +259,7 @@ func add_all(v: &Vector[str], more: []str) { for x in more { v.push_back(x) } }
 func compile_ir(o: &Options, c: &Compiler, ll: str, obj: str) -> bool {
     t := &c.tg
     mut a: Vector[str]
-    add_all(&a, [o.tool("clang"), "--target=$(t.triple)", o.opt, "-ffreestanding", "-fno-builtin", "-ffunction-sections", "-fdata-sections", "-fno-pic", "-fno-pie",
+    add_all(&a, [o.tool("clang"), "--target=$(t.triple)", o.opt, "-ffreestanding", "-fno-builtin", "-ffunction-sections", "-fdata-sections", if t.os == "MacOS" then "-fPIC" else "-fno-pic", if t.os == "MacOS" then "-fPIE" else "-fno-pie",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c", "-x", "ir", ll, "-o", obj, "-Wno-override-module"])
     if t.arch == "arm" && t.os == "Linux" { add_all(&a, ["-mfpu=vfpv3-d16", "-mfloat-abi=hard"]) }
     if t.os == "None" && t.arch == "x86_64" { a.push_back("-mno-red-zone") }          // interrupt handlers may run on the same stack
@@ -265,6 +274,7 @@ func check_symbols(o: &Options, c: &Compiler, obj: str) -> bool {
     for i in c.imports { known.insert("$(i.name)"); known.insert("_$(i.name)@$(i.arg_bytes)"); known.insert("__imp_$(i.name)") }
     if c.tg.os == "Browser" { known.insert("__stack_pointer") }          // the linker makes it
     if c.tg.os == "None" { for s in ["__gw_load_start", "__gw_load_end", "__gw_bss_start", "__gw_bss_end", "__gw_kernel_end"] { known.insert(s) } }          // from the linker script
+    if c.tg.os == "MacOS" { for i in c.imports { known.insert("_$(i.name)"); known.insert("_$(i.name)$INODE64") } }          // C names have a _ in front there
     nm := o.tool("llvm-nm")
     for f in o.links {
         text := o.output([nm, "--defined-only", "--format=just-symbols", f])
@@ -360,6 +370,41 @@ func link_elf(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> bool 
     if o.run(&a) == 0 { return true }
     eprintln("error: link failed for ", t.name)
     return false
+}
+// where the library of an `extern "name"` is on a Mac: the system itself, a framework, or a path
+func mac_library(lib: Text) -> Text {
+    if lib == "System" || lib == "c" || lib == "m" || lib == "pthread" { return "/usr/lib/libSystem.B.dylib" }
+    if lib.contains("/") { return lib }
+    c := lib.data[0]
+    return if c >= 'A' && c <= 'Z' then "/System/Library/Frameworks/$(lib).framework/$(lib)" else "/usr/lib/lib$(lib).dylib"
+}
+func link_macos(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> bool {
+    t := &c.tg
+    x64 := t.arch == "x86_64"
+    arch: Text = if x64 then "x86_64" else "arm64"
+    mut paths: Vector[Text]
+    for i in c.imports { add_new(&paths, mac_library(i.lib)) }
+    add_new(&paths, "/usr/lib/libSystem.B.dylib")              // the system starts no program without it
+    mut libs: Vector[str]
+    for n, p in sorted_texts(&paths) {                         // a list of what every library has (a .tbd), so that no Apple SDK is needed
+        mut names: Text = if p == "/usr/lib/libSystem.B.dylib" then "dyld_stub_binder" else ""          // (the linker's own)
+        for i in c.imports { if mac_library(i.lib) == p { names = "$(names)$(comma(names))'_$(i.name)$(if x64 && mac_inode64(i.name) then "$INODE64" else "")'" } }
+        text: Text = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ $(arch)-macos ]\ninstall-name: '$(p)'\nexports:\n  - targets: [ $(arch)-macos ]\n    symbols: [ $(names) ]\n...\n"
+        file := "$(work).$(n).tbd"
+        os::write_file(file, text.units()) else { eprintln("error: cannot write ", file, ": ", err); return false }
+        libs.push_back(file)
+    }
+    least := if x64 then "10.15" else "11.0"
+    mut a: Vector[str]
+    add_all(&a, [o.tool("ld64.lld"), "-arch", "$(arch)", "-platform_version", "macos", least, least, "-e", "___gw_start", "-dead_strip", "-adhoc_codesign", "-o", exe, obj])
+    if !o.debug { add_all(&a, ["-S", "-x"]) }
+    add_all(&a, libs.as_slice())
+    add_all(&a, o.links.as_slice())
+    if o.run(&a) != 0 { eprintln("error: link failed for ", t.name); return false }
+    mut d: Vector[str]
+    add_all(&d, [o.tool("dsymutil"), exe, "-o", "$(exe).dSYM"])
+    if o.debug && o.run(&d) != 0 { eprintln("warning: no debug information: dsymutil (a part of LLVM) failed") }
+    return true
 }
 func link_windows(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> bool {
     t := &c.tg

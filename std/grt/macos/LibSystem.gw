@@ -1,0 +1,78 @@
+module libsystem
+//@GRT-GW
+// What the Gawin runtime and std::os use of macOS: libSystem, the library that every Mac program goes through (Apple keeps the
+// numbers of its system calls to itself). `import libsystem` gives these to a program as well. Failures are reported the C way:
+// -1 or null, and the reason in *__error().
+//
+// Functions of C with a variable number of arguments cannot be declared like the others on Apple Silicon: what is not named in
+// the C declaration goes on the stack there. See open().
+
+// ---- files
+pub extern "System" func write(fd: i32, buf: ptr[u8], n: usize) -> isize
+pub extern "System" func read(fd: i32, buf: ptr[u8], n: usize) -> isize
+pub extern "System" func _exit(code: i32) -> void
+pub extern "System" func mmap(at: ptr[void], n: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> ptr[void]
+pub extern "System" func munmap(at: ptr[void], n: usize) -> i32
+pub extern "System" func __error() -> ptr[i32]
+pub extern "System" func rename(from: ptr[u8], to: ptr[u8]) -> i32
+pub extern "System" func close(fd: i32) -> i32
+pub extern "System" func lseek(fd: i32, offset: i64, whence: i32) -> i64
+pub extern "System" func unlink(path: ptr[u8]) -> i32
+pub extern "System" func mkdir(path: ptr[u8], mode: u16) -> i32
+pub extern "System" func rmdir(path: ptr[u8]) -> i32
+pub extern "System" func stat(path: ptr[u8], out: ptr[void]) -> i32
+pub extern "System" func opendir(path: ptr[u8]) -> ptr[void]
+pub extern "System" func readdir(dir: ptr[void]) -> ptr[u8]
+pub extern "System" func closedir(dir: ptr[void]) -> i32
+pub extern "System" func realpath(path: ptr[u8], out: ptr[u8]) -> ptr[u8]
+pub extern "System" func _NSGetExecutablePath(buf: ptr[u8], size: ptr[u32]) -> i32
+pub extern "System" func getcwd(buf: ptr[u8], size: usize) -> ptr[u8]
+pub extern "System" func clock_gettime_nsec_np(clock: i32) -> u64
+pub extern "System" func clock_gettime(clock: i32, out: ptr[i64]) -> i32
+pub extern "System" func nanosleep(time: ptr[i64], rest: ptr[i64]) -> i32
+pub extern "System" func select(n: i32, reads: ptr[void], writes: ptr[void], errors: ptr[void], timeout: ptr[i64]) -> i32
+pub extern "System" func poll(fds: ptr[void], n: u32, timeout: i32) -> i32
+pub extern "System" func pipe(fds: ptr[i32]) -> i32
+pub extern "System" func flock(fd: i32, operation: i32) -> i32
+pub extern "System" func isatty(fd: i32) -> i32
+pub extern "System" func getentropy(buf: ptr[u8], n: usize) -> i32
+
+// int open(const char *path, int flags, ...)
+const if __ARCH == "aarch64" {               // six more, so that the registers are used up and the mode comes to the stack
+    extern "System" func open(path: ptr[u8], flags: i32, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, mode: usize) -> i32
+    pub func open_file(path: ptr[u8], flags: i32, mode: u32) -> i32 { return open(path, flags, 0, 0, 0, 0, 0, 0, mode as usize) }
+}
+const if __ARCH != "aarch64" {
+    extern "System" func open(path: ptr[u8], flags: i32, mode: u32) -> i32
+    pub func open_file(path: ptr[u8], flags: i32, mode: u32) -> i32 { return open(path, flags, mode) }
+}
+
+// ---- programs
+pub extern "System" func waitpid(pid: i32, status: ptr[i32], options: i32) -> i32
+pub extern "System" func posix_spawn(pid: ptr[i32], path: ptr[u8], actions: ptr[ptr[void]], attr: ptr[ptr[void]], argv: ptr[ptr[u8]], envp: ptr[ptr[u8]]) -> i32
+pub extern "System" func posix_spawnattr_init(attr: ptr[ptr[void]]) -> i32
+pub extern "System" func posix_spawnattr_destroy(attr: ptr[ptr[void]]) -> i32
+pub extern "System" func posix_spawnattr_setflags(attr: ptr[ptr[void]], flags: i16) -> i32
+pub extern "System" func posix_spawn_file_actions_init(actions: ptr[ptr[void]]) -> i32
+pub extern "System" func posix_spawn_file_actions_destroy(actions: ptr[ptr[void]]) -> i32
+pub extern "System" func posix_spawn_file_actions_adddup2(actions: ptr[ptr[void]], from: i32, to: i32) -> i32
+pub extern "System" func posix_spawn_file_actions_addopen(actions: ptr[ptr[void]], fd: i32, path: ptr[u8], flags: i32, mode: u16) -> i32
+pub extern "System" func posix_spawn_file_actions_addinherit_np(actions: ptr[ptr[void]], fd: i32) -> i32
+pub extern "System" func posix_spawn_file_actions_addchdir_np(actions: ptr[ptr[void]], path: ptr[u8]) -> i32
+
+// ---- threads
+pub extern "System" func pthread_create(thread: ptr[ptr[void]], attr: ptr[void], start: func(ptr[void]) -> ptr[void], arg: ptr[void]) -> i32
+pub extern "System" func pthread_join(thread: ptr[void], result: ptr[ptr[void]]) -> i32
+pub extern "System" func pthread_attr_init(attr: ptr[void]) -> i32
+pub extern "System" func pthread_attr_destroy(attr: ptr[void]) -> i32
+pub extern "System" func pthread_attr_setstacksize(attr: ptr[void], n: usize) -> i32
+pub extern "System" func pthread_key_create(key: ptr[usize], drop_it: ptr[void]) -> i32
+pub extern "System" func pthread_setspecific(key: usize, value: ptr[void]) -> i32
+pub extern "System" func pthread_getspecific(key: usize) -> ptr[void]
+pub extern "System" func pthread_mutex_init(m: ptr[void], attr: ptr[void]) -> i32
+pub extern "System" func pthread_mutex_lock(m: ptr[void]) -> i32
+pub extern "System" func pthread_mutex_unlock(m: ptr[void]) -> i32
+pub extern "System" func pthread_cond_init(c: ptr[void], attr: ptr[void]) -> i32
+pub extern "System" func pthread_cond_wait(c: ptr[void], m: ptr[void]) -> i32
+pub extern "System" func pthread_cond_broadcast(c: ptr[void]) -> i32
+pub extern "System" func sysconf(name: i32) -> isize

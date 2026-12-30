@@ -4,7 +4,7 @@
 //     recompile gawinc gwpm        only these
 //     recompile --back             puts the gawinc and gwpm from before the last recompile back
 //     recompile --setup            all four, starting with the ready-made gawinc for this system in boot/bin/ (what the setup scripts do)
-//     recompile --boot             gawinc, and then new ready-made ones for boot/bin/, for all eight systems
+//     recompile --boot             gawinc, and then new ready-made ones for boot/bin/, for all ten systems
 //
 // gawinc:  the one at hand builds the source (stage 1), stage 1 builds it again (stage 2) and stage 2 once more (stage 3).
 //          Only if stage 2 and 3 are the same file it goes into bin/.
@@ -24,7 +24,7 @@ func ext() -> str {
 }
 
 // boot/bin/gawinc-<system>[.exe]
-const SYSTEMS: [8]str = ["windows-x64", "windows-x86", "windows-arm64", "windows-arm32", "linux-x64", "linux-x86", "linux-arm64", "linux-arm32"]
+const SYSTEMS: [10]str = ["windows-x64", "windows-x86", "windows-arm64", "windows-arm32", "linux-x64", "linux-x86", "linux-arm64", "linux-arm32", "macos-arm64", "macos-x64"]
 func file_for(system: str) -> str { return "gawinc-$(system)$(if system.starts_with("windows") then ".exe" else "")" }
 
 struct Job {
@@ -91,7 +91,10 @@ for j: Job => {
         mut by := if j.boot then j.ready_made() else j.tool("gawinc")
         for n in 1..4 {
             made := j.tool("gawinc.stage$(n)")
-            j.step("gawinc, stage $(n)", [by, "build", "-O2", "--std", std, "-I", src, "-o", made, main_file]) else { return !!Error(err) }
+            fresh := j.tool("gawinc.stage")                    // always the same name: on a Mac the file contains it, in its signature
+            j.step("gawinc, stage $(n)", [by, "build", "-O2", "--std", std, "-I", src, "-o", fresh, main_file]) else { return !!Error(err) }
+            if os::is_file(made) { os::remove_file(made) else { return !!Error("$(made): $(err)") } }
+            os::rename(fresh, made) else { return !!Error("$(made) cannot be written: $(err)") }
             by = made
         }
         if !same_file(j.tool("gawinc.stage2"), j.tool("gawinc.stage3")) { return !!Error("gawinc: stage 2 and stage 3 are different files, so it does not compile itself correctly") }

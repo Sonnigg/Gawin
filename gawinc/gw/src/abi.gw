@@ -73,6 +73,11 @@ for *mut c: Compiler => {
         if c.lay(t).size != ls.len() as i64 * (bits as i64 / 8) { return "" }
         return "[$(ls.len()) x $(if bits == 32 then "float" else "double")]"
     }
+    // C compilers expect small integers with their upper bits filled
+    func widened(t: usize) -> Text {
+        y := c.y(t)
+        return if y.kind == Kind::boolean then " zeroext" else if y.kind != Kind::int || y.bits >= 32 then "" else if y.sign then " signext" else " zeroext"
+    }
     func abi_classify(t: usize, is_ret: bool, method_call: bool) -> AbiArg {
         l := c.lay(t)
         mut a := AbiArg { size: l.size, align: l.align, .. }

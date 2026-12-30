@@ -5,7 +5,7 @@ import core::vector
 struct Target {
     name: Text                  // linux-x64
     triple: Text
-    os: Text                    // Linux, Windows, Browser (WebAssembly), None (bare metal)
+    os: Text                    // Linux, Windows, MacOS, Browser (WebAssembly), None (bare metal)
     arch: Text                  // x86_64, x86, aarch64, arm, wasm32
     ptr_bits: i32
 }
@@ -23,6 +23,8 @@ func all_targets() -> Vector[Target] {
     v.push_back(Target { name: "windows-x86", triple: "i686-pc-windows-msvc", os: "Windows", arch: "x86", ptr_bits: 32 })
     v.push_back(Target { name: "windows-arm64", triple: "aarch64-pc-windows-msvc", os: "Windows", arch: "aarch64", ptr_bits: 64 })
     v.push_back(Target { name: "windows-arm32", triple: "thumbv7-pc-windows-msvc", os: "Windows", arch: "arm", ptr_bits: 32 })
+    v.push_back(Target { name: "macos-x64", triple: "x86_64-apple-macosx10.15.0", os: "MacOS", arch: "x86_64", ptr_bits: 64 })
+    v.push_back(Target { name: "macos-arm64", triple: "arm64-apple-macosx11.0.0", os: "MacOS", arch: "aarch64", ptr_bits: 64 })
     v.push_back(Target { name: "browser-wasm32", triple: "wasm32-unknown-unknown", os: "Browser", arch: "wasm32", ptr_bits: 32 })
     v.push_back(Target { name: "none-x64", triple: "x86_64-unknown-none-elf", os: "None", arch: "x86_64", ptr_bits: 64 })
     v.push_back(Target { name: "none-arm64", triple: "aarch64-unknown-none-elf", os: "None", arch: "aarch64", ptr_bits: 64 })

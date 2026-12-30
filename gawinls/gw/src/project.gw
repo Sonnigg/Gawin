@@ -164,9 +164,9 @@ func files_under(dir: Text, limit: usize, out: &Vector[Text]) {
 struct Mark { name: Text  about: Text }                        // about: a target of gawinc
 func target_marks() -> Vector[Mark] {
     mut v: Vector[Mark]
-    short: [18]Text = ["win64", "windows-x64", "win32", "windows-x86", "win-arm64", "windows-arm64", "win-arm32", "windows-arm32",
-        "linux64", "linux-x64", "linux32", "linux-x86", "linux-arm64", "linux-arm64", "linux-arm32", "linux-arm32", "wasm32", "browser-wasm32"]
-    for i in 0..9 { v.push_back(Mark { name: short[i * 2], about: short[i * 2 + 1] }) }
+    short: [22]Text = ["win64", "windows-x64", "win32", "windows-x86", "win-arm64", "windows-arm64", "win-arm32", "windows-arm32",
+        "linux64", "linux-x64", "linux32", "linux-x86", "linux-arm64", "linux-arm64", "linux-arm32", "linux-arm32", "mac-arm64", "macos-arm64", "mac64", "macos-x64", "wasm32", "browser-wasm32"]
+    for i in 0..11 { v.push_back(Mark { name: short[i * 2], about: short[i * 2 + 1] }) }
     for t in all_targets() { mut known := false; for m in v { if m.name == t.name { known = true } }; if !known { v.push_back(Mark { name: t.name, about: t.name }) } }
     return v
 }

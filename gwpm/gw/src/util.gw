@@ -262,13 +262,14 @@ func host_target() -> str {
         const if __ARCH == "arm" { return "windows-arm32" }
         return "windows-x64"
     }
+    const if __MYOS == "MacOS" { return if __ARCH == "aarch64" then "macos-arm64" else "macos-x64" }
     const if __ARCH == "aarch64" { return "linux-arm64" }
     const if __ARCH == "arm" { return "linux-arm32" }
     const if __ARCH == "x86" { return "linux-x86" }
     return "linux-x64"
 }
 func known_target(t: str) -> bool {
-    for k in ["linux-x64", "linux-x86", "linux-arm64", "linux-arm32", "windows-x64", "windows-x86", "windows-arm64", "windows-arm32", "browser-wasm32", "none-x64", "none-arm64"] { if k == t { return true } }
+    for k in ["linux-x64", "linux-x86", "linux-arm64", "linux-arm32", "windows-x64", "windows-x86", "windows-arm64", "windows-arm32", "macos-arm64", "macos-x64", "browser-wasm32", "none-x64", "none-arm64"] { if k == t { return true } }
     return false
 }
 func exe_suffix(target: str) -> str { return if target.starts_with("windows") then ".exe" else if target.starts_with("browser") then ".wasm" else if target.starts_with("none") then ".elf" else "" }

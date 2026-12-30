@@ -323,6 +323,9 @@ literals, `sizeof(T)`, `typeof(expr)` (the value type of an expression; referenc
   An `__UNSAFE` method does not fulfil a trait (a trait is for everyone), so `println` does not call an `__UNSAFE as_str()`.
   `drop()` cannot be `__UNSAFE`, since it runs by itself.
 `extern "kernel32" stdcall func Name(...) -> T` imports **(addition)**; calling conventions `stdcall cdecl fastcall aapcs comcall`;
+on macOS `extern "System" func getpid() -> i32` is a function of libSystem, `extern "AppKit" func ...` one of a framework, `extern "z"` one of
+`/usr/lib/libz.dylib`, and a name with a `/` is the path of a library. C functions with `...` (printf, open) cannot be declared like
+others on Apple Silicon, where the arguments that C does not name go on the stack: see `libsystem::open_file` in `std/grt/macos/LibSystem.gw`;
 `__ABI` keeps a C-visible name; `__ABI __LLVM` functions have raw LLVM bodies (`$0` = first argument, `const if` allowed);
 top-level `mut name: T` globals; `struct["C"]` / nested C unions (`variant["C"] Name { ... }`) for C layouts.
 * C layout **(addition)**: structs are laid out as the target's C compiler lays them out (field order, alignment and

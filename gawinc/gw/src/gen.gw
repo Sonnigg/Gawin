@@ -174,6 +174,12 @@ func escaped(s: Text) -> Text {
     return o.text()
 }
 func sym(n: Text) -> Text { return if n.contains("\"") then "@\"$(n.replace("\"", "\\22"))\"" else "@\"$(n)\"" }
+// macOS on Intel has two versions of these: the plain names are for programs from before 2007 (32-bit file numbers), and C
+// headers quietly ask for the other one. On ARM there is only the new one, with the plain name.
+func mac_inode64(n: Text) -> bool {
+    return is_one_of(n, ["stat", "lstat", "fstat", "fstatat", "statfs", "fstatfs", "getfsstat", "getmntinfo", "opendir", "fdopendir", "readdir", "readdir_r",
+        "rewinddir", "seekdir", "telldir", "scandir", "alphasort", "ftw", "nftw", "glob", "fts_open", "fts_read", "fts_children", "fts_close", "fts_set"])
+}
 func fnv(s: Text) -> u32 { mut h: u32 = 2166136261; for x in s { h = (h ^ x as u32) *% 16777619 }; return h }
 func hex6(v: u32) -> Text { h := hex16(v as u64); return cut(h, 10, 16) }
 func is_int_kind(k: Kind) -> bool { return k == Kind::int || k == Kind::choice }
@@ -737,6 +743,7 @@ for *mut c: Compiler => {
     func symbol_for(id: usize, s: &Subst, recv: usize) -> Text {
         f := c.ast.fun(id)
         if c.c_visible(id, s) {
+            if f.is_extern && c.tg.os == "MacOS" && c.tg.arch == "x86_64" && mac_inode64(f.name) { return "$(f.name)$INODE64" }
             // exact, undecorated name (MSVC run-time helpers)
             return if f.is_abi && !f.is_extern && f.cc == "stdcall" && c.tg.arch == "x86" && f.name.starts_with("_") then "\\01_$(f.name)" else f.name
         }

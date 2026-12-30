@@ -396,6 +396,7 @@ A file can say for which system it is written, in a comment above its first decl
 | `@win32` | `windows-x86` | `@linux32` | `linux-x86` |
 | `@win-arm64` | `windows-arm64` | `@linux-arm64` | `linux-arm64` |
 | `@win-arm32` | `windows-arm32` | `@linux-arm32` | `linux-arm32` |
+| `@mac-arm64` | `macos-arm64` | `@mac64` | `macos-x64` |
 | `@wasm32` | `browser-wasm32` | | |
 
 The names of gawinc work too (`@windows-x64`, `@none-x64`). Only gawinls reads this; for gawinc it is a comment, `--target` still
@@ -417,7 +418,7 @@ them in the settings UI. Both spellings in the table are accepted.
 | setting | type | default | meaning |
 |---|---|---|---|
 | `stdPath` | string | found automatically | the standard library folder (the one containing `grt`) |
-| `target` | string | this machine | one of `linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 browser-wasm32 none-x64 none-arm64` |
+| `target` | string | this machine | one of `linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 macos-arm64 macos-x64 browser-wasm32 none-x64 none-arm64` |
 | `includeDirs` | string[] | `[]` | extra import folders |
 | `inlayHints.enabled` / `inlayHints` | bool | `true` | inferred-type hints |
 | `formatting.enabled` / `formatting` | bool | `true` | the formatter |

@@ -11,7 +11,10 @@ import run_tests
 TRIPLES = {"linux-x64": "x86_64-unknown-linux-gnu", "linux-x86": "i686-unknown-linux-gnu", "linux-arm64": "aarch64-unknown-linux-gnu",
            "linux-arm32": "armv7-unknown-linux-gnueabihf", "windows-x64": "x86_64-pc-windows-msvc", "windows-x86": "i686-pc-windows-msvc",
            "windows-arm64": "aarch64-pc-windows-msvc", "windows-arm32": "thumbv7-pc-windows-msvc"}
-if shutil.which("node"): TRIPLES["browser-wasm32"] = "wasm32-unknown-unknown"
+if run_tests.MAC: TRIPLES = {}
+for t, triple in (("macos-x64", "x86_64-apple-macosx10.15.0"), ("macos-arm64", "arm64-apple-macosx11.0.0")):
+    if t in run_tests.ALL: TRIPLES[t] = triple
+if not run_tests.MAC and shutil.which("node"): TRIPLES["browser-wasm32"] = "wasm32-unknown-unknown"
 
 def main():
     ap = argparse.ArgumentParser()
@@ -29,7 +32,7 @@ def main():
             win = t.startswith("windows")
             obj = os.path.join(tmp, t + (".obj" if win else ".o"))
             cmd = [clang, "--target=" + TRIPLES[t], "-std=c++17", "-O1", "-ffreestanding", "-fno-builtin", "-fno-exceptions", "-fno-rtti",
-                   "-fno-pic", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c",
+                   "-fPIC" if t.startswith("macos") else "-fno-pic", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c",
                    os.path.join(ROOT, "tests", "abi", "abi.cpp"), "-o", obj]
             if t == "linux-arm32": cmd += ["-mfpu=vfpv3-d16", "-mfloat-abi=hard"]
             p = subprocess.run(cmd, capture_output=True, text=True)

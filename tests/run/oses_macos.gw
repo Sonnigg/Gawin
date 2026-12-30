@@ -1,0 +1,28 @@
+// targets: macos
+// macOS itself: oses::macos, libsystem and an `extern` of the program's own
+import oses::macos
+import libsystem
+import os
+import oses
+
+extern "System" func abs(x: i32) -> i32
+extern "System" func toupper(c: i32) -> i32
+
+func main() {
+    unsafe {
+        text: str[u8] = "raw write\n"
+        n := oses::macos::write(oses::macos::STDOUT, text.ptr, text.len) else { println("write: ", err); return }
+        println(n, " ", oses::macos::pid() > 0)
+        gone: str[u8] = "/no/such/file\0"
+        oses::macos::open(gone.ptr, oses::macos::O_RDONLY, 0) else { println("errno ", err); -1 }
+        // the mode of open() comes through (it is passed in another way on Apple Silicon)
+        name: str[u8] = "made-by-gawin\0"
+        fd := oses::macos::open(name.ptr, oses::macos::O_RDWR | oses::macos::O_CREAT, 448) else { println("open: ", err); return }
+        oses::macos::close(fd) else { println("close: ", err) }
+        info := os::file_info("made-by-gawin") else { println(err); return }
+        println(info.is_file, " ", info.executable, " ", info.size)
+        os::remove_file("made-by-gawin") else { println(err) }
+        println(abs(-5), " ", toupper(97), " ", oses::os() == oses::OS::MacOS())
+        println(libsystem::isatty(99))
+    }
+}

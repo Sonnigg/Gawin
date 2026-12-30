@@ -32,12 +32,12 @@ echo "== 6. C ABI (structs by value, callbacks, COM) against clang on every targ
 python3 tools/test_abi.py
 echo "== 6b. WebAssembly in a real browser (needs playwright)"
 python3 tools/test_browser.py
-for t in linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32; do
+for t in linux-x64 linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 macos-x64 macos-arm64; do
     gawinc/gawinc --std std --target $t -o /tmp/ci-hello-$t examples/hello.gw 2>/dev/null
     f=/tmp/ci-hello-$t; [ -f $f.exe ] && f=$f.exe
     printf "%-14s %6d bytes\n" $t $(stat -c %s $f)
 done
-for t in linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32; do
+for t in linux-x86 linux-arm64 linux-arm32 windows-x64 windows-x86 windows-arm64 windows-arm32 macos-x64 macos-arm64; do
     gawinc/gawinc --std std --check --target $t -I gawinc/gw/src gawinc/gw/src/main.gw >/dev/null
 done
 
@@ -58,7 +58,7 @@ for t in windows-x64 windows-arm64 linux-arm64; do gawinc/gawinc --std std --che
 echo "== 9. Win32 bindings"
 python3 tools/gen_win32.py ${WIN32_METADATA:+--metadata "$WIN32_METADATA"} --zip ""
 (sed 's/^/import /' std/oses/windows/win32/MODULES.txt | grep -v '^import #'; echo 'func main() {}') > /tmp/ci-win32-all.gw
-for t in windows-x64 windows-x86 windows-arm64 windows-arm32; do
+for t in windows-x64 windows-x86 windows-arm64 windows-arm32 macos-x64 macos-arm64; do
     gawinc/gawinc --std std --check-all --target $t /tmp/ci-win32-all.gw >/tmp/ci-win32-$t.log 2>&1 || { tail -30 /tmp/ci-win32-$t.log; exit 1; }
     echo "$t: every Win32 module type-checks"
 done

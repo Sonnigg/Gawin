@@ -90,6 +90,7 @@ func target_for(file: Text, target: Text) -> Text {
         rest := cut(p, p.find("/std/") else 0, p.len)
         if rest.contains("/linux/") && !target.starts_with("linux") { return "linux-$(arch)" }
         if rest.contains("/windows/") && !target.starts_with("windows") { return "windows-$(arch)" }
+        if rest.contains("/macos/") && !target.starts_with("macos") { return if arch == "x64" then "macos-x64" else "macos-arm64" }
         if rest.contains("/browser/") { return "browser-wasm32" }
         if rest.contains("/none/") && !target.starts_with("none") { return if arch == "arm64" then "none-arm64" else "none-x64" }
     }

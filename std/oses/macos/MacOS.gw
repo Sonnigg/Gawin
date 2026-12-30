@@ -1,6 +1,65 @@
 module oses::macos
+import libsystem
 
 pub unsafe[unsafe /* this is the context, meaning in what block you can use everything in here */] {
+    // The functions of macOS itself, through libSystem (Apple does not promise that the numbers of its system calls stay the same,
+    // so there is no syscall6 as in oses::linux). Failures are reported as `!!i32`: the errno value (e.g. 2 = ENOENT).
+    // More of libSystem: `import libsystem`, or your own `extern "System" func ...`; frameworks: `extern "AppKit" func ...`.
 
-    
+    pub type fd_t = i32
+
+    pub const O_RDONLY: i32 = 0
+    pub const O_WRONLY: i32 = 1
+    pub const O_RDWR: i32 = 2
+    pub const O_APPEND: i32 = 8
+    pub const O_CREAT: i32 = 512
+    pub const O_TRUNC: i32 = 1024
+    pub const STDIN: i32 = 0
+    pub const STDOUT: i32 = 1
+    pub const STDERR: i32 = 2
+
+    extern "System" func getpid() -> i32
+
+    pub func errno() -> i32 { return *libsystem::__error() }
+
+    pub func write(fd: fd_t, buf: ptr[u8], n: usize) -> usize, !!i32 {
+        flush()                                     // keep the order with println output
+        r := libsystem::write(fd, buf, n)
+        if r < 0 { return !!Error(errno()) }
+        return r as usize
+    }
+
+    pub func read(fd: fd_t, buf: ptr[u8], n: usize) -> usize, !!i32 {
+        r := libsystem::read(fd, buf, n)
+        if r < 0 { return !!Error(errno()) }
+        return r as usize
+    }
+
+    // path is a NUL-terminated byte string
+    pub func open(path: ptr[u8], flags: i32, mode: u32) -> fd_t, !!i32 {
+        r := libsystem::open_file(path, flags, mode)
+        if r < 0 { return !!Error(errno()) }
+        return r
+    }
+
+    pub func close(fd: fd_t) -> !!i32 {
+        if libsystem::close(fd) < 0 { return !!Error(errno()) }
+    }
+
+    pub func pid() -> i32 { return getpid() }
+
+    pub func mmap_anon(n: usize) -> ptr[u8], !!i32 {
+        p := sys_alloc(n)
+        if p as usize == 0 { return !!Error(12) }      // ENOMEM
+        return p
+    }
+
+    pub func munmap(p: ptr[u8], n: usize) {
+        sys_free(p, n)
+    }
+
+    pub func exit(code: i32) -> void {
+        flush()
+        sys_exit(code)
+    }
 }

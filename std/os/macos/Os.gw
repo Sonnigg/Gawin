@@ -1,0 +1,460 @@
+module os
+//@GRT-GW
+// macOS implementation of std::os: libSystem only (see grt/macos/LibSystem.gw). One code for Apple Silicon and Intel.
+import libsystem
+
+func os_cstr(s: str) -> ptr[u8] {
+    p := alloc(s.len + 1)
+    memcpy(p, s.ptr, s.len)
+    p[s.len] = 0
+    return p
+}
+
+func os_errno() -> i32 { return *libsystem::__error() }
+func os_errtext(code: i32) -> str {
+    return match code {
+        2 then "no such file or directory"
+        13 then "permission denied"
+        17 then "file already exists"
+        20 then "not a directory"
+        21 then "is a directory"
+        24 then "too many open files"
+        28 then "no space left on device"
+        30 then "read-only file system"
+        63 then "file name too long"
+        default then "i/o error"
+    }
+}
+func os_errmsg() -> str { return os_errtext(os_errno()) }
+
+const O_CLOEXEC: i32 = 0x1000000
+
+pub func open(path: str, mode: OpenMode) -> File, !!str {
+    cpath := os_cstr(path)
+    flags: i32 = match mode {
+        .Read then 0
+        .Write then 0x601        // O_WRONLY | O_CREAT | O_TRUNC
+        .Append then 0x209       // O_WRONLY | O_CREAT | O_APPEND
+        .ReadWrite then 0x202    // O_RDWR | O_CREAT
+    }
+    r := libsystem::open_file(cpath, flags | O_CLOEXEC, 420)    // 0644
+    why := if r < 0 then os_errno() else 0
+    free(cpath)
+    if r < 0 { return !!Error(os_errtext(why)) }
+    return File { handle: r as isize }
+}
+
+for f: File => {
+    pub func close() { libsystem::close(f.handle as i32) }
+
+    pub func read_into(buf: ptr[u8], n: usize) -> usize, !!str {
+        r := sys_read(f.handle as i32, buf, n)
+        if r < 0 { return !!Error("i/o error") }
+        return r as usize
+    }
+
+    pub func write_all_bytes(p: ptr[u8], n: usize) -> !!str {
+        mut done: usize := 0
+        for done < n {
+            r := sys_write(f.handle as i32, p + done, n - done)
+            if r <= 0 { return !!Error("i/o error") }
+            done += r as usize
+        }
+    }
+
+    pub func seek(offset: isize, whence: i32) -> usize, !!str {
+        r := libsystem::lseek(f.handle as i32, offset as i64, whence)
+        if r < 0 { return !!Error(os_errmsg()) }
+        return r as usize
+    }
+
+    pub func size() -> usize, !!str {
+        cur := f.seek(0, 1) else { return !!Error(err) }
+        end := f.seek(0, 2) else { return !!Error(err) }
+        f.seek(cur as isize, 0) else { return !!Error(err) }
+        return end
+    }
+}
+
+pub func file_exists(path: str) -> bool {
+    f := open(path, OpenMode::Read) else { return false }
+    f.close()
+    return true
+}
+
+// calls a function of libSystem that takes a path and answers 0 or -1
+func os_on_path(path: str, f: func(ptr[u8]) -> i32) -> !!str {
+    cpath := os_cstr(path)
+    r := f(cpath)
+    why := if r < 0 then os_errno() else 0
+    free(cpath)
+    if r < 0 { return !!Error(os_errtext(why)) }
+}
+func os_mkdir(p: ptr[u8]) -> i32 { return libsystem::mkdir(p, 493) }                 // 0755
+func os_unlink(p: ptr[u8]) -> i32 { return libsystem::unlink(p) }
+func os_rmdir(p: ptr[u8]) -> i32 { return libsystem::rmdir(p) }
+
+pub func remove_file(path: str) -> !!str { os_on_path(path, os_unlink) else { return !!Error(err) } }
+pub func make_dir(path: str) -> !!str { os_on_path(path, os_mkdir) else { return !!Error(err) } }
+pub func remove_dir(path: str) -> !!str { os_on_path(path, os_rmdir) else { return !!Error(err) } }
+
+// replaces `to` if it exists (atomically, on the same file system)
+pub func rename(from: str, to: str) -> !!str {
+    a := os_cstr(from)
+    b := os_cstr(to)
+    r := libsystem::rename(a, b)
+    why := if r < 0 then os_errno() else 0
+    free(a)
+    free(b)
+    if r < 0 { return !!Error(os_errtext(why)) }
+}
+
+// ---- time
+// nanoseconds on a clock that never goes backwards (only differences are meaningful)
+pub func monotonic_ns() -> u64 { return libsystem::clock_gettime_nsec_np(8) }        // CLOCK_UPTIME_RAW
+
+// nanoseconds since 1970-01-01 UTC
+pub func unix_time_ns() -> u64 {
+    mut ts: [2]i64
+    libsystem::clock_gettime(0, &ts[0] as ptr[i64])
+    return (ts[0] as u64) *% 1000000000 +% (ts[1] as u64)
+}
+
+pub func sleep_ms(ms: u64) {
+    mut ts: [2]i64
+    ts[0] = (ms / 1000) as i64
+    ts[1] = ((ms % 1000) * 1000000) as i64
+    libsystem::nanosleep(&ts[0] as ptr[i64], 0 as ptr[i64])
+}
+
+// waits up to `ms` milliseconds for something to read on standard input (or its end): true when readln() would not wait
+pub func input_ready(ms: u64) -> bool {
+    mut ts: [2]i64                                         // struct timeval: seconds, microseconds
+    ts[0] = (ms / 1000) as i64
+    ts[1] = ((ms % 1000) * 1000) as i64
+    mut fds: [32]u32                                       // fd_set (select: poll does not know terminals on every macOS)
+    fds[0] = 1
+    return libsystem::select(1, &fds[0] as ptr[void], 0 as ptr[void], 0 as ptr[void], &ts[0] as ptr[i64]) != 0
+}
+
+// ---- environment
+pub func getenv(name: str) -> ?str {
+    if os_env_count > 0 {
+        os_lock_all()
+        set := os_env_lookup(os_env_set, name)
+        os_unlock_all()
+        if set != none { return set }
+    }
+    mut envp: ptr[ptr[u8]] := grt_envp
+    if envp as usize == 0 { return none }
+    mut i: usize := 0
+    for envp[i] as usize != 0 {
+        entry := envp[i]
+        mut k: usize := 0
+        for k < name.len && entry[k] == name.ptr[k] { k += 1 }
+        if k == name.len && entry[k] == 61 {       // '='
+            rest := entry + (k + 1)
+            return str_from(rest, cstr_len(rest))
+        }
+        i += 1
+    }
+    return none
+}
+
+pub func cwd() -> str, !!str {
+    buf := alloc(4096)
+    if libsystem::getcwd(buf, 4096) as usize == 0 { why := os_errno(); free(buf); return !!Error(os_errtext(why)) }
+    result := os_text(buf, cstr_len(buf))
+    free(buf)
+    return result
+}
+
+// ================================================================ folders, file information, processes, locks
+
+// a counted str (freed with its last owner) holding a copy of n bytes
+func os_text(p: ptr[u8], n: usize) -> str {
+    buf := str_alloc(n + 1)
+    memcpy(buf, p, n)
+    buf[n] = 0
+    return str_owned(buf, n)
+}
+
+pub func file_info(path: str) -> FileInfo, !!str {
+    cpath := os_cstr(path)
+    mut st: [32]u64                                        // struct stat, 144 bytes
+    r := libsystem::stat(cpath, &st[0] as ptr[void])
+    why := if r < 0 then os_errno() else 0
+    free(cpath)
+    if r < 0 { return !!Error(os_errtext(why)) }
+    base := &st[0] as ptr[u8]
+    mode := *((base + 4) as ptr[u16]) as u32
+    kind := mode & 61440                                   // S_IFMT
+    return FileInfo {
+        size: *((base + 96) as ptr[u64]),
+        mtime_ns: (*((base + 48) as ptr[i64]) as u64) *% 1000000000 +% (*((base + 56) as ptr[i64]) as u64),
+        is_dir: kind == 16384,                             // S_IFDIR
+        is_file: kind == 32768,                            // S_IFREG
+        executable: (mode & 73) != 0,                      // 0o111
+    }
+}
+
+pub func list_dir(path: str) -> core::vector::Vector[DirEntry], !!str {
+    cpath := os_cstr(path)
+    dir := libsystem::opendir(cpath)
+    why := if dir as usize == 0 then os_errno() else 0
+    free(cpath)
+    if dir as usize == 0 { return !!Error(os_errtext(why)) }
+    mut out := core::vector::Vector[DirEntry]::new() else { libsystem::closedir(dir); return !!Error(err) }
+    for true {
+        rec := libsystem::readdir(dir)                     // struct dirent: its length at 18, its kind at 20, then the name
+        if rec as usize == 0 { break }
+        kind := rec[20]
+        name := rec + 21
+        len := *((rec + 18) as ptr[u16]) as usize
+        if (len == 1 && name[0] == 46) || (len == 2 && name[0] == 46 && name[1] == 46) { continue }          // "." and ".."
+        entry := os_text(name, len)
+        mut is_dir := kind == 4                                                                               // DT_DIR
+        if kind == 0 || kind == 10 {                                                                          // unknown or a link: ask
+            info := file_info(path_join(path, entry)) else { FileInfo { size: 0, mtime_ns: 0, is_dir: false, is_file: false, executable: false } }
+            is_dir = info.is_dir
+        }
+        out.push_back(DirEntry { name: entry, is_dir: is_dir })
+    }
+    libsystem::closedir(dir)
+    return out
+}
+
+pub func exe_path() -> str, !!str {
+    buf := alloc(4096)
+    mut size: u32 = 4096
+    if libsystem::_NSGetExecutablePath(buf, &size as ptr[u32]) != 0 { free(buf); return !!Error("the path of the program is too long") }
+    real := alloc(4096)                                    // without links and "..", like the other systems give it
+    p := if libsystem::realpath(buf, real) as usize != 0 then real else buf
+    out := os_text(p, cstr_len(p))
+    free(buf)
+    free(real)
+    return out
+}
+
+pub func exit(code: i32) -> never {
+    flush()
+    libsystem::_exit(code)
+    for true { }
+}
+
+mut os_lock: u32
+func os_lock_all() { grt::lock(&os_lock as ptr[u32]) }
+func os_unlock_all() { grt::unlock(&os_lock as ptr[u32]) }
+
+// ---- environment changes: seen by getenv and by every program started with run()
+mut os_env_set: ptr[ptr[u8]]          // "NAME=value" C strings, null-terminated list (allocated on first use)
+mut os_env_count: usize
+
+pub func set_env(name: str, value: str) {
+    entry := os_cstr("$(name)=$(value)")
+    os_lock_all()
+    if os_env_set as usize == 0 { os_env_set = alloc(64 * sizeof(ptr[u8])) as ptr[ptr[u8]] }
+    mut i: usize := 0
+    for i < os_env_count {
+        if os_env_has_name(os_env_set[i], name) { free(os_env_set[i]); os_env_set[i] = entry; os_unlock_all(); return }
+        i += 1
+    }
+    if os_env_count < 63 { os_env_set[os_env_count] = entry; os_env_count += 1; os_env_set[os_env_count] = 0 as ptr[u8] }
+    os_unlock_all()
+}
+func os_env_has_name(entry: ptr[u8], name: str) -> bool {
+    mut k: usize := 0
+    for k < name.len && entry[k] == name.ptr[k] { k += 1 }
+    return k == name.len && entry[k] == 61
+}
+func os_env_lookup(list: ptr[ptr[u8]], name: str) -> ?str {
+    if list as usize == 0 { return none }
+    mut i: usize := 0
+    for list[i] as usize != 0 {
+        if os_env_has_name(list[i], name) { rest := list[i] + (name.len + 1); return os_text(rest, cstr_len(rest)) }
+        i += 1
+    }
+    return none
+}
+
+// ---- processes
+// the program to start: a name without a slash is looked up in PATH
+func os_find_program(name: str) -> ?str {
+    if name.find("/") != none { return name }
+    path := getenv("PATH") else "/usr/local/bin:/usr/bin:/bin"
+    for dir in path.split(58) {                                       // ':'
+        if dir.len == 0 { continue }
+        cand := path_join(dir, name)
+        info := file_info(cand) else { continue }
+        if info.is_file && info.executable { return cand }
+    }
+    return none
+}
+
+func os_read_some(fd: i32, mut sink: ptr[OsBuf]) -> bool {
+    mut chunk: [4096]u8
+    n := sys_read(fd, &chunk[0] as ptr[u8], 4096)
+    if n <= 0 { return false }
+    os_buf_add(sink, &chunk[0] as ptr[u8], n as usize)
+    return true
+}
+
+struct OsBuf { data: ptr[u8], len: usize, cap: usize }
+func os_buf_add(b: ptr[OsBuf], p: ptr[u8], n: usize) {
+    if (*b).len + n > (*b).cap {
+        mut nc := if (*b).cap == 0 then 4096 else (*b).cap * 2
+        for nc < (*b).len + n { nc *= 2 }
+        nd := alloc(nc)
+        if (*b).len > 0 { memcpy(nd, (*b).data, (*b).len) }
+        if (*b).cap > 0 { free((*b).data) }
+        (*b).data = nd
+        (*b).cap = nc
+    }
+    memcpy((*b).data + (*b).len, p, n)
+    (*b).len += n
+}
+
+// Starts argv[0] (looked up in PATH) with the arguments argv[1..], without a shell, in the folder `dir` ("" = the
+// current one), and waits for it. Output::capture collects its standard output (standard error is discarded),
+// capture_all collects both, inherit lets it write to the terminal, discard throws both away.
+pub func run(argv: []str, mode: Output, dir: str = "") -> Ran, !!str {
+    if argv.len == 0 { return !!Error("no program to run") }
+    flush()                                    // our buffered standard output comes before the program's
+    prog := os_find_program(argv[0]) else { return !!Error("cannot find the program '$(argv[0])' (not in PATH)") }
+    cprog := os_cstr(prog)
+    cargv := alloc((argv.len + 1) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+    mut i: usize := 0
+    for i < argv.len { cargv[i] = os_cstr(argv[i]); i += 1 }
+    cargv[argv.len] = 0 as ptr[u8]
+    // the environment: the program's own, with set_env's changes (which no other thread may change until the program is started)
+    os_lock_all()
+    mut nenv: usize := 0
+    if grt_envp as usize != 0 { for grt_envp[nenv] as usize != 0 { nenv += 1 } }
+    cenv := alloc((nenv + os_env_count + 1) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+    mut ne: usize := 0
+    i = 0
+    for i < nenv {
+        mut overridden := false
+        mut k: usize := 0
+        for k < os_env_count {
+            e := os_env_set[k]
+            mut j: usize := 0
+            for e[j] != 61 && e[j] == grt_envp[i][j] { j += 1 }
+            if e[j] == 61 && grt_envp[i][j] == 61 { overridden = true }
+            k += 1
+        }
+        if !overridden { cenv[ne] = grt_envp[i]; ne += 1 }
+        i += 1
+    }
+    i = 0
+    for i < os_env_count { cenv[ne] = os_env_set[i]; ne += 1; i += 1 }
+    cenv[ne] = 0 as ptr[u8]
+    cdir := if dir.len > 0 then os_cstr(dir) else 0 as ptr[u8]
+
+    mut outp: [2]i32
+    mut errp: [2]i32
+    capture := mode == Output::capture || mode == Output::capture_all
+    if capture { libsystem::pipe(&outp[0] as ptr[i32]) }
+    if mode == Output::capture_all { libsystem::pipe(&errp[0] as ptr[i32]) }
+    null := os_cstr("/dev/null")
+
+    // the new program gets only the files that are named here
+    mut attr: ptr[void]
+    mut act: ptr[void]
+    at := &attr as ptr[ptr[void]]
+    ac := &act as ptr[ptr[void]]
+    libsystem::posix_spawnattr_init(at)
+    libsystem::posix_spawnattr_setflags(at, 0x4000)                                   // POSIX_SPAWN_CLOEXEC_DEFAULT
+    libsystem::posix_spawn_file_actions_init(ac)
+    libsystem::posix_spawn_file_actions_addinherit_np(ac, 0)
+    if capture { libsystem::posix_spawn_file_actions_adddup2(ac, outp[1], 1) }
+    else if mode == Output::discard { libsystem::posix_spawn_file_actions_addopen(ac, 1, null, 2, 0) }
+    else { libsystem::posix_spawn_file_actions_addinherit_np(ac, 1) }
+    if mode == Output::capture_all { libsystem::posix_spawn_file_actions_adddup2(ac, errp[1], 2) }
+    else if mode == Output::inherit { libsystem::posix_spawn_file_actions_addinherit_np(ac, 2) }
+    else { libsystem::posix_spawn_file_actions_addopen(ac, 2, null, 2, 0) }
+    if cdir as usize != 0 { libsystem::posix_spawn_file_actions_addchdir_np(ac, cdir) }
+    mut pid: i32 = 0
+    failed := libsystem::posix_spawn(&pid as ptr[i32], cprog, ac, at, cargv, cenv)
+    os_unlock_all()
+    libsystem::posix_spawn_file_actions_destroy(ac)
+    libsystem::posix_spawnattr_destroy(at)
+    if capture { libsystem::close(outp[1]) }
+    if mode == Output::capture_all { libsystem::close(errp[1]) }
+    free(null)
+    // free the C copies
+    i = 0
+    for i < argv.len { free(cargv[i]); i += 1 }
+    free(cargv as ptr[u8])
+    free(cenv as ptr[u8])
+    free(cprog)
+    if cdir as usize != 0 { free(cdir) }
+    if failed != 0 {
+        if capture { libsystem::close(outp[0]) }
+        if mode == Output::capture_all { libsystem::close(errp[0]) }
+        what := if dir.len > 0 then " in $(dir)" else ""
+        return !!Error("cannot run '$(prog)'$(what): $(os_errtext(failed))")
+    }
+    mut buf := OsBuf { data: 0 as ptr[u8], len: 0, cap: 0 }
+    if capture {
+        // read both pipes until both are closed (poll, so a full stderr pipe cannot block a child that writes stdout)
+        mut open_out := true
+        mut open_err := mode == Output::capture_all
+        for open_out || open_err {
+            mut fds: [4]i32                 // struct pollfd { int fd; short events; short revents; } x 2
+            fds[0] = if open_out then outp[0] else -1
+            fds[1] = 1                      // POLLIN (events), revents = 0
+            fds[2] = if open_err then errp[0] else -1
+            fds[3] = 1
+            if libsystem::poll(&fds[0] as ptr[void], 2, -1) < 0 { continue }
+            ev_out := (fds[1] as u32) >> 16
+            ev_err := (fds[3] as u32) >> 16
+            if open_out && ev_out != 0 { if !os_read_some(outp[0], (&buf) as ptr[OsBuf]) { open_out = false } }
+            if open_err && ev_err != 0 { if !os_read_some(errp[0], (&buf) as ptr[OsBuf]) { open_err = false } }
+        }
+        libsystem::close(outp[0])
+        if mode == Output::capture_all { libsystem::close(errp[0]) }
+    }
+    mut st: i32 = 0
+    for libsystem::waitpid(pid, &st as ptr[i32], 0) < 0 && os_errno() == 4 { }           // EINTR
+    code := if (st & 127) == 0 then (st >> 8) & 255 else 128 + (st & 127)
+    text := if buf.len > 0 then os_text(buf.data, buf.len) else ""
+    if buf.cap > 0 { free(buf.data) }
+    return Ran { code: code, out: text }
+}
+
+// ---- a lock shared by every process on the machine (released by unlock() or when the process ends)
+pub func lock_file(path: str) -> Lock, !!str {
+    f := open(path, OpenMode::ReadWrite) else { return !!Error(err) }
+    if libsystem::flock(f.handle as i32, 2) < 0 { why := os_errno(); f.close(); return !!Error(os_errtext(why)) }          // LOCK_EX
+    return Lock { file: f }
+}
+// like lock_file, but fails at once with "busy" when another process holds the lock
+pub func try_lock_file(path: str) -> Lock, !!str {
+    f := open(path, OpenMode::ReadWrite) else { return !!Error(err) }
+    if libsystem::flock(f.handle as i32, 6) < 0 {                                          // LOCK_EX | LOCK_NB
+        why := os_errno()
+        f.close()
+        return !!Error(if why == 35 then "busy" else os_errtext(why))                      // EWOULDBLOCK
+    }
+    return Lock { file: f }
+}
+for l: Lock => {
+    pub func unlock() {
+        libsystem::flock(l.file.handle as i32, 8)                                          // LOCK_UN
+        l.file.close()
+    }
+}
+
+// is the file descriptor (0 standard input, 1 output, 2 error) a terminal?
+pub func is_terminal(fd: i32) -> bool { return libsystem::isatty(fd) != 0 }
+
+// Fills `buf` with random bytes from the operating system (getentropy): unpredictable, for keys, tokens and seeds.
+pub func random_bytes(buf: []u8) -> !!str {
+    mut done: usize = 0
+    for done < buf.len {
+        n := if buf.len - done > 256 then 256 else buf.len - done                         // as much as it gives at once
+        if libsystem::getentropy(buf.data + done, n) != 0 { return !!Error(os_errmsg()) }
+        done += n
+    }
+}

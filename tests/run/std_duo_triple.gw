@@ -18,5 +18,5 @@ func main() {
     println(t.reverse().to_str())
     mut q := 7
     rq := &q
-    println(rq.value())
+    println(*rq)
 }

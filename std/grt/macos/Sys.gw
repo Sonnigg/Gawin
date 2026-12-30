@@ -1,0 +1,60 @@
+module grt
+//@GRT-GW
+// macOS platform layer of the Gawin runtime: libSystem only, no C runtime of our own. Apple keeps the numbers of its system calls
+// to itself and changes them, so libSystem is the way in, like kernel32 on Windows. One code for Apple Silicon and Intel.
+
+import libsystem
+
+const EINTR := 4
+
+func sys_write(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    for true {
+        r := libsystem::write(fd, buf, n)
+        if r >= 0 || *libsystem::__error() != EINTR { return r }
+    }
+    return -1
+}
+func sys_read(fd: i32, buf: ptr[u8], n: usize) -> isize {
+    for true {
+        r := libsystem::read(fd, buf, n)
+        if r >= 0 || *libsystem::__error() != EINTR { return r }
+    }
+    return -1
+}
+func sys_exit(code: i32) { for { libsystem::_exit(code) } }
+func sys_alloc(n: usize) -> ptr[u8] {
+    p := libsystem::mmap(0 as ptr[void], n, 3, 0x1002, -1, 0)           // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON
+    if p as isize == -1 { return null_ptr() }
+    return p as ptr[u8]
+}
+func sys_free(p: ptr[u8], n: usize) { libsystem::munmap(p as ptr[void], n) }
+
+// LLVM clears memory with these on a Mac
+__ABI func __bzero(p: ptr[u8], n: usize) -> void { memset(p, 0, n) }
+__ABI func bzero(p: ptr[u8], n: usize) -> void { memset(p, 0, n) }
+
+// ---------------------------------------------------------------- entry point (called by the system's loader, dyld, like a C main)
+
+extern func __gw_user_main(argc: i32, argv: ptr[void]) -> i32
+
+mut grt_envp: ptr[ptr[u8]]
+
+__ABI func __gw_start(argc: i32, argv: ptr[void], envp: ptr[ptr[u8]]) -> void {
+    grt_envp = envp
+    code := __gw_user_main(argc, argv)
+    exit(code)
+}
+
+// ---------------------------------------------------------------- program arguments (argv strings are UTF-8 / bytes)
+
+func make_args(argc: i32, argv: ptr[ptr[u8]]) -> []str[u8] {
+    n := argc as usize
+    items := alloc(n * sizeof(str[u8])) as ptr[str[u8]]
+    mut i: usize := 0
+    for i < n {
+        p := argv[i]
+        items[i] = str_from(p, cstr_len(p))
+        i += 1
+    }
+    return []str[u8] { data: items, len: n }
+}

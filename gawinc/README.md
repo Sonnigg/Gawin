@@ -1,31 +1,33 @@
 # gawinc - the Gawin compiler
 
-`gawinc` compiles Gawin (`.gw`) to native, **freestanding** executables for 8 operating-system targets, the
-browser (WebAssembly) and 2 bare-metal targets. It is written in Gawin itself (`gw/`), emits LLVM IR and uses LLVM only as a back end (`clang -c`, `ld.lld` / `lld-link`). The
+`gawinc` compiles Gawin (`.gw`) to native, **freestanding** executables for 10 operating-system targets, the
+browser (WebAssembly) and 2 bare-metal targets. It is written in Gawin itself (`gw/`), emits LLVM IR and uses LLVM only as a back end (`clang -c`, `ld.lld` / `lld-link` / `ld64.lld`). The
 runtime (`std/grt`) and the whole standard library are written in Gawin: no libc, no C runtime, no libgcc/compiler-rt.
 
 | target | binary | runtime layer |
 |---|---|---|
 | linux-x64, linux-x86, linux-arm64, linux-arm32 | static ELF | raw system calls |
 | windows-x64, windows-x86, windows-arm64, windows-arm32 | PE (.exe) | kernel32.dll only |
+| macos-arm64, macos-x64 | Mach-O, signed ad hoc | libSystem only |
 | browser-wasm32 (short: wasm32) | WebAssembly (.wasm + .js, or one .html) | the page: `std/grt/browser/gawin.js` (see `docs/LANGUAGE.md`, "Browser") |
 | none-x64, none-arm64 | ELF kernel image (.elf) | serial port, no OS (see `docs/LANGUAGE.md`, "Bare metal") |
 
-macOS is intentionally not a target yet.
+Programs for macOS can be built on every system: gawinc needs no Apple SDK, it writes the lists of what it uses of libSystem (and of
+frameworks) itself. On Debian and Ubuntu it finds `ld64.lld` in `/usr/lib/llvm-*/bin`, on a Mac the LLVM of Homebrew.
 
 ## Building the compiler
 `setup.ps1` / `setup.sh` in the root do all of it; after that `recompile.ps1` / `recompile.sh` builds changes.
 
 gawinc needs a gawinc to be built. The first one is ready-made: `boot/bin/gawinc-<system>`, for Windows and Linux on
-x64, x86, arm64 and arm32 (`gawinc-windows-arm64.exe`, `gawinc-linux-x64`, ...); setup takes the one for the computer it runs on. It has to understand the source of gawinc and std, so when these start to use something new in Gawin:
+x64, x86, arm64 and arm32 and for macOS on arm64 and x64 (`gawinc-windows-arm64.exe`, `gawinc-linux-x64`, ...); setup takes the one for the computer it runs on. It has to understand the source of gawinc and std, so when these start to use something new in Gawin:
 
 1. teach it to gawinc, without using it there or in std yet, and `recompile`
-2. `recompile --boot` writes new files into `boot/bin` (for all eight systems, whichever one you are on); commit them
+2. `recompile --boot` writes new files into `boot/bin` (for all ten systems, whichever one you are on); commit them
 3. use it
 
 `gawinc/build.sh` / `gawinc\build.bat` make a separate `gawinc/gawinc` for working on the compiler; the tests use that one.
 
-Compiling Gawin programs needs the LLVM tools `clang`, `ld.lld`, `lld-link`, `wasm-ld` (for the browser), `llvm-dlltool` and `llvm-nm` - on `PATH`,
+Compiling Gawin programs needs the LLVM tools `clang`, `ld.lld`, `lld-link`, `ld64.lld` (for macOS), `wasm-ld` (for the browser), `llvm-dlltool` and `llvm-nm` - on `PATH`,
 in `C:\Program Files\LLVM\bin`, or given with `--llvm <dir>` / `$GAWIN_LLVM`. The std library is found next to the
 compiler (`../std`) or with `--std <dir>` / `$GAWIN_STD`.
 
