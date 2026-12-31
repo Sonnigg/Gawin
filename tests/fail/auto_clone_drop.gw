@@ -1,0 +1,8 @@
+// error: 'File' has a drop() of its own, so a copy of its fields would be dropped twice: give it a clone() too
+struct File { handle: i64 }
+for static File => { func drop(mut f: File) { } }
+func main() {
+    f := File { handle: 3 }
+    g := f.clone()
+    println(g.handle)
+}

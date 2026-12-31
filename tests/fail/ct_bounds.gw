@@ -1,0 +1,4 @@
+// error: index 4 is out of bounds (the length is 3) (at compile time)
+func f() -> i32 { mut a: [3]i32; return a[5 - 1] }
+const X := f()
+func main() { println(X) }

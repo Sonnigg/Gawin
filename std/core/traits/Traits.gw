@@ -39,3 +39,8 @@ pub for Cloneable => {
 pub for Droppable => {
     func drop() -> void
 }
+
+// internal-ish trait for String in Gawin
+pub for _GawinString => {
+    func __gawin_string_owned_() -> void
+}

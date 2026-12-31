@@ -1,0 +1,1326 @@
+// Ordinary functions, run while compiling: `const TABLE := make_table()`, `const if fib(10) == 55`, `[size()]u8`.
+// The function's own code is interpreted: numbers (with the same overflow, `as` and division rules as at run time), bool, str,
+// arrays and structs, local variables, if, match, the loops, and calls of other such functions. What needs the running program
+// (memory, pointers, files, printing, methods) cannot run here: the constant is then not known, and the error says why.
+// A panic is an error of the compilation. An array that a function makes becomes an array constant like a written one.
+module gawinc
+import core::vector
+
+const CT_INT: u8 = 1
+const CT_FLOAT: u8 = 2
+const CT_BOOL: u8 = 3
+const CT_STR: u8 = 4
+const CT_ARRAY: u8 = 5                // its elements: heap[obj .. obj + i]
+const CT_STRUCT: u8 = 6               // the same, one for each field
+const CT_VOID: u8 = 7
+const CT_ERR: u8 = 8                  // an error (`!!x`): its value is heap[obj]
+const CT_STEPS: i64 = 20000000
+const CT_HEAP: usize = 16000000
+const CT_STACK: usize = 6291456         // 6 MiB of the compiler's stack (8 MiB on every system) for functions that run at compile time
+
+struct CV {
+    kind: u8
+    t: usize                          // the Gawin type; 0: a number literal (or array literal) that takes the type it is used as
+    i: i64                            // int (the bits), bool (0 / 1); array / struct: how many elements
+    f: f64
+    s: Text
+    obj: usize
+}
+struct CtCallee { id: usize  has_recv: bool  recv: CV  recv_e: usize  recv_t: usize  done: bool  early: CV }
+struct CtLocal { name: Text  v: CV  t: usize  is_mut: bool }
+struct CtRun {
+    locals: Vector[CtLocal]
+    used: usize                       // locals in use
+    frame: usize                      // where the locals of the running function start
+    heap: Vector[CV]
+    top: usize                        // heap in use
+    steps: i64
+    depth: i32
+    tops: i32
+    jump: u8                          // 1 break, 2 continue, 3 return
+    ret: CV
+    stop: u8                          // 1: cannot run at compile time, 2: an error (a panic, ...)
+    why: Text
+    why_pos: u32
+    why_file: str
+    memo: core::map::HashMap[Text, CV]
+    done_t: core::map::HashMap[usize, usize]   // the type of what a constant's expression gave
+    making: core::map::HashSet[usize]          // array constants being made
+    in_else: bool                              // the call that is run now has an `else` for its error
+    sub: Subst                                 // the type parameters of the generic function that runs now
+    stack_base: usize                          // where the stack was when the outermost run started
+    tables: core::map::HashMap[usize, CV]      // constant arrays already in the heap
+}
+
+func ct_int(v: i64, t: usize) -> CV { return CV { kind: CT_INT, t: t, i: v, .. } }
+func ct_void() -> CV { return CV { kind: CT_VOID, .. } }
+func ct_bool(b: bool) -> CV { return CV { kind: CT_BOOL, t: 0, i: if b then 1 else 0, .. } }
+// where the stack is now (it grows down on every target)
+func ct_stack_here() -> usize {
+    mark: u8 = 0
+    mut at: usize = 0
+    unsafe { at = &mark as ptr[u8] as usize }
+    return at
+}
+func ct_kind_name(k: u8) -> Text {
+    return if k == CT_INT then "an integer" else if k == CT_FLOAT then "a float" else if k == CT_BOOL then "a bool" else if k == CT_STR then "a str"
+        else if k == CT_ARRAY then "an array" else if k == CT_STRUCT then "a struct" else if k == CT_ERR then "an error" else "nothing"
+}
+// UTF-16 units of a UTF-8 text (str on Windows and in the browser)
+func utf16_units(s: Text) -> usize {
+    mut n: usize = 0
+    for b in s.data { if (b & 0xC0) != 0x80 { n += if b >= 0xF0 then 2 else 1 } }
+    return n
+}
+// the UTF-16 unit at `at` of a UTF-8 text
+func utf16_unit_at(s: Text, at: usize) -> u16 {
+    mut k: usize = 0
+    mut i: usize = 0
+    for i < s.len {
+        b := s.data[i]
+        mut cp: u32 = b as u32
+        mut n: usize = 1
+        if b >= 0xF0 { cp = b as u32 & 0x07; n = 4 } else if b >= 0xE0 { cp = b as u32 & 0x0F; n = 3 } else if b >= 0xC0 { cp = b as u32 & 0x1F; n = 2 }
+        for j in 1..n { if i + j < s.len { cp = (cp << 6) | (s.data[i + j] as u32 & 0x3F) } }
+        i += n
+        if cp >= 0x10000 {
+            if k == at { return (0xD800 + ((cp - 0x10000) >> 10)) as u16 }
+            if k + 1 == at { return (0xDC00 + ((cp - 0x10000) & 0x3FF)) as u16 }
+            k += 2
+        } else {
+            if k == at { return cp as u16 }
+            k += 1
+        }
+    }
+    return 0
+}
+func utf8_of(cp: u32) -> Text {
+    mut b: [4]u8
+    mut n: usize = 0
+    if cp < 0x80 { b[0] = cp as u8; n = 1 }
+    else if cp < 0x800 { b[0] = (0xC0 | (cp >> 6)) as u8; b[1] = (0x80 | (cp & 0x3F)) as u8; n = 2 }
+    else if cp < 0x10000 { b[0] = (0xE0 | (cp >> 12)) as u8; b[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8; b[2] = (0x80 | (cp & 0x3F)) as u8; n = 3 }
+    else { b[0] = (0xF0 | (cp >> 18)) as u8; b[1] = (0x80 | ((cp >> 12) & 0x3F)) as u8; b[2] = (0x80 | ((cp >> 6) & 0x3F)) as u8; b[3] = (0x80 | (cp & 0x3F)) as u8; n = 4 }
+    mut out: Text = ""
+    for k in 0..n { out = "$(out)$(b[k] as char)" }
+    return out
+}
+
+for *mut c: Compiler => {
+    // ---- the way in: `e` is a call that is wanted at compile time
+    func ct_call(i: usize, file: str) -> ?Const, !!Diag {
+        if c.failed { return none }
+        v := c.ct_top(i, file, 0) else { return !!Error(err) }
+        x := v else { return none }
+        if x.kind != CT_INT && x.kind != CT_FLOAT && x.kind != CT_BOOL && x.kind != CT_STR {
+            c.ct_why = "this is $(ct_kind_name(x.kind)), which is only a constant as `const NAME: [N]T = ...`"
+            return none
+        }
+        r := match x.kind {
+            CT_INT then Const::Int(x.i)
+            CT_FLOAT then Const::Float(x.f)
+            CT_BOOL then Const::Bool(x.i != 0)
+            default then Const::Str(x.s)
+        }
+        c.ctr.done_t.insert(i, x.t)
+        return r
+    }
+    // the type of a constant that a function made (0: not one, or an untyped literal)
+    func ct_result_type(i: usize) -> usize { x := c.ctr.done_t.get(i); return if x then *x else 0 }
+    // runs the call `i`; none when it cannot run at compile time (c.ct_why says why)
+    func ct_top(i: usize, file: str, want: usize) -> ?CV, !!Diag {
+        outer := c.ctr.tops == 0
+        if outer {
+            c.ctr.top = 0
+            c.ctr.used = 0
+            c.ctr.frame = 0
+            c.ctr.steps = 0
+            c.ctr.stop = 0
+            c.ctr.jump = 0
+            c.ctr.tables.clear()
+            c.ctr.stack_base = ct_stack_here()
+        }
+        c.ctr.tops += 1
+        old_frame := c.ctr.frame
+        c.ctr.frame = c.ctr.used
+        old_module := c.cur_module
+        old_file := c.cur_file
+        c.cur_module = c.module_of_file(file, old_module)
+        c.cur_file = file
+        c.see_as(c.cur_module, file)
+        mut v := c.ct_ex(i)
+        if want != 0 && c.ctr.stop == 0 { v = c.ct_conv(v, want, c.ast.ex(i).pos) }
+        c.see_as_before()
+        c.cur_module = old_module
+        c.cur_file = old_file
+        c.ctr.used = c.ctr.frame
+        c.ctr.frame = old_frame
+        c.ctr.tops -= 1
+        stop := c.ctr.stop
+        if outer { c.ctr.stop = 0; c.ctr.jump = 0 }
+        if stop == 2 {
+            if !outer { c.ctr.stop = 2; return none }
+            return !!Error(diag(c.ctr.why_file, c.ctr.why_pos, "$(c.ctr.why)", "this happened while a function ran at compile time, for a constant"))
+        }
+        if stop == 1 {
+            c.ct_why = "$(c.ctr.why) (line $(pos_line(c.ctr.why_pos)) of $(short_file(c.ctr.why_file)))"
+            if !outer { c.ctr.stop = 1 }
+            return none
+        }
+        return v
+    }
+    func module_of_file(file: str, otherwise: Text) -> Text {
+        for u in c.units { if u.file == file { return u.module_name } }
+        return otherwise
+    }
+    // cannot run at compile time
+    func ct_cannot(pos: u32, why: Text) -> CV {
+        if c.ctr.stop == 0 { c.ctr.stop = 1; c.ctr.why = why; c.ctr.why_pos = pos; c.ctr.why_file = c.cur_file }
+        return ct_void()
+    }
+    // an error of the program, found at compile time
+    func ct_error(pos: u32, why: Text) -> CV {
+        if c.ctr.stop != 2 { c.ctr.stop = 2; c.ctr.why = why; c.ctr.why_pos = pos; c.ctr.why_file = c.cur_file }
+        return ct_void()
+    }
+    func ct_busy() -> bool { return c.ctr.stop != 0 || c.ctr.jump != 0 || c.failed }
+    func ct_step(pos: u32) -> bool {
+        c.ctr.steps += 1
+        if c.ctr.steps > CT_STEPS { c.ct_error(pos, "a function that runs at compile time takes more than 20 million steps (an endless loop?)"); return false }
+        return true
+    }
+
+    // ---- values
+    func ct_alloc(n: usize, pos: u32) -> usize {
+        start := c.ctr.top
+        if start + n > CT_HEAP { c.ct_error(pos, "the arrays at compile time need more than 16 million elements"); return 0 }
+        for k in 0..n {
+            if c.ctr.top < c.ctr.heap.len() { c.ctr.heap.as_slice()[c.ctr.top] = ct_void() } else { c.ctr.heap.push_back(ct_void()) }
+            c.ctr.top += 1
+        }
+        return start
+    }
+    func ct_get(at: usize) -> CV { return c.ctr.heap.as_slice()[at] }
+    func ct_put(at: usize, v: CV) { c.ctr.heap.as_slice()[at] = v }
+    // a copy of its own (arrays and structs are values)
+    func ct_copy(v: CV, pos: u32) -> CV {
+        if v.kind != CT_ARRAY && v.kind != CT_STRUCT { return v }
+        n := v.i as usize
+        at := c.ct_alloc(n, pos)
+        if c.ctr.stop != 0 { return ct_void() }
+        for k in 0..n { x := c.ct_copy(c.ct_get(v.obj + k), pos); c.ct_put(at + k, x) }
+        mut r := v
+        r.obj = at
+        return r
+    }
+    func ct_zero(t: usize, pos: u32) -> CV {
+        y := c.y(t)
+        match y.kind {
+            .int, .choice then return ct_int(0, t)
+            .float then return CV { kind: CT_FLOAT, t: t, f: 0.0, .. }
+            .boolean then return CV { kind: CT_BOOL, t: t, i: 0, .. }
+            .text then return CV { kind: CT_STR, t: t, s: "", .. }
+            .array then {
+                n := y.n as usize
+                at := c.ct_alloc(n, pos)
+                for k in 0..n { if c.ctr.stop != 0 { break }; z := c.ct_zero(y.elem, pos); c.ct_put(at + k, z) }
+                return CV { kind: CT_ARRAY, t: t, i: n as i64, obj: at, .. }
+            }
+            .record then {
+                c.ll(t)
+                if c.si(t).is_union { return c.ct_cannot(pos, "a union cannot be made at compile time") }
+                for fd in c.si(t).fields {
+                    fk := c.k(fd.ty)
+                    if fk == Kind::pointer || fk == Kind::reference || fk == Kind::slice || fk == Kind::function || fk == Kind::dynamic {
+                        return c.ct_cannot(pos, "a '$(c.show(t))' cannot be made at compile time: its field '$(fd.name)' is a '$(c.show(fd.ty))', which only the running program has")
+                    }
+                }
+                n := c.si(t).fields.len()
+                at := c.ct_alloc(n, pos)
+                for k in 0..n { if c.ctr.stop != 0 { break }; z := c.ct_zero(c.si(t).fields.as_slice()[k].ty, pos); c.ct_put(at + k, z) }
+                return CV { kind: CT_STRUCT, t: t, i: n as i64, obj: at, .. }
+            }
+            default then return c.ct_cannot(pos, "a '$(c.show(t))' cannot be made at compile time")
+        }
+    }
+    // the value as a `t` (a literal takes the type; others must have it already)
+    func ct_conv(v: CV, t: usize, pos: u32) -> CV {
+        if c.ctr.stop != 0 || t == 0 { return v }
+        y := c.y(t)
+        if y.kind == Kind::reference { return c.ct_conv(v, y.elem, pos) }          // a reference is read through at compile time
+        if y.kind == Kind::int && v.kind == CT_INT {
+            if v.t == t || (t == c.t_char && v.t == c.t_char) { return v }
+            if v.t != 0 { return c.ct_cannot(pos, "a '$(c.show(v.t))' is used as a '$(c.show(t))'") }
+            x := v.i as i128
+            if x < c.ct_lo(t) || x > c.ct_hi(t) { return c.ct_error(pos, "$(v.i) does not fit into a '$(c.show(t))'") }
+            return ct_int(c.ct_wrap(x, t), t)
+        }
+        if y.kind == Kind::float && v.kind == CT_FLOAT {
+            if v.t == t { return v }
+            if v.t != 0 { return c.ct_cannot(pos, "a '$(c.show(v.t))' is used as a '$(c.show(t))'") }
+            return CV { kind: CT_FLOAT, t: t, f: if y.bits == 32 then (v.f as f32) as f64 else v.f, .. }
+        }
+        if y.kind == Kind::choice && v.kind == CT_INT && (v.t == 0 || v.t == t) { mut r := v; r.t = t; return r }
+        if y.kind == Kind::boolean && v.kind == CT_BOOL { mut r := v; r.t = t; return r }
+        if y.kind == Kind::text && v.kind == CT_STR { mut r := v; r.t = t; return r }
+        if y.kind == Kind::array && v.kind == CT_ARRAY {
+            if v.t == t { return v }
+            if v.t != 0 { return c.ct_cannot(pos, "a '$(c.show(v.t))' is used as a '$(c.show(t))'") }
+            if v.i != y.n { return c.ct_error(pos, "an array of $(v.i) elements is used as a '$(c.show(t))'") }
+            for k in 0..v.i as usize { x := c.ct_conv(c.ct_get(v.obj + k), y.elem, pos); c.ct_put(v.obj + k, x) }
+            mut r := v
+            r.t = t
+            return r
+        }
+        if y.kind == Kind::record && v.kind == CT_STRUCT && v.t == t { return v }
+        return c.ct_cannot(pos, "$(ct_kind_name(v.kind)) is used as a '$(c.show(t))'")
+    }
+    func ct_bits(t: usize) -> i32 { return if t == 0 then 64 else c.y(t).bits }
+    func ct_signed(t: usize) -> bool { return t == 0 || (c.y(t).sign && t != c.t_char) }
+    func ct_lo(t: usize) -> i128 {
+        if !c.ct_signed(t) { return 0 }
+        return 0 - ((1 as i128) << ((c.ct_bits(t) - 1) as i128))
+    }
+    func ct_hi(t: usize) -> i128 {
+        b := c.ct_bits(t)
+        return if c.ct_signed(t) then ((1 as i128) << ((b - 1) as i128)) - 1 else ((1 as i128) << (b as i128)) - 1
+    }
+    func ct_wide(v: CV) -> i128 { return if c.ct_signed(v.t) then v.i as i128 else (v.i as u64) as i128 }
+    // the low bits of x, as a `t` stores them (into the 64 bits of CV.i)
+    func ct_wrap(x: i128, t: usize) -> i64 {
+        b := c.ct_bits(t)
+        if b >= 64 { return x as i64 }
+        m := x & (((1 as i128) << (b as i128)) - 1)
+        if c.ct_signed(t) && m >= ((1 as i128) << ((b - 1) as i128)) { return (m - ((1 as i128) << (b as i128))) as i64 }
+        return m as i64
+    }
+    // the text that "$(v)" makes
+    func ct_text(v: CV, pos: u32) -> Text {
+        return match v.kind {
+            CT_INT then if v.t == c.t_char then utf8_of(v.i as u32) else if c.ct_signed(v.t) then "$(v.i)" else "$(v.i as u64)"
+            CT_BOOL then if v.i != 0 then "true" else "false"
+            CT_STR then v.s
+            CT_FLOAT then fixed6(v.f)
+            default then { c.ct_cannot(pos, "$(ct_kind_name(v.kind)) cannot be written as text at compile time"); "" }
+        }
+    }
+
+    // ---- local variables
+    func ct_local(name: Text) -> ?usize {
+        mut k := c.ctr.used
+        for k > c.ctr.frame { k -= 1; if c.ctr.locals.as_slice()[k].name == name { return k } }
+        return none
+    }
+    func ct_declare(name: Text, v: CV, t: usize, is_mut: bool) {
+        l := CtLocal { name: name, v: v, t: t, is_mut: is_mut }
+        if c.ctr.used < c.ctr.locals.len() { c.ctr.locals.as_slice()[c.ctr.used] = l } else { c.ctr.locals.push_back(l) }
+        c.ctr.used += 1
+    }
+    func ct_type(te: usize, pos: u32) -> usize {
+        t := c.resolve_type(te, &c.ctr.sub, c.cur_module, c.cur_file) else { c.ct_cannot(pos, "this type is not known at compile time"); 0 }
+        return t
+    }
+    // a question about a type (__KIND(T), sizeof(T), ...) inside a generic function that runs: with its type parameters
+    func ct_ceval(i: usize) -> ?Const, !!Diag {
+        if c.ctr.depth == 0 || c.ctr.sub.names.len() == 0 { r := c.ceval(i, c.cur_file) else { return !!Error(err) }; return r }
+        old := c.fns.at(c.cur).subst.clone()
+        mut both := old.clone()
+        for k, n in c.ctr.sub.names { both.set(n, c.ctr.sub.tys.as_slice()[k]) }
+        *mut c.fns.at(c.cur).subst = both
+        r := c.ceval(i, c.cur_file) else { *mut c.fns.at(c.cur).subst = old; return !!Error(err) }
+        *mut c.fns.at(c.cur).subst = old
+        return r
+    }
+
+    // ---- expressions
+    func ct_ex(i: usize) -> CV {
+        v := c.ct_ref(i)
+        return if c.ct_busy() then ct_void() else c.ct_copy(v, c.ast.ex(i).pos)
+    }
+    // the value itself, not a copy (for places: arrays and structs are shared with the variable)
+    func ct_ref(i: usize) -> CV {
+        if c.ct_busy() || i == 0 { return ct_void() }
+        e := c.ast.ex(i)
+        pos := e.pos
+        if !c.ct_step(pos) { return ct_void() }
+        match e.kind {
+            .int then return ct_int(e.iv as i64, if e.iv > 9223372036854775807 then c.int_ty(64, false) else 0)
+            .char then return ct_int(e.iv as i64, c.t_char)
+            .float then {
+                if e.bv { bits := e.iv; mut f: f64 = 0.0; unsafe { f = *(&bits as ptr[f64]) }; return CV { kind: CT_FLOAT, t: 0, f: f, .. } }
+                return CV { kind: CT_FLOAT, t: 0, f: parse_f64(e.s), .. }
+            }
+            .boolean then return ct_bool(e.bv)
+            .text then return CV { kind: CT_STR, t: c.t_str, s: e.s, .. }
+            .interp then return c.ct_e_interp(i)
+            .ident then return c.ct_name(i)
+            .unary then return c.ct_e_unary(i)
+            .binary then return c.ct_e_binary(i)
+            .call then return c.ct_call_expr(i)
+            .field then return c.ct_e_field(i)
+            .index then return c.ct_e_index(i)
+            .cast then return c.ct_e_cast(i)
+            .if_else then return c.ct_e_if_else(i)
+            .block then {
+                b := e.block
+                return c.ct_block(b, true)
+            }
+            .match_on then return c.ct_match(i)
+            .array_lit then return c.ct_e_array_lit(i)
+            .struct_lit then return c.ct_struct_lit(i)
+            .size_of then return c.ct_e_size_of(i)
+            .deref then { a := e.a; return c.ct_ref(a) }                 // *x, *mut x: the value itself
+            .addr_of then { if e.is_mut { return c.ct_cannot(pos, "`&mut` at compile time") }; a := e.a; return c.ct_ref(a) }      // &x: x itself, to read
+            .else_handler then return c.ct_e_else_handler(i)
+            .nothing then return c.ct_cannot(pos, "optional values (`none`) at compile time")
+            default then return c.ct_cannot(pos, "this kind of expression")
+        }
+        return ct_void()
+    }
+    func ct_e_interp(i: usize) -> CV {
+        e := c.ast.ex(i)
+
+        parts := e.args.clone()
+        mut out: Text = ""
+        for p in parts {
+            x := c.named_part(p)
+            if c.ast.ex(x).kind == ExprKind::text { out = "$(out)$(c.ast.ex(x).s)"; continue }
+            v := c.ct_ex(x)
+            if c.ct_busy() { return ct_void() }
+            out = "$(out)$(c.ct_text(v, c.ast.ex(x).pos))"
+        }
+        return CV { kind: CT_STR, t: c.t_str, s: out, .. }
+        return ct_void()
+    }
+    func ct_e_unary(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        op := e.s
+        a := e.a
+        if op == "!!" {                                     // !!T { .__data: x }, !!Error(x) (an error constructor), !!x
+            inner := c.ast.ex(a)
+            if inner.kind == ExprKind::struct_lit && inner.ct_for == 0 && inner.names.len() == 1 && inner.names.as_slice()[0] == "__data" {
+                x := inner.args.as_slice()[0]
+                payload := c.ct_ex(x)
+                if c.ct_busy() { return ct_void() }
+                at := c.ct_alloc(1, pos)
+                c.ct_put(at, payload)
+                return CV { kind: CT_ERR, i: 1, obj: at, .. }
+            }
+            if c.err_ctor_of(a) != 0 {
+                old := c.ctr.in_else
+                c.ctr.in_else = true                        // it is meant to give an error
+                r := c.ct_ex(a)
+                c.ctr.in_else = old
+                return r
+            }
+            payload := c.ct_ex(a)
+            if c.ct_busy() { return ct_void() }
+            at := c.ct_alloc(1, pos)
+            c.ct_put(at, payload)
+            return CV { kind: CT_ERR, i: 1, obj: at, .. }
+        }
+        v := c.ct_ex(a)
+        if c.ct_busy() { return ct_void() }
+        if op == "!" { if v.kind != CT_BOOL { return c.ct_cannot(pos, "'!' of $(ct_kind_name(v.kind))") }; return ct_bool(v.i == 0) }
+        if v.kind == CT_FLOAT && op == "-" { mut r := v; r.f = -v.f; return r }
+        if v.kind != CT_INT { return c.ct_cannot(pos, "'$(op)' of $(ct_kind_name(v.kind))") }
+        if op == "-" {
+            if v.t != 0 && !c.ct_signed(v.t) { return c.ct_cannot(pos, "'-' of an unsigned integer") }
+            x := 0 - c.ct_wide(v)
+            if x < c.ct_lo(v.t) || x > c.ct_hi(v.t) { return c.ct_error(pos, "integer overflow in '-' (at compile time)") }
+            return ct_int(x as i64, v.t)
+        }
+        if op == "~" { return ct_int(c.ct_wrap(~c.ct_wide(v), v.t), v.t) }
+        return c.ct_cannot(pos, "the operator '$(op)'")
+        return ct_void()
+    }
+    func ct_e_binary(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        op := e.s
+        a := e.a
+        b := e.b
+        if (op == "==" || op == "!=") && c.ct_maybe_type(a) && c.ct_maybe_type(b) {          // T == u8, with the running function's T
+            k := c.ct_ceval(i) else { c.raise(err); return ct_void() }
+            if k { return c.ct_from_const(k) }
+        }
+        x := c.ct_ex(a)
+        if c.ct_busy() { return ct_void() }
+        if op == "&&" || op == "||" {
+            if x.kind != CT_BOOL { return c.ct_cannot(pos, "'$(op)' of $(ct_kind_name(x.kind))") }
+            if (op == "&&") == (x.i == 0) { return x }
+            y := c.ct_ex(b)
+            if y.kind != CT_BOOL && !c.ct_busy() { return c.ct_cannot(pos, "'$(op)' of $(ct_kind_name(y.kind))") }
+            return y
+        }
+        y := c.ct_ex(b)
+        if c.ct_busy() { return ct_void() }
+        return c.ct_binary(op, x, y, pos)
+        return ct_void()
+    }
+    func ct_e_field(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        if e.field_name != 0 { return c.ct_cannot(pos, "a field named at compile time, `x.( ... )`") }
+        name := e.s
+        a := e.a
+        if c.ast.ex(a).kind == ExprKind::ident && c.ast.ex(a).path.len() >= 1 && c.ct_local(c.ast.ex(a).s) == none {
+            k := c.ct_ceval(i) else { c.raise(err); return ct_void() }          // Enum::member, x.__name
+            v := k else { return c.ct_cannot(pos, "'$(name)' is not known at compile time") }
+            return c.ct_from_const(v)
+        }
+        b := c.ct_ref(a)
+        if c.ct_busy() { return ct_void() }
+        if b.kind == CT_STR && (name == "len" || name == "length") {
+            n := if b.t == c.t_str16 || (b.t == c.t_str && c.tg.wide_text()) then utf16_units(b.s) else b.s.len
+            return ct_int(n as i64, c.t_usize)
+        }
+        if b.kind != CT_STRUCT { return c.ct_cannot(pos, "'.$(name)' of $(ct_kind_name(b.kind))") }
+        at := c.field_index(b.t, name)
+        k := at else { return c.ct_cannot(pos, "'$(c.show(b.t))' has no field '$(name)'") }
+        return c.ct_get(b.obj + k)
+        return ct_void()
+    }
+    func ct_e_index(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        a := e.a
+        ix := e.b
+        ae := c.ast.ex(a)
+        if ae.kind == ExprKind::field && ae.s == "data" && ae.field_name == 0 {          // s.data[i]: a code unit of a str
+            sv := c.ct_ref(ae.a)
+            if c.ct_busy() { return ct_void() }
+            if sv.kind == CT_STR {
+                k := c.ct_ex(ix)
+                if c.ct_busy() { return ct_void() }
+                if k.kind != CT_INT { return c.ct_cannot(pos, "an index that is $(ct_kind_name(k.kind))") }
+                wide := sv.t == c.t_str16 || (sv.t == c.t_str && c.tg.wide_text())
+                n := c.ct_wide(k)
+                len := if wide then utf16_units(sv.s) else sv.s.len
+                if n < 0 || n >= len as i128 { return c.ct_error(pos, "index $(n as i64) is out of bounds (the length is $(len)) (at compile time)") }
+                if !wide { return ct_int(sv.s.data[n as usize] as i64, c.t_u8) }
+                return ct_int(utf16_unit_at(sv.s, n as usize) as i64, c.t_u16)
+            }
+        }
+        b := c.ct_ref(a)
+        if c.ct_busy() { return ct_void() }
+        k := c.ct_ex(ix)
+        if c.ct_busy() { return ct_void() }
+        if b.kind != CT_ARRAY { return c.ct_cannot(pos, "indexing $(ct_kind_name(b.kind))") }
+        if k.kind != CT_INT { return c.ct_cannot(pos, "an index that is $(ct_kind_name(k.kind))") }
+        n := c.ct_wide(k)
+        if n < 0 || n >= b.i as i128 { return c.ct_error(pos, "index $(n as i64) is out of bounds (the length is $(b.i)) (at compile time)") }
+        return c.ct_get(b.obj + n as usize)
+        return ct_void()
+    }
+    func ct_e_cast(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        a := e.a
+        ty := e.ty
+        v := c.ct_ex(a)
+        if c.ct_busy() { return ct_void() }
+        t := c.ct_type(ty, pos)
+        if c.ct_busy() { return ct_void() }
+        return c.ct_cast(v, t, pos)
+        return ct_void()
+    }
+    func ct_e_if_else(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        a := e.a
+        yes := e.b
+        no := e.c
+        cond := c.ct_ex(a)
+        if c.ct_busy() { return ct_void() }
+        if cond.kind != CT_BOOL { return c.ct_cannot(pos, "a condition that is $(ct_kind_name(cond.kind))") }
+        return c.ct_ref(if cond.i != 0 then yes else no)
+        return ct_void()
+    }
+    func ct_e_array_lit(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        xs := e.args.clone()
+        n := xs.len()
+        at := c.ct_alloc(n, pos)
+        for k, x in xs {
+            v := c.ct_ex(x)
+            if c.ct_busy() { return ct_void() }
+            c.ct_put(at + k, v)
+        }
+        return CV { kind: CT_ARRAY, t: 0, i: n as i64, obj: at, .. }
+        return ct_void()
+    }
+    func ct_e_size_of(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        k := c.ct_ceval(i) else { c.raise(err); return ct_void() }
+        v := k else { return c.ct_cannot(pos, "this is not known at compile time") }
+        return c.ct_from_const(v)
+        return ct_void()
+    }
+    func ct_e_else_handler(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+
+        a := e.a
+        h := e.b
+        bind := e.s
+        old := c.ctr.in_else
+        c.ctr.in_else = true
+        v := c.ct_ex(a)
+        c.ctr.in_else = old
+        if c.ct_busy() { return ct_void() }
+        if v.kind != CT_ERR { return v }
+        payload := c.ct_get(v.obj)
+        mark := c.ctr.used
+        c.ct_declare(bind, payload, payload.t, false)
+        r := c.ct_ref(h)
+        rc := if c.ct_busy() then ct_void() else c.ct_copy(r, pos)
+        c.ctr.used = mark
+        return rc
+        return ct_void()
+    }
+
+    func ct_from_const(v: Const) -> CV {
+        return match v {
+            Const::Int(n) then ct_int(n, 0)
+            Const::Float(f) then CV { kind: CT_FLOAT, t: 0, f: f, .. }
+            Const::Bool(b) then ct_bool(b)
+            Const::Str(s) then CV { kind: CT_STR, t: c.t_str, s: s, .. }
+        }
+    }
+    // a variable, or else a constant of the program
+    func ct_name(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+        name := e.s
+        if e.path.len() <= 1 {
+            at := c.ct_local(name)
+            if at { return c.ctr.locals.as_slice()[at].v }
+        }
+        k := c.find(&c.consts, name, c.cur_module, c.cur_file) else { c.raise(err); 0 }
+        if k != 0 && c.is_const_array(k) { return c.ct_table(k, pos) }
+        if k != 0 && c.ast.consts.at(k).is_var { return c.ct_cannot(pos, "the global variable '$(name)' (a `mut` global is the running program's)") }
+        found := c.ct_ceval(i) else { c.raise(err); return ct_void() }
+        v := found else { return c.ct_cannot(pos, "'$(name)' is not known at compile time") }
+        mut r := c.ct_from_const(v)
+        if k != 0 && c.ast.consts.at(k).ty != 0 && r.kind != CT_STR {
+            d := c.ast.consts.at(k)
+            t := c.plain(d.ty, d.module_name, d.file)
+            if t != 0 { r = c.ct_conv(r, t, pos) }
+        }
+        return r
+    }
+    // the array constant `id`, in the heap (once for each compile-time run)
+    func ct_table(id: usize, pos: u32) -> CV {
+        known := c.ctr.tables.get(id)
+        if known { return *known }
+        d := c.ast.consts.at(id)
+        t := if d.ty != 0 then c.plain(d.ty, d.module_name, d.file) else 0
+        xs := c.ast.ex(d.value).args.clone()
+        file := d.file
+        n := xs.len()
+        at := c.ct_alloc(n, pos)
+        el := if t != 0 then c.y(t).elem else 0
+        for k, x in xs {
+            cv := c.ceval(x, file) else { c.raise(err); return ct_void() }
+            v := cv else { return c.ct_cannot(pos, "an element of the array is not known at compile time") }
+            mut z := c.ct_from_const(v)
+            if el != 0 { z = c.ct_conv(z, el, pos) }
+            c.ct_put(at + k, z)
+        }
+        r := CV { kind: CT_ARRAY, t: t, i: n as i64, obj: at, .. }
+        c.ctr.tables.insert(id, r)
+        return r
+    }
+    func ct_binary(op: Text, x: CV, y: CV, pos: u32) -> CV {
+        cmp := is_comparison(op)
+        if x.kind == CT_STR && y.kind == CT_STR {
+            if op == "==" { return ct_bool(x.s == y.s) }
+            if op == "!=" { return ct_bool(x.s != y.s) }
+            if op == "+" { return CV { kind: CT_STR, t: x.t, s: "$(x.s)$(y.s)", .. } }
+            return c.ct_cannot(pos, "'$(op)' of two str")
+        }
+        if x.kind == CT_BOOL && y.kind == CT_BOOL {
+            if op == "==" { return ct_bool(x.i == y.i) }
+            if op == "!=" { return ct_bool(x.i != y.i) }
+            return c.ct_cannot(pos, "'$(op)' of two bool")
+        }
+        if x.kind == CT_FLOAT && y.kind == CT_FLOAT {
+            if x.t != 0 && y.t != 0 && x.t != y.t { return c.ct_cannot(pos, "'$(op)' of a '$(c.show(x.t))' and a '$(c.show(y.t))'") }
+            t := if x.t != 0 then x.t else y.t
+            a := x.f
+            b := y.f
+            if cmp { return ct_bool(if op == "==" then a == b else if op == "!=" then a != b else if op == "<" then a < b else if op == ">" then a > b else if op == "<=" then a <= b else a >= b) }
+            mut r: f64 = 0.0
+            if op == "+" { r = a + b } else if op == "-" { r = a - b } else if op == "*" { r = a * b } else if op == "/" { r = a / b }
+            else { return c.ct_cannot(pos, "'$(op)' of two floats") }
+            if t != 0 && c.y(t).bits == 32 { r = (r as f32) as f64 }
+            return CV { kind: CT_FLOAT, t: t, f: r, .. }
+        }
+        if x.kind != CT_INT || y.kind != CT_INT { return c.ct_cannot(pos, "'$(op)' of $(ct_kind_name(x.kind)) and $(ct_kind_name(y.kind))") }
+        shift := op == "<<" || op == ">>"
+        if !shift && x.t != 0 && y.t != 0 && x.t != y.t { return c.ct_cannot(pos, "'$(op)' of a '$(c.show(x.t))' and a '$(c.show(y.t))'") }
+        t := if shift || x.t != 0 then x.t else y.t
+        a := c.ct_wide(x)
+        b := c.ct_wide(y)
+        if cmp { return ct_bool(if op == "==" then a == b else if op == "!=" then a != b else if op == "<" then a < b else if op == ">" then a > b else if op == "<=" then a <= b else a >= b) }
+        wrapping := op.ends_with("%") && op.len == 2
+        base: Text = if wrapping then cut(op, 0, 1) else op
+        mut r: i128 = 0
+        if base == "+" { r = a + b }
+        else if base == "-" { r = a - b }
+        else if base == "*" { r = a *% b }               // both fit into 64 bits: the product fits into 128
+        else if base == "/" || base == "%" {
+            if b == 0 { return c.ct_error(pos, "division by zero (at compile time)") }
+            r = if base == "/" then a / b else a % b
+        }
+        else if base == "&" { r = a & b }
+        else if base == "|" { r = a | b }
+        else if base == "^" { r = a ^ b }
+        else if shift {
+            if b < 0 || b >= c.ct_bits(t) as i128 { return c.ct_error(pos, "shift amount is not smaller than the bit width (at compile time)") }
+            r = if op == "<<" then a << b else a >> b
+            return ct_int(c.ct_wrap(r, t), t)
+        }
+        else { return c.ct_cannot(pos, "the operator '$(op)'") }
+        if wrapping { return ct_int(c.ct_wrap(r, t), t) }
+        if (base == "&" || base == "|" || base == "^") { return ct_int(c.ct_wrap(r, t), t) }
+        if r < c.ct_lo(t) || r > c.ct_hi(t) { return c.ct_error(pos, "integer overflow in '$(op)' (at compile time)") }
+        return ct_int(r as i64, t)
+    }
+    // `v as t`, as at run time
+    func ct_cast(v: CV, t: usize, pos: u32) -> CV {
+        y := c.y(t)
+        if y.kind == Kind::int {
+            if v.kind == CT_INT { return ct_int(c.ct_wrap(c.ct_wide(v), t), t) }
+            if v.kind == CT_FLOAT { n := v.f as i64; return ct_int(c.ct_wrap(n as i128, t), t) }
+            if v.kind == CT_BOOL { return ct_int(v.i, t) }
+        }
+        if y.kind == Kind::float {
+            mut f: f64 = 0.0
+            if v.kind == CT_FLOAT { f = v.f }
+            else if v.kind == CT_INT { f = if c.ct_signed(v.t) then v.i as f64 else (v.i as u64) as f64 }
+            else { return c.ct_cannot(pos, "$(ct_kind_name(v.kind)) as '$(c.show(t))'") }
+            return CV { kind: CT_FLOAT, t: t, f: if y.bits == 32 then (f as f32) as f64 else f, .. }
+        }
+        if y.kind == Kind::boolean && v.kind == CT_BOOL { return v }
+        if y.kind == Kind::text && v.kind == CT_STR { mut r := v; r.t = t; return r }
+        return c.ct_cannot(pos, "$(ct_kind_name(v.kind)) as '$(c.show(t))'")
+    }
+    func ct_struct_lit(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+        if e.ty == 0 || e.ct_for != 0 { return c.ct_cannot(pos, "this struct literal") }
+        ty := e.ty
+        names := e.names.clone()
+        args := e.args.clone()
+        rest := e.rest_zero
+        t := c.ct_type(ty, pos)
+        if c.ct_busy() { return ct_void() }
+        if c.k(t) != Kind::record { return c.ct_cannot(pos, "a literal of '$(c.show(t))'") }
+        v := c.ct_zero(t, pos)
+        if c.ct_busy() { return ct_void() }
+        for k, n in names {
+            at := c.field_index(t, n)
+            fi := at else { return c.ct_cannot(pos, "'$(c.show(t))' has no field '$(n)'") }
+            x := c.ct_ex(args.as_slice()[k])
+            if c.ct_busy() { return ct_void() }
+            z := c.ct_conv(x, c.si(t).fields.as_slice()[fi].ty, pos)
+            c.ct_put(v.obj + fi, z)
+        }
+        if !rest && names.len() != c.si(t).fields.len() { return c.ct_cannot(pos, "a struct literal without all fields") }
+        return v
+    }
+    func ct_match(i: usize) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+        on := e.a
+        mut arms: Vector[Arm]
+        for m in e.arms { arms.push_back(Arm { pats: m.pats.clone(), is_default: m.is_default, guard: m.guard, body: m.body, block: m.block, pos: m.pos }) }
+        v := c.ct_ex(on)
+        if c.ct_busy() { return ct_void() }
+        for m in arms {
+            mut hit := m.is_default
+            for p in m.pats {
+                if hit { break }
+                pe := c.ast.ex(p)
+                if pe.kind == ExprKind::range {
+                    lo := pe.a
+                    hi := pe.b
+                    incl := pe.s == "..="
+                    a := c.ct_ex(lo)
+                    b := c.ct_ex(hi)
+                    if c.ct_busy() { return ct_void() }
+                    if v.kind != CT_INT || a.kind != CT_INT || b.kind != CT_INT { return c.ct_cannot(pos, "a range pattern of $(ct_kind_name(v.kind))") }
+                    x := c.ct_wide(v)
+                    hit = x >= c.ct_wide(a) && (if incl then x <= c.ct_wide(b) else x < c.ct_wide(b))
+                    continue
+                }
+                w := c.ct_ex(p)
+                if c.ct_busy() { return ct_void() }
+                same := c.ct_binary("==", v, w, c.ast.ex(p).pos)
+                if c.ct_busy() { return ct_void() }
+                hit = same.i != 0
+            }
+            if hit && m.guard != 0 {
+                g := c.ct_ex(m.guard)
+                if c.ct_busy() { return ct_void() }
+                hit = g.kind == CT_BOOL && g.i != 0
+            }
+            if !hit { continue }
+            if m.body != 0 { return c.ct_ref(m.body) }
+            return c.ct_block(m.block, true)
+        }
+        return c.ct_cannot(pos, "a match that no arm takes")
+    }
+
+    // ---- calls
+    // the function that a call calls (and its receiver), or else what the call already gives (an error, a copy)
+    func ct_callee(i: usize) -> CtCallee {
+        e := c.ast.ex(i)
+        pos := e.pos
+        callee := e.a
+        args := e.args.clone()
+        x := c.ast.ex(callee)
+        mut id: usize = 0
+        mut has_recv := false
+        mut recv := ct_void()
+        mut recv_e: usize = 0
+        mut recv_t: usize = 0
+        if x.kind == ExprKind::field && x.field_name == 0 && x.a != 0 {
+            mname := x.s
+            base := x.a
+            st := c.ct_named_type(base)
+            if st != 0 {                                            // Type.f()
+                mut ms := Subst { .. }
+                id = c.method(st, mname, true, &ms)
+                if id == 0 { return CtCallee { done: true, early: c.ct_cannot(pos, "'$(c.show(st))' has no static function '$(mname)'"), .. } }
+            } else {
+                recv = c.ct_ref(base)
+                if c.ct_busy() { return CtCallee { done: true, early: ct_void(), .. } }
+                t := c.ct_value_type(recv)
+                if t == 0 { return CtCallee { done: true, early: c.ct_cannot(pos, "a method of $(ct_kind_name(recv.kind))"), .. } }
+                mut ms := Subst { .. }
+                id = c.method(t, mname, false, &ms)
+                if id == 0 { return CtCallee { done: true, early: c.ct_cannot(pos, "'$(c.show(t))' has no method '$(mname)' that can run at compile time"), .. } }
+                if c.of_every_type(id) {                            // std/core/auto
+                    if mname == "clone" && args.len() == 0 { return CtCallee { done: true, early: c.ct_copy(recv, pos), .. } }
+                    if mname == "as_str" && args.len() == 0 && recv.kind != CT_STRUCT && recv.kind != CT_ARRAY { return CtCallee { done: true, early: CV { kind: CT_STR, t: c.t_str, s: c.ct_text(recv, pos), .. }, .. } }
+                    return CtCallee { done: true, early: c.ct_cannot(pos, "'$(mname)()' of every type cannot run at compile time yet"), .. }
+                }
+                has_recv = true
+                recv_e = base
+                recv_t = t
+            }
+        } else if x.kind == ExprKind::ident {
+            path: Text = if x.path.len() > 1 then join_path(&x.path) else x.s
+            id = c.lookup_func(path)
+            if id == 0 && x.path.len() >= 2 {                       // Type::f()
+                st := c.ct_type_named(all_but_last(path), pos)
+                if st != 0 { mut ms := Subst { .. }; id = c.method(st, last_name(path), true, &ms) }
+            }
+            if id == 0 { return CtCallee { done: true, early: c.ct_cannot(pos, "'$(path)' is no function that can run at compile time"), .. } }
+        } else if x.kind == ExprKind::index {                          // f[u8](...)
+            id = c.indexed_func(callee)
+            if id == 0 { return CtCallee { done: true, early: c.ct_cannot(pos, "this kind of call"), .. } }
+        } else if x.kind == ExprKind::type_value && x.ty != 0 && c.ast.ty(x.ty).kind == TypeKind::named {     // Error[u8](...)
+            id = c.lookup_func(c.ast.ty(x.ty).name)
+            if id == 0 { return CtCallee { done: true, early: c.ct_cannot(pos, "this kind of call"), .. } }
+        } else {
+            return CtCallee { done: true, early: c.ct_cannot(pos, "this kind of call"), .. }
+        }
+        return CtCallee { id: id, has_recv: has_recv, recv: recv, recv_e: recv_e, recv_t: recv_t, .. }
+    }
+    func ct_call_expr(i: usize) -> CV {
+        handled := c.ctr.in_else
+        c.ctr.in_else = false
+        h := c.ct_callee(i)
+        if h.done { return h.early }
+        return c.ct_invoke(i, &h, handled)
+    }
+    func ct_invoke(i: usize, h: &CtCallee, handled: bool) -> CV {
+        e := c.ast.ex(i)
+        pos := e.pos
+        callee := e.a
+        args := e.args.clone()
+        names := e.names.clone()
+        x := c.ast.ex(callee)
+        id := h.id
+        has_recv := h.has_recv
+        recv := h.recv
+        recv_e := h.recv_e
+        recv_t := h.recv_t
+        f := c.ast.fun(id)
+        if !has_recv && f.name == "panic" && (f.module_name == "core::io" || f.module_name.starts_with("core")) {
+            m := if args.len() > 0 then c.ct_ex(args.as_slice()[0]) else CV { kind: CT_STR, s: "panic", .. }
+            if c.ct_busy() { return ct_void() }
+            return c.ct_error(pos, "panic at compile time: $(c.ct_text(m, pos))")
+        }
+        name := f.name
+        hidden := c.hidden_reason(f.name, f.is_pub, f.module_name, f.file, c.cur_module, c.cur_file, !has_recv)
+        if hidden.len > 0 { return c.ct_error(pos, "function '$(name)' is $(hidden)") }
+        if f.module_name == "core::io" && (name.starts_with("print") || name.starts_with("eprint")) { return c.ct_cannot(pos, "'$(name)' cannot run at compile time: printing needs the running program") }
+        why: Text = if f.is_extern then "it is a function of another library" else if f.raw_lang.len > 0 || f.is_llvm_abi then "it is written in LLVM"
+            else if f.body == 0 then "it has no body"
+            else if f.is_format then "it prints" else ""
+        if why.len > 0 { return c.ct_cannot(pos, "'$(name)' cannot run at compile time: $(why)") }
+        params := f.params.clone()
+        ret := f.ret
+        body := f.body
+        module := f.module_name
+        file := f.file
+        // the arguments, in the caller
+        mut vals: Vector[CV]
+        mut given: Vector[bool]
+        for p in params { vals.push_back(ct_void()); given.push_back(false) }
+        for k, a in args {
+            n: Text = if k < names.len() then names.as_slice()[k] else ""
+            mut at := k
+            if n.len > 0 { at = params.len(); for j, p in params { if p.name == n { at = j } } }
+            if at >= params.len() { return c.ct_cannot(pos, "the arguments of '$(name)'") }
+            if params.as_slice()[at].variadic { return c.ct_cannot(pos, "'$(name)' has variadic parameters") }
+            v := c.ct_ex(a)
+            if c.ct_busy() { return ct_void() }
+            vals.as_slice()[at] = v
+            given.as_slice()[at] = true
+        }
+        if c.ctr.depth >= 1000 { return c.ct_error(pos, "the functions that run at compile time call each other more than 1000 deep") }
+        used := c.ctr.stack_base -% ct_stack_here()
+        if used > CT_STACK && used < 0x40000000 {              // before the compiler itself runs out of stack (and crashes)
+            return c.ct_error(pos, "the functions that run at compile time call each other too deep ($(c.ctr.depth) calls): the compiler's stack is nearly full")
+        }
+        // in the function
+        old_frame := c.ctr.frame
+        old_module := c.cur_module
+        old_file := c.cur_file
+        c.cur_module = module
+        c.cur_file = file
+        c.see_as(module, file)
+        c.ctr.depth += 1
+        // the type parameters: given (f[u8](...)), from the arguments (a parameter `x: T`), or their default
+        mut gs := Subst { .. }
+        if has_recv && c.has_binders(f.recv_type) {               // Box[type T]: T from the value
+            ok := c.match_receiver(f.recv_type, recv_t, &gs, f.module_name, f.file, 0) else { c.raise(err); false }
+            if !ok { return c.ct_back(old_frame, old_module, old_file, c.ct_cannot(pos, "the method '$(name)' of '$(c.show(recv_t))'")) }
+        }
+        if f.generics.len() > 0 {
+            if x.kind == ExprKind::index || x.kind == ExprKind::type_value {
+                mut tps: Vector[Text]
+                for g in f.generics { if !g.is_const && !g.variadic { tps.push_back(g.name) } }
+                if x.kind == ExprKind::index { c.type_args(callee, id, &tps, &gs) }
+                else { te := c.ast.ty(x.ty); for k, a in te.args { if k < tps.len() { gs.set(tps.as_slice()[k], c.rt(a)) } } }
+            }
+            for k, p in params {
+                te := c.ast.ty(p.ty)
+                if te.kind != TypeKind::named || te.args.len() != 0 { continue }
+                for g in f.generics { if g.name == te.name && !g.is_const && gs.get(g.name) == 0 { gs.set(g.name, c.ct_value_type(vals.as_slice()[k])) } }
+            }
+            for g in f.generics {
+                if g.is_const || g.variadic { return c.ct_back(old_frame, old_module, old_file, c.ct_cannot(pos, "'$(name)' has a const or variadic parameter: it cannot run at compile time yet")) }
+                if gs.get(g.name) != 0 { continue }
+                if g.default_type != 0 && c.ast.ty(g.default_type).name != "default" { gs.set(g.name, c.ct_type(g.default_type, pos)); continue }
+                return c.ct_back(old_frame, old_module, old_file, c.ct_cannot(pos, "the type '$(g.name)' of '$(name)' cannot be told from the arguments: give it, $(name)[...](...)"))
+            }
+        }
+        old_sub := c.ctr.sub.clone()
+        c.ctr.sub = gs.clone()
+        mut key: Text = "$(id)("
+        for k, n in gs.names { key = "$(key)$(n)=$(gs.tys.as_slice()[k]);" }
+        mut cached := !(has_recv && (f.recv_ref || recv.kind == CT_STRUCT || recv.kind == CT_ARRAY))
+        if has_recv { key = "$(key)$(recv.kind):$(recv.i):$(recv.f):$(recv.s.len):$(recv.s)|" }
+        mut types: Vector[usize]
+        for k, p in params {
+            t := c.ct_type(p.ty, pos)
+            types.push_back(t)
+            if !given.as_slice()[k] {
+                if p.default_value == 0 { return c.ct_back_sub(&old_sub, old_frame, old_module, old_file, c.ct_cannot(pos, "'$(name)' needs the argument '$(p.name)'")) }
+                d := c.ct_ex(p.default_value)
+                vals.as_slice()[k] = d
+            }
+            v := c.ct_conv(vals.as_slice()[k], t, pos)
+            vals.as_slice()[k] = v
+            if v.kind == CT_ARRAY || v.kind == CT_STRUCT { cached = false } else { key = "$(key)$(v.kind):$(v.i):$(v.f):$(v.s.len):$(v.s)," }
+        }
+        if c.ct_busy() { return c.ct_back_sub(&old_sub, old_frame, old_module, old_file, ct_void()) }
+        rt := if ret == 0 then 0 else c.ct_type(ret, pos)
+        if cached { known := c.ctr.memo.get(key); if known { return c.ct_back_sub(&old_sub, old_frame, old_module, old_file, *known) } }
+        c.ctr.frame = c.ctr.used
+        through := has_recv && f.recv_ref                           // for *mut x: changes reach the caller's value
+        if has_recv {
+            rt0 := c.ct_type(f.recv_type, pos)
+            rv := c.ct_conv(if through then recv else c.ct_copy(recv, pos), rt0, pos)
+            c.ct_declare(f.recv_name, rv, rt0, f.recv_mut || f.recv_ref)
+        }
+        for k, p in params { c.ct_declare(p.name, vals.as_slice()[k], types.as_slice()[k], p.is_mut) }
+        c.ct_block(body, false)
+        mut r := ct_void()
+        if c.ctr.jump == 3 { c.ctr.jump = 0; r = c.ctr.ret }
+        if c.ctr.stop == 0 && r.kind != CT_ERR && rt != 0 && rt != c.t_void {
+            if r.kind == CT_VOID { r = c.ct_cannot(pos, "'$(name)' ends without returning a value") }
+            else { r = c.ct_conv(r, rt, pos) }
+        }
+        changed := if through && c.ctr.stop == 0 then c.ctr.locals.as_slice()[c.ctr.frame].v else ct_void()
+        c.ctr.used = c.ctr.frame
+        if cached && c.ctr.stop == 0 && r.kind != CT_ARRAY && r.kind != CT_STRUCT && r.kind != CT_ERR { c.ctr.memo.insert(key, r) }
+        back := c.ct_back_sub(&old_sub, old_frame, old_module, old_file, r)
+        if through && c.ctr.stop == 0 && changed.kind != CT_STRUCT && changed.kind != CT_ARRAY { c.ct_set(recv_e, changed, pos) }          // a number: written back
+        if back.kind == CT_ERR && !handled && c.ctr.stop == 0 {
+            return c.ct_error(pos, "'$(name)' gave an error at compile time: $(c.ct_text(c.ct_get(back.obj), pos))")
+        }
+        return back
+    }
+    // a name or type that may be a type (not a variable of the running function)
+    func ct_maybe_type(i: usize) -> bool {
+        x := c.ast.ex(i)
+        if x.kind == ExprKind::type_value { return true }
+        return x.kind == ExprKind::ident && x.path.len() <= 1 && c.ct_local(x.s) == none
+    }
+    // `Point` in `Point.origin()`: a type, not a value
+    func ct_named_type(base: usize) -> usize {
+        b := c.ast.ex(base)
+        if b.kind != ExprKind::ident || c.ct_local(b.s) { return 0 }
+        if !(c.enums.has(b.s, c.cur_module, c.cur_file) || c.structs.has(b.s, c.cur_module, c.cur_file) || is_prim(b.s) || c.aliases.has(b.s, c.cur_module, c.cur_file)) { return 0 }
+        te := c.expr_as_type(base)
+        return if te == 0 then 0 else c.ct_type(te, b.pos)
+    }
+    func ct_type_named(name: Text, pos: u32) -> usize {
+        if name.len == 0 { return 0 }
+        if !(c.enums.has(name, c.cur_module, c.cur_file) || c.structs.has(name, c.cur_module, c.cur_file) || is_prim(name) || c.aliases.has(name, c.cur_module, c.cur_file)) { return 0 }
+        te := c.ast.add_type(TypeExpr { name: name, pos: pos, .. })
+        return c.ct_type(te, pos)
+    }
+    // the type of a value at compile time (a literal: the type it would get)
+    func ct_value_type(v: CV) -> usize {
+        if v.t != 0 { return v.t }
+        return match v.kind {
+            CT_INT then c.t_i32
+            CT_FLOAT then c.t_f64
+            CT_BOOL then c.t_bool
+            CT_STR then c.t_str
+            default then 0
+        }
+    }
+    func ct_back_sub(sub: &Subst, frame: usize, module: Text, file: str, r: CV) -> CV {
+        c.ctr.sub = sub.clone()
+        return c.ct_back(frame, module, file, r)
+    }
+    func ct_back(frame: usize, module: Text, file: str, r: CV) -> CV {
+        c.ctr.depth -= 1
+        c.ctr.frame = frame
+        c.cur_module = module
+        c.cur_file = file
+        c.see_as_before()
+        return r
+    }
+
+    // ---- statements
+    // `value`: the block is an expression, its last statement gives the value
+    func ct_block(b: usize, value: bool) -> CV {
+        if b == 0 { return ct_void() }
+        stmts := c.ast.bl(b).stmts.clone()
+        mark := c.ctr.used
+        mut r := ct_void()
+        for k, s in stmts {
+            if c.ct_busy() { break }
+            if value && k + 1 == stmts.len() && c.ast.st(s).kind == StmtKind::expr { ex := c.ast.st(s).e; r = c.ct_ref(ex); if !c.ct_busy() { r = c.ct_copy(r, c.ast.st(s).pos) }; break }
+            c.ct_st(s)
+        }
+        c.ctr.used = mark
+        return r
+    }
+    func ct_st(i: usize) {
+        if c.ct_busy() || i == 0 { return }
+        s := c.ast.st(i)
+        pos := s.pos
+        if !c.ct_step(pos) { return }
+        match s.kind {
+            .let then c.ct_s_let(i)
+            .assign then c.ct_s_assign(i)
+            .expr then { e := s.e; c.ct_ref(e) }
+            .give_back then c.ct_s_give_back(i)
+            .leave then { c.ctr.jump = 1 }
+            .next then { c.ctr.jump = 2 }
+            .if_else, .const_if then c.ct_s_if_else(i)
+            .while_loop then c.ct_s_while_loop(i)
+            .for_c then c.ct_s_for_c(i)
+            .for_in then c.ct_for_in(i)
+            .block then { b := s.body; c.ct_block(b, false) }
+            .defer then c.ct_cannot(pos, "`defer` at compile time")
+            .const_for then c.ct_cannot(pos, "`const for` inside a function that runs at compile time")
+        }
+    }
+    func ct_s_let(i: usize) {
+        s := c.ast.st(i)
+        pos := s.pos
+
+        name := s.name
+        is_mut := s.is_mut
+        ty := s.ty
+        value := s.e
+        t := if ty != 0 then c.ct_type(ty, pos) else 0
+        mut v := if value != 0 then c.ct_ex(value) else if t != 0 then c.ct_zero(t, pos) else c.ct_cannot(pos, "a variable without a type or value")
+        if c.ct_busy() { return }
+        if t != 0 { v = c.ct_conv(v, t, pos) }
+        else if v.kind == CT_INT && v.t == 0 { v = ct_int(v.i, if v.i >= -2147483648 && v.i <= 2147483647 then c.t_i32 else c.t_i64) }
+        else if v.kind == CT_FLOAT && v.t == 0 { v.t = c.t_f64 }
+        c.ct_declare(name, v, if t != 0 then t else v.t, is_mut)
+    }
+    func ct_s_assign(i: usize) {
+        s := c.ast.st(i)
+        pos := s.pos
+
+        op := s.op
+        target := s.e
+        value := s.e2
+        mut v := c.ct_ex(value)
+        if c.ct_busy() { return }
+        if op != "=" {
+            old := c.ct_ref(target)
+            if c.ct_busy() { return }
+            v = c.ct_binary(cut(op, 0, op.len - 1), old, v, pos)
+            if c.ct_busy() { return }
+        }
+        c.ct_set(target, v, pos)
+    }
+    func ct_s_give_back(i: usize) {
+        s := c.ast.st(i)
+
+        e := s.e
+        v := if e == 0 then ct_void() else c.ct_ex(e)
+        if c.ct_busy() { return }
+        c.ctr.ret = v
+        c.ctr.jump = 3
+    }
+    func ct_s_if_else(i: usize) {
+        s := c.ast.st(i)
+        pos := s.pos
+
+        cond := s.e
+        body := s.body
+        else_body := s.else_body
+        else_if := s.else_if
+        v := c.ct_ex(cond)
+        if c.ct_busy() { return }
+        if v.kind != CT_BOOL { c.ct_cannot(pos, "a condition that is $(ct_kind_name(v.kind))"); return }
+        if v.i != 0 { c.ct_block(body, false) } else if else_if != 0 { c.ct_st(else_if) } else { c.ct_block(else_body, false) }
+    }
+    func ct_s_while_loop(i: usize) {
+        s := c.ast.st(i)
+        pos := s.pos
+
+        cond := s.e
+        body := s.body
+        for !c.ct_busy() {
+            if cond != 0 {
+                v := c.ct_ex(cond)
+                if c.ct_busy() { return }
+                if v.kind != CT_BOOL { c.ct_cannot(pos, "a condition that is $(ct_kind_name(v.kind))"); return }
+                if v.i == 0 { break }
+            }
+            c.ct_block(body, false)
+            if c.ct_end_of_round() { break }
+        }
+    }
+    func ct_s_for_c(i: usize) {
+        s := c.ast.st(i)
+        pos := s.pos
+
+        init := s.init
+        cond := s.e
+        step := s.step
+        body := s.body
+        mark := c.ctr.used
+        c.ct_st(init)
+        for !c.ct_busy() {
+            if cond != 0 {
+                v := c.ct_ex(cond)
+                if c.ct_busy() { break }
+                if v.kind != CT_BOOL { c.ct_cannot(pos, "a condition that is $(ct_kind_name(v.kind))"); break }
+                if v.i == 0 { break }
+            }
+            c.ct_block(body, false)
+            if c.ct_end_of_round() { break }
+            c.ct_st(step)
+        }
+        c.ctr.used = mark
+    }
+
+    // after a loop's body: true when the loop is over (break, return, an error); a continue goes on
+    func ct_end_of_round() -> bool {
+        if c.ctr.jump == 2 { c.ctr.jump = 0 }
+        if c.ctr.jump == 1 { c.ctr.jump = 0; return true }
+        return c.ct_busy()
+    }
+    func ct_for_in(i: usize) {
+        s := c.ast.st(i)
+        pos := s.pos
+        name := s.name
+        name2 := s.name2
+        over := s.e
+        body := s.body
+        x := c.ast.ex(over)
+        mark := c.ctr.used
+        if x.kind == ExprKind::range {
+            lo_e := x.a
+            hi_e := x.b
+            incl := x.s == "..="
+            if hi_e == 0 { c.ct_cannot(pos, "an open-ended range"); return }
+            lo := c.ct_ex(lo_e)
+            hi := c.ct_ex(hi_e)
+            if c.ct_busy() { return }
+            if lo.kind != CT_INT || hi.kind != CT_INT { c.ct_cannot(pos, "a range of $(ct_kind_name(lo.kind))"); return }
+            t := if lo.t != 0 then lo.t else if hi.t != 0 then hi.t else c.t_i32
+            a := c.ct_conv(lo, t, pos)
+            b := c.ct_conv(hi, t, pos)
+            if c.ct_busy() { return }
+            mut k := c.ct_wide(a)
+            end := c.ct_wide(b)
+            for !c.ct_busy() && (if incl then k <= end else k < end) {
+                c.ctr.used = mark
+                c.ct_declare(name, ct_int(k as i64, t), t, false)
+                c.ct_block(body, false)
+                if c.ct_end_of_round() { break }
+                k += 1
+            }
+            c.ctr.used = mark
+            return
+        }
+        v := c.ct_ex(over)
+        if c.ct_busy() { return }
+        if v.kind != CT_ARRAY { c.ct_cannot(pos, "a loop over $(ct_kind_name(v.kind))"); return }
+        el := if v.t != 0 then c.y(v.t).elem else 0
+        for k in 0..v.i as usize {
+            if c.ct_busy() { break }
+            c.ctr.used = mark
+            item := c.ct_copy(c.ct_get(v.obj + k), pos)
+            if name2.len > 0 { c.ct_declare(name, ct_int(k as i64, c.t_usize), c.t_usize, false); c.ct_declare(name2, item, el, false) }
+            else { c.ct_declare(name, item, el, false) }
+            c.ct_block(body, false)
+            if c.ct_end_of_round() { break }
+        }
+        c.ctr.used = mark
+    }
+    // target = v
+    func ct_set(target: usize, v: CV, pos: u32) {
+        e := c.ast.ex(target)
+        kind := e.kind
+        if kind == ExprKind::deref { a := e.a; c.ct_set(a, v, pos); return }                // *mut x = v
+        if kind == ExprKind::ident && e.path.len() <= 1 {
+            name := e.s
+            at := c.ct_local(name)
+            k := at else { c.ct_cannot(pos, "changing '$(name)' (only the function's own variables can change at compile time)"); return }
+            l := c.ctr.locals.as_slice()[k]
+            if !l.is_mut { c.ct_cannot(pos, "'$(name)' is not `mut`"); return }
+            z := c.ct_conv(v, l.t, pos)
+            if c.ct_busy() { return }
+            c.ctr.locals.as_slice()[k].v = z
+            return
+        }
+        if kind == ExprKind::index || kind == ExprKind::field {
+            a := e.a
+            b := e.b
+            name := e.s
+            if !c.ct_root_mut(a) { c.ct_cannot(pos, "changing something that is not `mut`"); return }
+            base := c.ct_ref(a)
+            if c.ct_busy() { return }
+            if kind == ExprKind::index {
+                k := c.ct_ex(b)
+                if c.ct_busy() { return }
+                if base.kind != CT_ARRAY || k.kind != CT_INT { c.ct_cannot(pos, "this assignment"); return }
+                n := c.ct_wide(k)
+                if n < 0 || n >= base.i as i128 { c.ct_error(pos, "index $(n as i64) is out of bounds (the length is $(base.i)) (at compile time)"); return }
+                el := if base.t != 0 then c.y(base.t).elem else 0
+                z := c.ct_conv(v, el, pos)
+                if c.ct_busy() { return }
+                c.ct_put(base.obj + n as usize, z)
+                return
+            }
+            if base.kind != CT_STRUCT { c.ct_cannot(pos, "changing '.$(name)' of $(ct_kind_name(base.kind))"); return }
+            at := c.field_index(base.t, name)
+            fi := at else { c.ct_cannot(pos, "'$(c.show(base.t))' has no field '$(name)'"); return }
+            z := c.ct_conv(v, c.si(base.t).fields.as_slice()[fi].ty, pos)
+            if c.ct_busy() { return }
+            c.ct_put(base.obj + fi, z)
+            return
+        }
+        c.ct_cannot(pos, "this assignment")
+    }
+    func ct_root_mut(i: usize) -> bool {
+        e := c.ast.ex(i)
+        if e.kind == ExprKind::deref { a := e.a; return c.ct_root_mut(a) }
+        if e.kind == ExprKind::index || e.kind == ExprKind::field { a := e.a; return c.ct_root_mut(a) }
+        if e.kind != ExprKind::ident { return false }
+        at := c.ct_local(e.s)
+        k := at else { return false }
+        return c.ctr.locals.as_slice()[k].is_mut
+    }
+
+    // ---- an array constant from a function: `const TABLE: [N]T = make()` becomes `const TABLE: [N]T = [ ... ]`
+    func ct_array_const(id: usize) -> bool {
+        d := c.ast.consts.at(id)
+        if d.is_var || d.value == 0 || c.ast.ex(d.value).kind != ExprKind::call { return false }
+        mut arr := false
+        if d.ty != 0 && c.ast.ty(d.ty).kind == TypeKind::array { arr = true }
+        callee := c.ast.ex(c.ast.ex(d.value).a)
+        if !arr && callee.kind == ExprKind::ident {
+            old := c.cur_module
+            c.cur_module = d.module_name
+            fid := c.lookup_func(if callee.path.len() > 1 then join_path(&callee.path) else callee.s)
+            c.cur_module = old
+            if fid != 0 && c.ast.fun(fid).ret != 0 && c.ast.ty(c.ast.fun(fid).ret).kind == TypeKind::array { arr = true }
+        }
+        if !arr || c.ctr.making.contains(id) { return false }
+        c.ctr.making.insert(id)
+        ok := c.ct_array_make(id)
+        c.ctr.making.remove(id)
+        return ok
+    }
+    func ct_array_make(id: usize) -> bool {
+        d := c.ast.consts.at(id)
+        value := d.value
+        file := d.file
+        name := d.name
+        pos := c.ast.ex(d.value).pos
+        t := if d.ty != 0 then c.plain(d.ty, d.module_name, d.file) else 0
+        if c.failed { return false }
+        r := c.ct_top(value, file, t) else { c.raise(err); return false }
+        v := r else { c.fail_in(file, pos, "constant '$(name)' is not known at compile time", "$(c.ct_why)"); return false }
+        if v.kind != CT_ARRAY { c.fail_in(file, pos, "constant '$(name)' is $(ct_kind_name(v.kind)), not an array"); return false }
+        lit := c.ct_literal(v, pos, file)
+        if c.failed { return false }
+        *mut c.ast.consts.at(id).value = lit
+        if v.t != 0 { c.ctr.done_t.insert(lit, v.t) }
+        return true
+    }
+    // the value as syntax, so that the rest of the compiler sees a written constant
+    func ct_literal(v: CV, pos: u32, file: str) -> usize {
+        match v.kind {
+            CT_INT then {
+                if !c.ct_signed(v.t) || v.i >= 0 { return c.ast.add_expr(Expr { kind: ExprKind::int, pos: pos, iv: v.i as u64, .. }) }
+                n := c.ast.add_expr(Expr { kind: ExprKind::int, pos: pos, iv: (0 -% v.i) as u64, .. })
+                return c.ast.add_expr(Expr { kind: ExprKind::unary, pos: pos, s: "-", a: n, .. })
+            }
+            CT_FLOAT then { f := v.f; mut bits: u64 = 0; unsafe { bits = *(&f as ptr[u64]) }; return c.ast.add_expr(Expr { kind: ExprKind::float, pos: pos, s: fixed6(v.f), iv: bits, bv: true, .. }) }
+            CT_BOOL then return c.ast.add_expr(Expr { kind: ExprKind::boolean, pos: pos, bv: v.i != 0, .. })
+            CT_STR then return c.ast.add_expr(Expr { kind: ExprKind::text, pos: pos, s: v.s, .. })
+            CT_ARRAY then {
+                mut items: Vector[usize]
+                for k in 0..v.i as usize { x := c.ct_get(v.obj + k); items.push_back(c.ct_literal(x, pos, file)) }
+                return c.ast.add_expr(Expr { kind: ExprKind::array_lit, pos: pos, args: items, .. })
+            }
+            default then { c.fail_in(file, pos, "an array constant can hold numbers, bool and str, not $(ct_kind_name(v.kind))"); return 0 }
+        }
+        return 0
+    }
+}

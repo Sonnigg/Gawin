@@ -1,0 +1,8 @@
+// error: 'Vector[i32]' has a drop() of its own and no hash(): its fields alone may not say what it holds, so give it a hash()
+import core::vector
+struct Bag { items: Vector[i32] }
+func main() {
+    mut v: Vector[i32]
+    b := Bag { items: v }
+    println(b.hash())
+}

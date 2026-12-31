@@ -273,6 +273,10 @@ for *mut c: Compiler => {
     func rt(i: usize) -> usize {
         t := c.res(i, &c.f().subst, c.cur_module, c.cur_file)
         if c.any_guarded && i != 0 { c.check_guarded_type(t, c.ast.ty(i).pos) }
+        if i != 0 && t != 0 && c.k(t) == Kind::record && c.ast.ty(i).kind == TypeKind::named {          // a deprecated struct, named here
+            sd := c.si(t).decl
+            if sd != 0 && c.ast.structs.at(sd).deprecated { d := c.ast.structs.at(sd); c.deprecated_use("struct '$(d.name)'", d.deprecated_why, d.file, d.pos, c.ast.ty(i).pos) }
+        }
         return t
     }
     func res(i: usize, s: &Subst, module_name: Text, file: str) -> usize {
@@ -557,13 +561,15 @@ for *mut c: Compiler => {
         want := if d.ty != 0 then c.plain(d.ty, d.module_name, d.file) else 0
         match x {
             Const::Int(i) then {
-                t := if want != 0 then want else c.t_i32
+                made := c.ct_result_type(d.value)
+                t := if want != 0 then want else if made != 0 then made else c.t_i32
                 e := c.ast.ex(d.value)
                 if c.k(t) == Kind::int && c.y(t).bits > 64 && e.kind == ExprKind::int { return val("$(e.iv)", t) }          // up to 2^64 - 1
                 return if c.k(t) == Kind::float then val(c.fhex(i as f64, t), t) else val("$(i)", t)
             }
             Const::Float(f) then {
-                t := if want != 0 then want else c.t_f64
+                made := c.ct_result_type(d.value)
+                t := if want != 0 then want else if made != 0 then made else c.t_f64
                 e := c.ast.ex(d.value)
                 if c.y(t).bits == 128 && e.kind == ExprKind::float && e.s.len > 0 { return val(quad_text(e.s, false), t) }
                 return val(c.fhex(f, t), t)
@@ -575,13 +581,18 @@ for *mut c: Compiler => {
     }
     func const_key(id: usize) -> Text { d := c.ast.consts.at(id); return decl_key(d.name, d.module_name, d.file) }
     // `const TABLE: [N]T = [ ... ]`: a read-only global, indexed in place (never copied unless used as a whole value)
-    func is_const_array(id: usize) -> bool { d := c.ast.consts.at(id); return !d.is_var && d.value != 0 && c.ast.ex(d.value).kind == ExprKind::array_lit }
+    func is_const_array(id: usize) -> bool {
+        d := c.ast.consts.at(id)
+        if d.is_var || d.value == 0 { return false }
+        if c.ast.ex(d.value).kind == ExprKind::call && !c.ct_array_const(id) { return false }     // `const T: [N]u8 = make()`
+        return c.ast.ex(c.ast.consts.at(id).value).kind == ExprKind::array_lit
+    }
     func const_array(id: usize, pos: u32) -> Place {
         d := c.ast.consts.at(id)
         key: Text = "c.$(c.const_key(id))"
         known := c.global_places.get(key)
         if known { return *known }
-        mut t := if d.ty != 0 then c.plain(d.ty, d.module_name, d.file) else 0
+        mut t := if d.ty != 0 then c.plain(d.ty, d.module_name, d.file) else c.ct_result_type(d.value)
         if t != 0 && c.k(t) != Kind::array { c.fail_in(d.file, pos, "constant '$(d.name)' has an array value but the type '$(c.show(t))'") }
         if c.failed { return Place { .. } }
         xs := &c.ast.ex(d.value).args

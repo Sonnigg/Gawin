@@ -14,7 +14,7 @@ const #INITIAL_CAPACITY: usize = 256 // this is internal via the fuzzy operator 
 
 for static Vector[type T] => {
     pub unsafe {
-        __ABI pub func new(capacity: usize = #INITIAL_CAPACITY) -> Vector[T], !!str {
+        __ABI pub func new(capacity: usize = #INITIAL_CAPACITY) -> Vector[T], ?void(!!str) {
             ptr := malloc_grt(sizeof(T) * capacity) else {
                 return !!Error("[ERROR]: Not enough memory available for allocation (Vector::new() allocation failure malloc_grt).")
             }
@@ -196,6 +196,32 @@ for vec: Vector[type T] => {
                 len : new_len
                 cap : new_cap
             }
+        }
+    }
+}
+// == of two Vectors, and a hash for HashMap keys: what they hold counts, not where it is
+for vec: Vector[type T] => {
+    pub unsafe {
+        // the same length and equal elements (== on each)
+        pub func equals(other: &Vector[T]) -> bool {
+            if vec.len != other.len { return false }
+            for i: usize := 0; i < vec.len; i += 1 {
+                if !(vec.data[i] == other.data[i]) { return false }
+            }
+            return true
+        }
+
+        // the hash() of every element, combined in order
+        pub func hash() -> u64 {
+            mut h: u64 = 0x84222325CBF29CE4 ^ (vec.len as u64)
+            for i: usize := 0; i < vec.len; i += 1 {
+                x := h ^ (vec.data[i].hash() +% 0x9E3779B97F4A7C15 +% (h << 6) +% (h >> 2))
+                mut z := x
+                z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+                h = z ^ (z >> 31)
+            }
+            return h
         }
     }
 }

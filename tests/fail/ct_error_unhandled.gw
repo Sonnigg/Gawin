@@ -1,0 +1,12 @@
+// error: 'parse' gave an error at compile time: not a digit: x
+func parse(s: str[u8]) -> i32, ?void(!!str) {
+    mut n := 0
+    for i in 0..s.len {
+        ch := s.data[i]
+        if ch < '0' as u8 || ch > '9' as u8 { return !!Error("not a digit: $(ch as char)") }
+        n = n * 10 + (ch - '0' as u8) as i32
+    }
+    return n
+}
+const X := parse("1x")
+func main() { println(X) }

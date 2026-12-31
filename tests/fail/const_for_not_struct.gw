@@ -1,0 +1,5 @@
+// error: `const for ... in` goes through the fields of a struct, but this is a 'i32'
+func main() {
+    n := 5
+    const for f in n { println(f) }
+}

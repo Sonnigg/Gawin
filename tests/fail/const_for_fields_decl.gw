@@ -1,0 +1,4 @@
+// error: the fields of a struct cannot come from a value
+struct A { x: i32 }
+struct B[type T] { const for f in A { T { .__name: f.__name, .__data: 0 } } }
+func main() { mut b: B[i32]; println(b) }

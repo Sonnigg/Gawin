@@ -1,9 +1,11 @@
 // a trait on a pack is about each type of the pack
-for Cloneable => { func clone() -> Self }
+for Sized2 => { func size2() -> i32 }
+for x: i32 => { func size2() -> i32 { return 8 } }
+for x: str => { func size2() -> i32 { return 16 } }
 struct Bag[type... Ts] { n: i32 }
 for static Bag[type... Ts] => { func mk() -> Bag[Ts] { return Bag[Ts] { .n: sizeof(Ts) as i32 } } }
 for b: Bag[type... Ts] => { func kind() -> str { return "plain" } }
-for b: Bag[type... Ts: Cloneable] => { func kind() -> str { return "all $(b.n) can be cloned" } }
+for b: Bag[type... Ts: Sized2] => { func kind() -> str { return "all $(b.n) have size2()" } }
 struct No { p: core::vector::Vector[i32] }
 func main() {
     println(Bag[i32, str]::mk().kind())

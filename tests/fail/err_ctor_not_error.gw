@@ -1,0 +1,4 @@
+// error: error constructor 'Oops' has to return an error (`-> !!T`), not a 'i32'
+pub struct !!func Oops(n: i32) -> i32 { return n }
+func f() -> void, !!i32 { return !!Oops(1) }
+func main() { f() else { } }

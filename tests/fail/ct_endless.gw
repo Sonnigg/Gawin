@@ -1,0 +1,4 @@
+// error: a function that runs at compile time takes more than 20 million steps
+func spin() -> i32 { mut i := 0; for true { i +%= 1 }; return i }
+const X := spin()
+func main() { println(X) }

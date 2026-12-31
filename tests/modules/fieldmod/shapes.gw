@@ -1,0 +1,3 @@
+module fieldmod
+pub struct Circle { pub r: i32, secret: i32 }
+pub func circle(r: i32) -> Circle { return Circle { r: r, secret: 42 } }

@@ -1,0 +1,122 @@
+// Ordinary functions, run while compiling: their result is a constant
+import "../modules/ctmod/tables.gw"
+
+func sq(x: i32) -> i32 { return x * x }
+func fib(n: i64) -> i64 { return if n < 2 then n else fib(n - 1) + fib(n - 2) }
+func collatz(start: u64) -> i32 {
+    mut n := start
+    mut steps := 0
+    for n != 1 {
+        n = if n % 2 == 0 then n / 2 else 3 * n + 1
+        steps += 1
+    }
+    return steps
+}
+func is_prime(n: i32) -> bool {
+    if n < 2 { return false }
+    mut d := 2
+    for d * d <= n { if n % d == 0 { return false }; d += 1 }
+    return true
+}
+func greet(name: str, times: i32 = 2) -> str {
+    mut s: str = ""
+    for i in 0..times { s = "$(s)hi $(name)! " }
+    return s
+}
+func squares() -> [8]u32 {
+    mut a: [8]u32
+    for i in 0..8 { a[i] = (i * i) as u32 }
+    return a
+}
+// the CRC-32 table, made by the compiler
+func crc_table() -> [256]u32 {
+    mut t: [256]u32
+    for n in 0..256 {
+        mut c := n as u32
+        for k in 0..8 { c = if (c & 1) != 0 then 0xEDB88320 ^ (c >> 1) else c >> 1 }
+        t[n] = c
+    }
+    return t
+}
+func crc32(text: str[u8]) -> u32 {
+    mut c: u32 = 0xFFFFFFFF
+    for i in 0..text.len { c = CRC[((c ^ text.data[i] as u32) & 0xFF) as usize] ^ (c >> 8) }
+    return c ^ 0xFFFFFFFF
+}
+// the first primes, through a table that is also made at compile time
+func primes() -> [10]i32 {
+    mut out: [10]i32
+    mut n := 0
+    mut k := 2
+    for n < 10 { if is_prime(k) { out[n] = k; n += 1 }; k += 1 }
+    return out
+}
+func sum_primes() -> i32 { mut s := 0; for p in PRIMES { s += p }; return s }
+enum Color { red, green, blue }
+func name_of(c: Color) -> str {
+    return match c {
+        Color::red then "red"
+        Color::green then "green"
+        default then "blue"
+    }
+}
+struct P { x: i32, y: i32 }
+func dist2(p: P) -> i32 { return p.x * p.x + p.y * p.y }
+func moved() -> i32 { mut p := P { x: 3, y: 4 }; p.x -= 6; return dist2(p) }
+func grade(n: i32) -> str {
+    return match n {
+        90..=100 then "A"
+        75..90 then "B"
+        default then "C"
+    }
+}
+func wrap() -> u8 { x: u8 = 250; return x +% 10 }
+func casts() -> i64 { v := -1; unsafe { return (v as u8) as i64 + (3.9 as i32) as i64 } }
+func half(x: f32) -> f32 { return x / 3.0 }
+func first_big(xs: [5]i32) -> i32 {
+    for i, x in xs { if x > 10 { return i as i32 } }
+    return -1
+}
+func loop_tricks() -> i32 {
+    mut s := 0
+    for i := 0; i < 100; i += 1 {
+        if i % 2 == 0 { continue }
+        if i > 15 { break }
+        s += i
+    }
+    return s
+}
+
+const A := sq(7)
+const F80 := fib(80)
+const STEPS := collatz(27)
+const P97 := is_prime(97)
+const HELLO := greet("Ben")
+const ONCE := greet("Gawin", 1)
+const SQ: [8]u32 = squares()
+const CRC := crc_table()
+const PRIMES := primes()
+const PSUM := sum_primes()
+const BLUE := name_of(Color::blue)
+const D := moved()
+const GRADES := "$(grade(95))$(grade(80))$(grade(12))"
+const W := wrap()
+const CASTS := casts()
+const THIRD := half(1.0)
+const AT := first_big([1, 5, 30, 2, 99])
+const LOOPS := loop_tricks()
+const CUBE := ctmod::cube(11)
+const BIG: u64 = fib(90) as u64
+
+func main() {
+    println(A, " ", F80, " ", STEPS, " ", P97)
+    println(HELLO, "/ ", ONCE)
+    println(SQ[7], " ", CRC[1], " ", CRC[255], " ", crc32("hello"))
+    println(PRIMES[9], " ", PSUM, " ", BLUE, " ", D, " ", GRADES)
+    println(W, " ", CASTS, " ", THIRD == (1.0 as f32) / 3.0, " ", AT, " ", LOOPS)
+    println(CUBE, " ", ctmod::SEEDED, " ", BIG)
+    const if fib(10) == 55 { println("const if: fib(10) is 55") }
+    buf: [sq(3)]u8
+    println(sizeof([sq(3)]u8), " ", buf[8])
+    println(sq(5), " ", fib(20))          // and still ordinary functions at run time
+}

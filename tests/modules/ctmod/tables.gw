@@ -1,0 +1,5 @@
+module ctmod
+pub func cube(x: i64) -> i64 { return x * x * x }
+func secret_seed() -> i64 { return 7 }
+pub func seeded() -> i64 { return secret_seed() * 6 }
+pub const SEEDED := seeded()

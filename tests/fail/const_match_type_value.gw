@@ -1,0 +1,8 @@
+// error: this is no type: `const match` on a type has types (or traits) as patterns
+func f[type T](x: T) -> i32 {
+    return const match T {
+        3 then 1
+        default then 0
+    }
+}
+func main() { println(f(1)) }

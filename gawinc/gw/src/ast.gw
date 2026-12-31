@@ -105,6 +105,7 @@ struct CtFor {
     name_tmpl: usize
     field_type: usize
     value: usize
+    over: usize                 // `const for f in x`: x (idx is then f)
     pos: u32
 }
 
@@ -128,6 +129,8 @@ struct FuncDecl {
     is_pub: bool
     is_unsafe: bool
     is_guarded: bool            // __UNSAFE: only for unsafe code (its own body is unsafe code too)
+    deprecated: bool            // __DEPRECATED("why"): every use is a warning
+    deprecated_why: Text
     is_abi: bool
     is_llvm_abi: bool
     is_const: bool
@@ -162,6 +165,8 @@ struct StructDecl {
     is_union: bool
     is_abi: bool
     is_guarded: bool            // __UNSAFE: only for unsafe code
+    deprecated: bool            // __DEPRECATED
+    deprecated_why: Text
     is_pub: bool
     is_std_type: bool
     module_name: Text
@@ -219,6 +224,8 @@ struct ConstDecl {              // a constant, or a global variable (is_var)
     module_name: Text
     file: str
     pos: u32
+    deprecated: bool            // __DEPRECATED
+    deprecated_why: Text
 }
 struct TraitDecl {
     name: Text

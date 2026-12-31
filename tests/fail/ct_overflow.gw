@@ -1,0 +1,4 @@
+// error: integer overflow in '+' (at compile time)
+func add(a: u8, b: u8) -> u8 { return a + b }
+const X := add(200, 100)
+func main() { println(X) }

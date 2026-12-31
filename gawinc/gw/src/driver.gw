@@ -16,7 +16,9 @@ func usage() {
     eprintln("                     windows-x64 | windows-x86 | windows-arm64 | windows-arm32 |")
     eprintln("                     macos-arm64 | macos-x64 (Apple Silicon, Intel) |")
     eprintln("                     browser-wasm32 (WebAssembly; -o page.html makes a page that runs by itself) |")
-    eprintln("                     none-x64 | none-arm64 (bare metal, no OS) | all (the 10 for Linux, Windows and macOS)")
+    eprintln("                     none-x64 | none-arm64 (bare metal, no OS) | all (the 10 for Linux, Windows and macOS) |")
+    eprintln("                     android-arm64 | android-arm32 | android-x64 (a program for adb shell or Termux; with -o app.apk an app) |")
+    eprintln("                     android (one app for all three: -o app.apk, default <name>.apk)")
     eprintln("                     (default: the host, falling back to linux-x64)")
     eprintln("  --emit-ir          stop after writing <name>.ll next to the output")
     eprintln("  --emit-obj         stop after writing the object file next to the output")
@@ -35,6 +37,11 @@ func usage() {
     eprintln("  --linker-script <f> linker script for none-* targets (default: x86-64 at 1 MiB with a Multiboot header,")
     eprintln("                     arm64 at 0x40080000 for QEMU virt)")
     eprintln("  --code-model <m>   LLVM code model, e.g. kernel for a higher-half x86-64 kernel (default: small)")
+    eprintln("  --stack-size <n>   the main thread's stack: bytes, or 512K, 8M, 64M (default: 8M everywhere, 1M in the browser;")
+    eprintln("                     on Linux it comes from `ulimit -s`, on macOS it is always 8M)")
+    eprintln("  --android-package <id>   the id of an Android app (default: dev.gawin.<name>)")
+    eprintln("  --android-label <text>   its name on the phone (default: <name>); the key that signs apps is made the first time")
+    eprintln("                     ($GAWIN_ANDROID_KEY, else %LOCALAPPDATA%\\gawin or ~/.gawin/android-debug.key)")
     eprintln("  --llvm <dir>       directory of clang / ld.lld / ld64.lld / lld-link / llvm-dlltool ($GAWIN_LLVM)")
     eprintln("  -v                 print the tool commands that are run")
     eprintln("Intermediate files never land next to your sources: they go to a fresh folder in TEMP that is removed after")
@@ -130,7 +137,10 @@ struct Options {
     temp_base: str
     entry: str
     linker_script: str
+    android_package: Text       // the app's id (default: dev.gawin.<file name>)
+    android_label: Text         // its name under the icon (default: the file name)
     code_model: str
+    stack_size: u64             // bytes of the main thread's stack (0: the default, 8 MiB; 1 MiB in the browser)
     unchecked: bool
     debug: bool
     check: bool
@@ -156,7 +166,25 @@ func shown_command(argv: []str) -> str {
     }
     return s
 }
+// 8388608, 8M, 512k, 1G
+func parse_size(v: str) -> ?u64 {
+    mut n: u64 = 0
+    mut digits := 0
+    mut mult: u64 = 1
+    for i, unit in v.units() {
+        u := unit as u32                                       // str is UTF-16 on Windows
+        last := i + 1 == v.len && digits > 0
+        if u >= 48 && u <= 57 && mult == 1 { n = n * 10 + (u - 48) as u64; digits += 1; if n > 0xFFFFFFFFFF { return none } }
+        else if last && (u == 75 || u == 107) { mult = 1024 }              // K k
+        else if last && (u == 77 || u == 109) { mult = 1048576 }           // M m
+        else if last && (u == 71 || u == 103) { mult = 1073741824 }        // G g
+        else { return none }
+    }
+    if digits == 0 || n * mult < 65536 { return none }
+    return n * mult
+}
 for o: Options => {
+    func main_stack() -> u64 { return if o.stack_size != 0 then o.stack_size else 8388608 }
     func run(argv: &Vector[str]) -> i32 {
         a := argv.as_slice()
         if o.verbose { eprintln("+ ", shown_command(a)) }
@@ -255,6 +283,28 @@ func build(o: &Options, t: Target, tmp: str, many: bool) -> ?str {
     for d in c.diags { render(&d) }                            // the warnings
     return exe
 }
+// an Android app: the program for each CPU, then the APK (apk.gw)
+func build_apk(o: &Options, chosen: &Vector[Target], tmp: str) -> i32 {
+    mut libs: Vector[ApkLib]
+    for t in chosen {
+        mut one := o.clone()
+        dir := os::path_join(tmp, "apk-$(t.android_abi())")
+        os::make_dirs(dir) else { eprintln("error: cannot make ", dir, ": ", err); return 1 }
+        one.out = os::path_join(dir, "libgawinmain")
+        r := build(&one, t.clone(), tmp, false)
+        path := r else { return 1 }
+        libs.push_back(ApkLib { abi: t.android_abi(), path: path })
+    }
+    stem := stem_of(o.input)
+    out := if o.out.len > 0 then o.out else "$(stem).apk"
+    package := if o.android_package.len > 0 then o.android_package else package_of(stem)
+    label := if o.android_label.len > 0 then o.android_label else stem.to_utf8()
+    if !make_apk(&libs, out, package, label) { return 1 }
+    mut abis := ""
+    for l in libs { abis = "$(abis)$(if abis.len > 0 then ", " else "")$(l.abi)" }
+    eprintln("built ", out, " (Android app ", package, ": ", abis, ")")
+    return 0
+}
 func add_all(v: &Vector[str], more: []str) { for x in more { v.push_back(x) } }
 func compile_ir(o: &Options, c: &Compiler, ll: str, obj: str) -> bool {
     t := &c.tg
@@ -298,7 +348,7 @@ func check_symbols(o: &Options, c: &Compiler, obj: str) -> bool {
 }
 func link_wasm(o: &Options, obj: str, exe: str) -> bool {
     mut a: Vector[str]
-    add_all(&a, [o.tool("wasm-ld"), "--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576"])     // a stack that is full traps instead of overwriting globals
+    add_all(&a, [o.tool("wasm-ld"), "--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=$(if o.stack_size != 0 then o.stack_size else 1048576)"])     // a stack that is full traps instead of overwriting globals
     if !o.debug { a.push_back("--strip-all") }
     add_all(&a, ["-o", exe, obj])
     add_all(&a, o.links.as_slice())
@@ -397,6 +447,7 @@ func link_macos(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> boo
     least := if x64 then "10.15" else "11.0"
     mut a: Vector[str]
     add_all(&a, [o.tool("ld64.lld"), "-arch", "$(arch)", "-platform_version", "macos", least, least, "-e", "___gw_start", "-dead_strip", "-adhoc_codesign", "-o", exe, obj])
+    if o.stack_size != 0 && o.stack_size != 8388608 { eprintln("warning: --stack-size is not supported on macOS yet (ld64.lld cannot set it): the main thread has the usual 8 MiB") }
     if !o.debug { add_all(&a, ["-S", "-x"]) }
     add_all(&a, libs.as_slice())
     add_all(&a, o.links.as_slice())
@@ -428,6 +479,7 @@ func link_windows(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> b
     }
     mut a: Vector[str]
     add_all(&a, [o.tool("lld-link"), "/nologo", "/Brepro", "/nodefaultlib", "/subsystem:console", "/entry:__gw_start", "/machine:$(machine)", "/out:$(exe)", obj])
+    a.push_back("/stack:$(o.main_stack())")                    // 8 MiB, as on Linux and macOS (Windows would give 1 MiB)
     if o.debug {                                               // a .pdb next to the .exe, with the Gawin visualizers for Visual Studio and WinDbg
         add_all(&a, ["/debug", "/pdb:$(exe.substr(0, exe.len as isize - 4)).pdb"])
         natvis := os::path_join(os::path_join(o.std_dir, "debug"), "gawin.natvis")
@@ -462,13 +514,19 @@ pub func command_line(argv: []str) -> i32 {
         a := argv[i]
         i += 1
         if a == "--" { for k in i..argv.len { o.run_args.push_back(argv[k]) }; break }
-        if a == "-o" || a == "--target" || a == "--std" || a == "-I" || a == "--link" || a == "--llvm" || a == "--temp-dir" || a == "--entry" || a == "--linker-script" || a == "--code-model" {
+        if a == "-o" || a == "--target" || a == "--std" || a == "-I" || a == "--link" || a == "--llvm" || a == "--temp-dir" || a == "--entry" || a == "--linker-script" || a == "--code-model" || a == "--stack-size" || a == "--android-package" || a == "--android-label" {
             if i >= argv.len { eprintln("error: missing value for ", a); return 2 }
             v := argv[i]
             i += 1
             if a == "-o" { o.out = v } else if a == "--target" { o.target = v } else if a == "--std" { o.std_dir = v } else if a == "-I" { o.dirs.push_back(v) }
             else if a == "--link" { o.links.push_back(v) } else if a == "--llvm" { o.llvm_dir = v } else if a == "--temp-dir" { o.temp_base = v }
-            else if a == "--entry" { o.entry = v } else if a == "--linker-script" { o.linker_script = v } else { o.code_model = v }
+            else if a == "--entry" { o.entry = v } else if a == "--linker-script" { o.linker_script = v }
+            else if a == "--android-package" { o.android_package = v.to_utf8() } else if a == "--android-label" { o.android_label = v.to_utf8() }
+            else if a == "--stack-size" {
+                n := parse_size(v) else { eprintln("error: --stack-size takes a size such as 8388608, 8M or 512K, not '", v, "'"); return 2 }
+                o.stack_size = n
+            }
+            else { o.code_model = v }
             continue
         }
         if a == "--save-temps" { o.save_temps = true }
@@ -504,12 +562,16 @@ pub func command_line(argv: []str) -> i32 {
     if o.target.len == 0 { o.target = host }
     if o.target == "wasm32" || o.target == "browser" { o.target = "browser-wasm32" }
     mut chosen: Vector[Target]
-    for t in all_targets() { if o.target == "$(t.name)" || (o.target == "all" && t.os != "None" && t.os != "Browser") { chosen.push_back(t) } }
+    for t in all_targets() {
+        android := t.android_abi().len > 0
+        if o.target == "$(t.name)" || (o.target == "all" && t.os != "None" && t.os != "Browser" && !android) || (o.target == "android" && android) { chosen.push_back(t) }
+    }
+    apk := o.target == "android" || o.out.to_lower().ends_with(".apk")
     count := chosen.len()
     if count == 0 {
         mut names := ""
         for t in all_targets() { names = "$(names) $(t.name)" }
-        eprintln("error: unknown target '", o.target, "'; valid targets:", names, " all")
+        eprintln("error: unknown target '", o.target, "'; valid targets:", names, " all android")
         return 2
     }
     if o.dump_types { return dump_types(chosen.as_slice()[0], o.std_dir, &o.dirs, o.input) }
@@ -518,6 +580,13 @@ pub func command_line(argv: []str) -> i32 {
     if (o.entry.len > 0 || o.linker_script.len > 0) && count == 1 && chosen.as_slice()[0].os != "None" { eprintln("error: --entry and --linker-script are for the bare-metal targets (none-x64, none-arm64)"); return 2 }
     mut tmp := ""
     if !o.check { tmp = make_temp(o.temp_base) else { eprintln("error: could not create a temporary folder for the build", if o.temp_base.len > 0 then " in '$(o.temp_base)'" else ""); return 2 } }
+    if apk && !o.check && !o.emit_ir && !o.emit_obj {
+        for t in chosen { if t.android_abi().len == 0 { eprintln("error: an .apk is for Android: build it with --target android (or android-arm64, android-arm32, android-x64)"); return 2 } }
+        if o.run_after { eprintln("error: an Android app runs on the phone: build it with `gawinc build`, then install it there"); return 2 }
+        status := build_apk(&o, &chosen, tmp)
+        if tmp.len > 0 { if o.save_temps { eprintln("note: intermediate files kept in ", tmp) } else { os::remove_all(tmp) else { } } }
+        return status
+    }
     mut failures := 0
     mut last := ""
     for t in chosen { r := build(&o, t, tmp, count > 1); match r { none then { failures += 1 }

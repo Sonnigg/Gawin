@@ -1,0 +1,16 @@
+// __DEPRECATED: it still works, every use is a warning (see tests/fail/deprecated_warns.gw)
+__DEPRECATED("use add() instead") func plus(a: i32, b: i32) -> i32 { return a + b }
+func add(a: i32, b: i32) -> i32 { return a + b }
+__DEPRECATED struct OldPoint { x: i32 }
+__DEPRECATED("use LIMIT") const MAX := 10
+struct P { v: i32 }
+for p: P => {
+    __DEPRECATED("use get()") pub func value() -> i32 { return p.v }
+    pub func get() -> i32 { return p.v }
+}
+__DEPRECATED("old") func uses_old() -> i32 { return plus(1, 1) }        // no warning in here: it is deprecated itself
+func main() {
+    println(plus(1, 2), " ", add(1, 2), " ", MAX, " ", uses_old())
+    o := OldPoint { x: 1 }
+    println(o.x, " ", P { v: 4 }.value())
+}

@@ -1,0 +1,4 @@
+// error: the functions that run at compile time call each other
+func r(n: i32) -> i32 { return r(n + 1) }
+const X := r(0)
+func main() { println(X) }

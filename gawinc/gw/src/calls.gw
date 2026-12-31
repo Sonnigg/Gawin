@@ -30,14 +30,20 @@ for *mut c: Compiler => {
     func func_names() -> Vector[Text] { return sorted_keys(&c.funcs) }
 
     // ---- visibility
+    // std's methods of every type (`for x: type T`, std/core/auto) work on all fields of a struct: clone() has to copy the private ones too
+    func sees_all_fields() -> bool {
+        id := c.f().decl
+        return c.of_every_type(id) && c.is_std(c.ast.fun(id).file)
+    }
     func can_see_field(d: &StructDecl, f: &FieldDecl) -> bool {
-        if c.cur == 0 { return true }
+        if c.cur == 0 || c.sees_all_fields() { return true }
         if f.name.starts_with("#") { return d.file == c.vf() || c.canon(d.file) == c.canon(c.vf()) }
         return f.is_pub || d.module_name == "grt" || d.module_name == c.vm()
     }
     func check_const_visible(id: usize, pos: u32) {
         if c.cur == 0 { return }
         d := c.ast.consts.at(id)
+        if d.deprecated { c.deprecated_use("$(if d.is_var then "global" else "constant") '$(d.name)'", d.deprecated_why, d.file, d.pos, pos) }
         why := c.hidden_reason(d.name, d.is_pub, d.module_name, d.file, c.vm(), c.vf())
         if why.len == 0 || (!d.name.starts_with("#") && d.module_name.len == 0 && c.vm().len == 0) { return }
         c.fail(pos, "$(if d.is_var then "global" else "constant") '$(d.name)' is $(why)", c.vis_hint(d.name, why, d.module_name, d.file))
@@ -59,7 +65,18 @@ for *mut c: Compiler => {
         }
         return false
     }
+    // __DEPRECATED: a warning at every place that uses it (once per place; not in std, nor in what is deprecated itself)
+    func deprecated_use(what: Text, why: Text, file: str, at: u32, pos: u32) {
+        if c.cur == 0 || c.failed || c.is_std(c.cur_file) { return }
+        d := c.f().decl
+        if d != 0 && c.ast.fun(d).deprecated { return }
+        key: Text = "$(c.cur_file):$(pos)"
+        if c.warned.contains(key) { return }
+        c.warned.insert(key)
+        c.warn(pos, "$(what) is deprecated$(if why.len > 0 then ": " else "")$(why)", "it still works as before: it is marked __DEPRECATED at $(short_file(file)):$(pos_line(at))")
+    }
     func check_visible(id: usize, pos: u32, recv: usize) {
+        if id != 0 && c.ast.fun(id).deprecated { f := c.ast.fun(id); c.deprecated_use("'$(f.name)'", f.deprecated_why, f.file, f.pos, pos) }
         if id == 0 || c.cur == 0 || c.failed { return }
         c.check_guarded_func(id, pos)
         c.check_guarded_type(recv, pos)
@@ -342,6 +359,12 @@ for *mut c: Compiler => {
     // a soft error passed as an argument whose type is still open: pass the value
     func plain_value(v: Val, pos: u32) -> Val { return if !c.failed && c.is_soft(v.t) then c.unwrap_soft(v, pos) else v }
     func finish_call(id: usize, sub0: &Subst, recv_t: usize, recv: ?Val, args: &Vector[usize], names: &Vector[Text], pos: u32, hint: usize) -> Val {
+        through_bang := c.err_ctor_ok == id
+        c.err_ctor_ok = 0
+        if c.ast.fun(id).is_err_ctor && !through_bang {
+            n := c.ast.fun(id).name
+            return c.bad_val(pos, "'$(n)' makes an error: write !!$(n)(...)", "an error constructor (`struct !!func`) is only called with `!!` in front")
+        }
         c.typeof_scopes.push_back(Subst { .. })
         r := c.finish_call_in(id, sub0, recv_t, recv, args, names, pos)
         mut keep: Vector[Subst]
@@ -542,6 +565,9 @@ for *mut c: Compiler => {
                 return c.method_call(i, c.ast.add_expr(Expr { kind: ExprKind::field, a: e.a, s: "__call", pos: x.pos, .. }), hint)          // value(...): the type's call operator `func ()`
             }
         }
+        if x.kind == ExprKind::index && x.a != 0 && c.ekind(x.a) == ExprKind::field && c.e(x.a).a != 0 && c.e(x.a).field_name == 0 && c.method_type_args(x.a) {
+            return c.method_call(i, x.a, hint, e.a)                                  // x.m[T](...): type arguments of the method
+        }
         if x.kind == ExprKind::field && x.a != 0 {
             b := c.e(x.a)
             is_type := b.kind == ExprKind::ident && c.find_local(b.s) == 0 &&
@@ -655,7 +681,18 @@ for *mut c: Compiler => {
         c.rec_func(id, at, member)
         return c.finish_call(id, &sub, t, none, &e.args, &e.names, e.pos, hint)
     }
-    func method_call(i: usize, callee: usize, hint: usize) -> Val {
+    // x.m[...](...): `m` is a method of x (not a field that is indexed, as in `x.handlers[0]()`)
+    func method_type_args(f: usize) -> bool {
+        x := c.e(f)
+        b := c.e(x.a)
+        if b.kind == ExprKind::ident && c.find_local(b.s) == 0 { return false }        // Type.m: not a method call
+        mut t := c.type_of_expr(x.a, x.pos) else { return false }
+        for t != 0 && (c.k(t) == Kind::reference || c.k(t) == Kind::pointer) { t = c.y(t).elem }
+        if t == 0 { return false }
+        if c.k(t) == Kind::record { c.ll(t); for fd in c.si(t).fields { if fd.name == x.s { return false } } }
+        return true
+    }
+    func method_call(i: usize, callee: usize, hint: usize, targs: usize = 0) -> Val {
         e := c.e(i)
         x := c.e(callee)
         name := x.s
@@ -703,6 +740,17 @@ for *mut c: Compiler => {
             r := c.method_of_every_type(i, callee, t, if have then l else Place { .. }, rv)
             c.rec_builtin(name, x.pos, r.t)
             return r
+        }
+        if targs != 0 {                                                              // x.m[T](): the method's own type parameters
+            f := c.ast.fun(id)
+            mut tps: Vector[Text]
+            for g in f.generics { if !g.is_const && !g.variadic { tps.push_back(g.name) } }
+            ta := c.e(targs)
+            if tps.len() == 0 { return c.bad_val(e.pos, "method '$(name)' has no type parameters, so it cannot be called as $(name)[...](...)") }
+            if ta.args.len() + 1 > tps.len() { return c.bad_val(e.pos, "method '$(name)' takes $(tps.len()) type argument(s), found $(ta.args.len() + 1)") }
+            if ms.names.len() == 0 && c.ast.fun(id).recv_type != 0 { c.match_receiver(c.ast.fun(id).recv_type, t, &ms, f.module_name, f.file, 0) else { c.raise(err); false } }
+            c.type_args(targs, id, &tps, &ms)
+            if c.failed { return val("undef", c.t_never) }
         }
         c.check_visible(id, e.pos, t)
         c.rec_func(id, x.pos, name)
@@ -883,16 +931,40 @@ for *mut c: Compiler => {
         match c.k(t) {
             .int, .float, .boolean, .choice, .pointer, .reference, .text, .function then return true
             .opt, .array then return c.eq_supported(c.y(t).elem)
-            .record then { c.ll(t); if c.failed || c.si(t).is_union { return false }; for f in c.si(t).fields { if !c.eq_supported(f.ty) { return false } }; return true }
+            .record then { if c.eq_method(t) != 0 { return true }; c.ll(t); if c.failed || c.si(t).is_union || c.drop_for(t) != 0 { return false }; for f in c.si(t).fields { if !c.eq_supported(f.ty) { return false } }; return true }
             .union_of then { c.ensure_var(t); for x in c.vi(t).cases { for p in x.payload { if !c.eq_supported(p) { return false } } }; return true }
             default then return false
         }
     }
     func and_(a: Text, b: Text) -> Text { n := c.new_tmp(); c.emit("$(n) = and i1 $(a), $(b)"); return n }
+    // the type's own `equals(other: &T) -> bool`, which == uses (0: none; std's equals() of every type is == itself)
+    func eq_method(t: usize) -> usize {
+        if c.k(t) != Kind::record { return 0 }
+        mut ms := Subst { .. }
+        m := c.method(t, "equals", false, &ms)
+        if m == 0 || c.of_every_type(m) || c.ast.fun(m).params.len() != 1 { return 0 }
+        return m
+    }
+    func eq_by_method(m: usize, t: usize, pa: Text, pb: Text) -> Text {
+        mut ms := Subst { .. }
+        c.method(t, "equals", false, &ms)
+        f := c.ast.fun(m)
+        if ms.names.len() == 0 && f.recv_type != 0 { c.match_receiver(f.recv_type, t, &ms, f.module_name, f.file, 0) else { c.raise(err); false } }
+        nothing := Consts { .. }
+        s := c.request_instance(m, &ms, t, &nothing)
+        ret := c.ret_type_of(m, &ms, f.module_name, f.file)
+        if c.failed { return "undef" }
+        if ret != c.t_bool { c.fail_in(f.file, f.pos, "'equals' of '$(c.show(t))' has to return bool: == uses it"); return "undef" }
+        r := c.new_tmp()
+        c.emit("$(r) = call $(c.cc_name(f.cc))i1 $(sym(s))(ptr $(pa), ptr $(pb))")
+        return r
+    }
     func eq_values(a: Val, b: Val, pos: u32) -> Text {
         t := a.t
         k := c.k(t)
         if c.failed { return "undef" }
+        m := c.eq_method(t)
+        if m != 0 { return c.eq_by_method(m, t, c.spill(a), c.spill(b)) }
         if k == Kind::record || k == Kind::array {
             if k == Kind::record { c.ll(t) }
             pa := c.spill(a)

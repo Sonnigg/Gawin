@@ -242,6 +242,7 @@ for *mut c: Compiler => {
     func const_for(s: &Stmt) {                                 // unrolled at compile time; every round has its own scope
         c.guessed = true
         x := c.ast.ct(s.ct_for)
+        if x.over != 0 { c.const_for_fields(s, x); return }
         pk := if x.pack.len == 0 then 0 else c.lookup_pack(x.pack)
         if x.pack.len > 0 && pk == 0 { c.fail(x.pos, "'$(x.pack)' is not a variadic type parameter here"); return }
         start := c.ce(x.start, c.cur_file)
@@ -606,6 +607,8 @@ for *mut c: Compiler => {
     }
     func const_match(e: &Expr, hint: usize) -> Val {           // the arm is chosen at compile time
         c.guessed = true
+        ty := c.type_named_by(e.a)
+        if ty != 0 { return c.const_match_type(e, ty, hint) }
         cv := c.ce(e.a, c.cur_file)
         v := cv else { return c.bad_val(e.pos, "the value of a `const match` must be known at compile time") }
         for a in e.arms {
@@ -624,6 +627,31 @@ for *mut c: Compiler => {
             return r
         }
         return c.bad_val(e.pos, "no arm of this `const match` matches", "add a `default` arm")
+    }
+    // const match T { u8 then ...  str, u16 then ...  Display then ...  default then ... }
+    func const_match_type(e: &Expr, ty: usize, hint: usize) -> Val {
+        for a in e.arms {
+            mut hit := a.is_default
+            for p in a.pats {
+                if hit { break }
+                pe := c.e(p)
+                if pe.kind == ExprKind::ident && pe.path.len() <= 1 && c.type_named_by(p) == 0 && c.find_trait(pe.s, c.cur_module) != 0 {      // a trait: T has it
+                    l := c.lacks(ty, c.find_trait(pe.s, c.cur_module)) else { c.raise(err); return val("undef", c.t_never) }
+                    hit = l.len == 0
+                    continue
+                }
+                t := c.type_named_by(p)
+                if t == 0 { return c.bad_val(c.epos(p), "this is no type: `const match` on a type has types (or traits) as patterns", "write `u8 then`, `Vector[i32] then`, `Display then`") }
+                hit = t == ty
+            }
+            if !hit { continue }
+            c.push_scope()
+            r := if a.body != 0 then c.expr(a.body, hint) else c.block_value(a.block, hint)
+            if c.is_counted(r.t) && !c.branch_fresh(a.body, a.block) { c.retain_value(r) }
+            c.pop_scope()
+            return r
+        }
+        return c.bad_val(e.pos, "no arm of this `const match` matches '$(c.show(ty))'", "add a `default` arm")
     }
     func match_on(i: usize, hint0: usize, v0: Val, src: usize) -> Val {
         e := c.e(i)

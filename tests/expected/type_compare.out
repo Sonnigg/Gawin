@@ -1,0 +1,5 @@
+24 0 true
+byte 5 unit 7 text hi
+byte ints text printable f64
+alias is the same type
+i32 is not i64

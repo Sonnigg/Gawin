@@ -1,0 +1,5 @@
+// error: global 'X' is not known at compile time
+// help: 'println' cannot run at compile time: printing needs the running program
+func now() -> i32 { println("hi"); return 1 }
+const X := now()
+func main() { println(X) }

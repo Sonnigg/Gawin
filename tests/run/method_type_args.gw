@@ -1,0 +1,17 @@
+// x.m[T](): type arguments of a method
+struct Box { v: i32, handlers: [2]func(i32) -> i32 }
+func dbl(x: i32) -> i32 { return x * 2 }
+for b: Box => {
+    pub func conv[type T](k: i32) -> T { return (b.v + k) as T }
+    pub func pair[type A, type B]() -> str { return "$(A)+$(B)" }
+}
+func main() {
+    b := Box { v: 3, handlers: [dbl, dbl] }
+    x := b.conv[f64](1)
+    println(x, " ", b.conv[u8](252), " ", b.pair[i32, str]())
+    println(b.handlers[1](5))
+    r := &b
+    println(r.conv[i64](10))
+    named := b.conv[i32](k = 7)
+    println(named)
+}

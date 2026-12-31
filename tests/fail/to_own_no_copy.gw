@@ -1,6 +1,7 @@
-// error: a 'Q' cannot be copied by to_own(): give it a clone()
+// error: 'Q' has a drop() of its own, so a copy of its fields would be dropped twice: give it a clone() too
 import core::vector
 import core::map
 struct Q { v: Vector[i32] }
+for static Q => { func drop(mut q: Q) { } }
 func main() { mut q: Vector[Q]
     println(q.as_slice().to_own().len) }

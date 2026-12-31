@@ -37,43 +37,35 @@ for static Tuple[default...] {
 
 for tup: Tuple[type... Types] => {
     pub const func show[type CUnit: u8, u16 = __OS_DEFAULT](lin: i32 = __LINE, fil: str = __FILE) -> str {
-        mut s: String[CUnit] = String[CUnit]::new(16)
-        s.push_str("$("$(tup.__name)"):$(lin):\"$(fil)\" = (")
-        const for idx := 0; type T in Types {
-            const if __KIND(T) == "ref" {
-                s.push_str("(reference to value): ")
-            }
-            
-            const if __HAS(T, "as_str") {
-                s.push_str("$(tup.("$(idx)").as_str())")
-            } else if T: Display {
-                s.push_str("$(tup.("$(idx)").as_str())")
-            } else {
-                s.push_str("$(tup.("$(idx)"))")
-            }
-
-            const if idx != sizeof(Types)-1 {
-                s.push_str(", ")
-            }
-        }
-        s.push_str(")")
-        return "$(s)" // otherwise if we did return s.as_str(), s would be freed due to it being a local
+        return "$(tup.__name):$(lin):\"$(fil)\" = $(tup.as_str())"
     }
 
     pub func as_str[type CUnit: u8, u16 = __OS_DEFAULT]() -> str {
         mut s: String[CUnit] = String[CUnit]::new(16)
         s.push_str("(")
         const for idx := 0; type T in Types {
-            const if __KIND(T) == "ref" {
-                s.push_str("(reference to value): ")
-            }
+            s.push_str("$(T): ")
             
+            const if __KIND(T) == "str" {
+                s.push_str("\"")
+            }
+            const if T: _GawinString {
+                s.push_str("\"")
+            }
+
             const if __HAS(T, "as_str") {
                 s.push_str("$(tup.("$(idx)").as_str())")
             } else if T: Display {
                 s.push_str("$(tup.("$(idx)").as_str())")
             } else {
                 s.push_str("$(tup.("$(idx)"))")
+            }
+
+            const if __KIND(T) == "str" {
+                s.push_str("\"")
+            }
+            const if T: _GawinString {
+                s.push_str("\"")
             }
 
             const if idx != sizeof(Types)-1 {

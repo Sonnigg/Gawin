@@ -517,6 +517,9 @@ for *mut c: Compiler => {
         for a in t.args { n.args.push_back(c.with_args(a, gens, args)) }
         return c.ast.add_type(n)
     }
+    // `for x: type T`: a method of every type
+    func is_bare_binder(i: usize) -> bool { return i != 0 && c.ast.ty(i).kind == TypeKind::binder }
+    func of_every_type(id: usize) -> bool { return id != 0 && c.ast.fun(id).has_receiver && c.is_bare_binder(c.ast.fun(id).recv_type) }
     func has_binders(i: usize) -> bool {
         if i == 0 { return false }
         t := c.ast.ty(i)
@@ -543,6 +546,7 @@ for *mut c: Compiler => {
         for i in same {
             f := c.ast.fun(i)
             if f.recv_static != is_static { continue }
+            if c.k(t) == Kind::reference && c.is_bare_binder(f.recv_type) { continue }       // a method of every type is the method of what the reference looks at
             mut sub: Subst
             ok := c.match_receiver(f.recv_type, t, &sub, f.module_name, f.file, 0) else { return !!Error(err) }
             if !ok { continue }
@@ -554,7 +558,7 @@ for *mut c: Compiler => {
                 if why.len > 0 { continue }
                 for g in gens { asks += g.allowed.len() as i32 }
             }
-            mut score := if c.has_binders(f.recv_type) then 100 + asks else 300                     // the most specific one: Vector[u8], Vector[type T: Display], Vector[type T]
+            mut score := if c.is_bare_binder(f.recv_type) then 50 + asks else if c.has_binders(f.recv_type) then 100 + asks else 300     // the most specific one: Vector[u8], Vector[type T: Display], Vector[type T], type T
             if is_static && c.all_default(f.recv_type) { score = if explicit_args then 0 else 400 }
             if asks > 0 && score == best_score {
                 o := c.ast.fun(best)

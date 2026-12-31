@@ -1,0 +1,4 @@
+// error: panic at compile time: too big: 11
+func check(n: i32) -> i32 { if n > 10 { panic("too big: $(n)") }; return n }
+const X := check(11)
+func main() { println(X) }

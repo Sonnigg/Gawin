@@ -7,6 +7,10 @@ for *mut c: Compiler => {
     func ret_type_of(id: usize, s: &Subst, module_name: Text, file: str) -> usize {
         f := c.ast.fun(id)
         if f.ret == 0 && f.ret_more.len() == 0 { return c.t_void }
+        if f.is_err_ctor && f.ret != 0 && f.ret_more.len() == 0 {           // struct !!func E(...) -> !!T: its result is the error itself
+            t := c.res(f.ret, s, module_name, file)
+            if c.failed || c.k(t) == Kind::error { return t }
+        }
         mut all: Vector[usize]
         if f.ret != 0 { all.push_back(f.ret) }
         for m in f.ret_more { all.push_back(m) }
@@ -149,23 +153,66 @@ for *mut c: Compiler => {
         x := c.conv(v, ok, pos)
         return c.make_case(want, 0, [x], pos)
     }
-    // !!Error(x)  and  !!Variant::Case(...)
+    // !!Error(x), !!MyError(...): a call of an error constructor (`struct !!func`, std's Error is one: std/core/errors)
+    // !!T { .__data: x }: the error of type !!T that holds x (what an error constructor returns)
+    // !!Variant::Case(...): that case
     func error_value(i: usize, hint: usize) -> Val {
         e := c.e(i)
         op := c.e(e.a)
-        mut ctor := false
-        if op.kind == ExprKind::call && c.ekind(op.a) == ExprKind::ident { n := c.e(op.a).s; ctor = n == "Error" || (n.ends_with("::Error") && n.contains("errors")) }
-        if !ctor { return c.expr(e.a, hint) }
-        if op.args.len() != 1 { return c.bad_val(e.pos, "'!!Error(...)' takes exactly one value: the error payload") }
         mut ph: usize = 0
         if hint != 0 && c.k(hint) == Kind::error { ph = c.y(hint).elem }
         else if hint != 0 && c.is_err_union(hint) { c.ensure_var(hint); if c.vi(hint).cases.len() == 2 { ph = c.vi(hint).cases.as_slice()[1].payload.as_slice()[0] } }
-        x := op.args.as_slice()[0]
-        p := c.expr(x, ph)
-        if c.failed { return p }
-        if p.t == c.t_void || p.t == c.t_never { return c.bad_val(e.pos, "an error needs a payload value") }
-        c.consume(x, p)                                        // the error owns its payload: `return !!Error(err)` passes an error on
-        return val(p.v, c.err_of(p.t))
+        if op.kind == ExprKind::struct_lit && op.ty != 0 && op.ct_for == 0 && op.names.len() == 1 && op.names.as_slice()[0] == "__data" {
+            t := c.rt(op.ty)
+            if c.failed { return val("undef", c.t_never) }
+            x := op.args.as_slice()[0]
+            mut p := c.expr(x, t)
+            if c.failed { return p }
+            p = c.conv(p, t, e.pos)
+            c.consume(x, p)                                    // the error owns its payload
+            return val(p.v, c.err_of(t))
+        }
+        id := c.err_ctor_of(e.a)
+        if id == 0 { return c.expr(e.a, hint) }
+        f := c.ast.fun(id)
+        mut sub := Subst { .. }
+        if c.ekind(op.a) == ExprKind::index {
+            mut tps: Vector[Text]
+            for g in f.generics { if !g.is_const && !g.variadic { tps.push_back(g.name) } }
+            c.type_args(op.a, id, &tps, &sub)
+        } else if c.ekind(op.a) == ExprKind::type_value {        // !!Error[u8](5): parsed as the type Error[u8]
+            te := c.ast.ty(c.e(op.a).ty)
+            mut k: usize = 0
+            for g in f.generics {
+                if g.is_const || g.variadic { continue }
+                if k >= te.args.len() { break }
+                sub.set(g.name, c.rt(te.args.as_slice()[k]))
+                k += 1
+            }
+            if te.args.len() > k { return c.bad_val(e.pos, "'$(f.name)' takes $(k) type argument(s), found $(te.args.len())") }
+        } else if ph != 0 && f.ret != 0 && c.ast.ty(f.ret).kind == TypeKind::error {            // -> !!T: T is what the caller returns
+            r := c.ast.ty(c.ast.ty(f.ret).inner)
+            if r.kind == TypeKind::named && r.args.len() == 0 { for g in f.generics { if g.name == r.name && !g.is_const { sub.set(g.name, ph) } } }
+        }
+        if c.failed { return val("undef", c.t_never) }
+        c.check_visible(id, e.pos, 0)
+        if c.rec_more() { c.rec_func(id, c.epos(op.a), f.name) }
+        c.err_ctor_ok = id
+        v := c.finish_call(id, &sub, 0, none, &op.args, &op.names, e.pos, hint)
+        c.err_ctor_ok = 0
+        if !c.failed && c.k(v.t) != Kind::error { return c.bad_val(e.pos, "error constructor '$(f.name)' has to return an error (`-> !!T`), not a '$(c.show(v.t))'") }
+        return v
+    }
+    // the error constructor that `!!X(...)` calls (0: X is none)
+    func err_ctor_of(i: usize) -> usize {
+        x := c.e(i)
+        if x.kind != ExprKind::call { return 0 }
+        callee := c.e(x.a)
+        mut id: usize = 0
+        if callee.kind == ExprKind::ident { id = c.lookup_func(if callee.path.len() > 1 then join_path(&callee.path) else callee.s) }
+        else if callee.kind == ExprKind::index { id = c.indexed_func(x.a) }
+        else if callee.kind == ExprKind::type_value && callee.ty != 0 && c.ast.ty(callee.ty).kind == TypeKind::named { id = c.lookup_func(c.ast.ty(callee.ty).name) }      // Error[u8]
+        return if id != 0 && c.ast.fun(id).is_err_ctor then id else 0
     }
 
     // `expr else handler`

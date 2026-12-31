@@ -1,0 +1,29 @@
+// methods, static functions and functions with errors (!!E), run at compile time
+struct Vec2 { x: i32, y: i32 }
+for v: Vec2 => {
+    pub func len2() -> i32 { return v.x * v.x + v.y * v.y }
+    pub func scaled(k: i32) -> Vec2 { return Vec2 { x: v.x * k, y: v.y * k } }
+}
+for *mut v: Vec2 => { pub func grow() { v.x += 1; v.y += 1 } }
+for static Vec2 => { pub func unit() -> Vec2 { return Vec2 { x: 1, y: 0 } } }
+for n: i32 => { pub func twice() -> i32 { return n * 2 } }
+func digit(ch: u8) -> i32, !!str {
+    if ch < '0' as u8 || ch > '9' as u8 { return !!Error("not a digit: $(ch as char)") }
+    return (ch - '0' as u8) as i32
+}
+func parse(s: str[u8]) -> i32, !!str {
+    mut n := 0
+    for i in 0..s.len { d := digit(s.data[i]) else { return !!Error(err) }; n = n * 10 + d }
+    return n
+}
+func safe(s: str[u8]) -> i32 { return parse(s) else e { return -1 } }
+func area() -> i32 { mut v := Vec2 { x: 3, y: 4 }; v.grow(); v.grow(); return v.len2() + Vec2::unit().len2() + Vec2.unit().scaled(5).x + (7).twice() }
+const A := area()
+const P := parse("1234")
+const Q := safe("12x")
+const R := parse("99") else { 0 }
+const S := parse("9z") else { 7 }
+const T := if A > 10 then "big" else "small"
+const CRCISH: [4]u32 = [1, 2, 3, 4]
+const U := CRCISH[2]
+func main() { println(A, " ", P, " ", Q, " ", R, " ", S, " ", T, " ", U) }

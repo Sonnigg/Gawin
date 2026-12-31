@@ -1,47 +1,1090 @@
 //@none-x64
-// A minimal Gawin kernel: boots in QEMU (or GRUB / Limine via Multiboot), talks over the serial port.
+// A small graphical Gawin kernel for QEMU: 1024 x 768 pixels with 32-bit colour, windows, a mouse, a clock, a shell, files,
+// the Gawin Editor (with Gawin's colours), and programs as ELF executables.
+// It does everything itself: the graphics card (Bochs VBE, QEMU's standard VGA), the font (font.gw), the PS/2 keyboard and
+// mouse, the clock of the PC, loading programs. Nothing of std (no println, no heap, no Vector): only `metal` for the
+// port I/O, and plain Gawin.
 //
-//   gawinc --target none-x64 kernel.gw
-//   qemu-system-x86_64 -kernel kernel.elf -serial stdio -display none
+//   gawinc build --target none-x64 kernel.gw
+//   gawinc build --target none-x64 --linker-script apps/app.ld --entry app_main -o guess.elf apps/guess.gw
+//   qemu-system-x86_64 -kernel kernel.elf -initrd "guess.elf,apps/guess.gw"
 //
-//   gawinc --target none-arm64 kernel.gw
-//   qemu-system-aarch64 -M virt -cpu cortex-a57 -kernel kernel.elf -serial stdio -display none
+// (build.ps1 / build.sh do all three.) Every file after -initrd is a file in the kernel. Click into the QEMU window to use the
+// mouse (Ctrl+Alt+G lets it go again); drag windows by their title bar. In the terminal: help.
 import metal
+import "font.gw"
+import "api.gw"
 
-func banner() {
-    println("Gawin kernel - target $(__TARGET)")
-    unsafe {
-        const if __ARCH == "x86_64" {
-            magic := metal::multiboot_magic()
-            println("booted by a Multiboot loader: $(magic == 0x2BADB002)")
-            println("paging enabled: $((metal::read_cr0() >> 31) & 1 == 1)")
+const W: i32 = 1024
+const H: i32 = 768
+const BAR_H: i32 = 26
+const TITLE_H: i32 = 24
+// memory, by hand (there is no allocator): the kernel itself is at 1 MiB
+const BACK: usize = 0x01000000                  // 16 MiB: the picture is put together here, then copied to the screen
+const MANDEL: usize = 0x01400000                // 20 MiB: the Mandelbrot picture
+const FS_BASE: usize = 0x02000000               // 32 MiB: the contents of the files
+const FS_END: usize = 0x03000000
+const EDIT_BASE: usize = 0x03000000             // 48 MiB: the text in the editor
+const EDIT_CAP: usize = 0x00800000
+const APP_BASE: usize = 0x04000000              // 64 MiB to 128 MiB: programs
+const APP_END: usize = 0x08000000
+const MW: i32 = 360
+const MH: i32 = 240
+
+mut lfb: usize = 0                              // the screen's memory (the card's BAR 0)
+
+// ---------------------------------------------------------------- pixels
+
+mut clip_x0: i32 = 0
+mut clip_y0: i32 = 0
+mut clip_x1: i32 = W
+mut clip_y1: i32 = H
+
+func back() -> ptr[u32] { return unsafe { BACK as ptr[u32] } }
+func bytes(at: usize) -> ptr[u8] { return unsafe { at as ptr[u8] } }
+func rgb(r: u32, g: u32, b: u32) -> u32 { return (r << 16) | (g << 8) | b }
+func mix(a: u32, b: u32, t: u32) -> u32 {                  // a and b mixed: t of 255 parts b
+    r := (((a >> 16) & 255) * (255 - t) + ((b >> 16) & 255) * t) / 255
+    g := (((a >> 8) & 255) * (255 - t) + ((b >> 8) & 255) * t) / 255
+    bl := ((a & 255) * (255 - t) + (b & 255) * t) / 255
+    return rgb(r, g, bl)
+}
+func fill(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    x0 := if x > clip_x0 then x else clip_x0
+    y0 := if y > clip_y0 then y else clip_y0
+    x1 := if x + w < clip_x1 then x + w else clip_x1
+    y1 := if y + h < clip_y1 then y + h else clip_y1
+    if x0 >= x1 || y0 >= y1 { return }
+    p := back()
+    for yy in y0..y1 {
+        row := (yy * W) as usize
+        for xx in x0..x1 { unsafe { p[row + xx as usize] = c } }
+    }
+}
+func shade(x: i32, y: i32, w: i32, h: i32) {               // darker: a shadow
+    x0 := if x > clip_x0 then x else clip_x0
+    y0 := if y > clip_y0 then y else clip_y0
+    x1 := if x + w < clip_x1 then x + w else clip_x1
+    y1 := if y + h < clip_y1 then y + h else clip_y1
+    if x0 >= x1 || y0 >= y1 { return }
+    p := back()
+    for yy in y0..y1 {
+        row := (yy * W) as usize
+        for xx in x0..x1 { unsafe { c := p[row + xx as usize]; p[row + xx as usize] = (c >> 1) & 0x7F7F7F } }
+    }
+}
+func frame(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    fill(x, y, w, 1, c)
+    fill(x, y + h - 1, w, 1, c)
+    fill(x, y, 1, h, c)
+    fill(x + w - 1, y, 1, h, c)
+}
+func glyph(x: i32, y: i32, ch: u8, c: u32) {
+    if ch < 32 || ch > 126 { return }
+    if x + 8 <= clip_x0 || x >= clip_x1 || y + 16 <= clip_y0 || y >= clip_y1 { return }
+    base := (ch - 32) as usize * 32
+    p := back()
+    for row in 0..16 as usize {
+        yy := y + row as i32
+        if yy < clip_y0 || yy >= clip_y1 { continue }
+        for half in 0..2 as usize {
+            bits := font::GLYPHS[base + row * 2 + half]
+            if bits == 0 { continue }
+            for k in 0..4 as usize {
+                a := (bits >> (6 - 2 * k) as u8) & 3
+                xx := x + (half * 4 + k) as i32
+                if a == 0 || xx < clip_x0 || xx >= clip_x1 { continue }
+                at := (yy * W + xx) as usize
+                unsafe { p[at] = if a == 3 then c else mix(p[at], c, a as u32 * 85) }
+            }
         }
-        const if __ARCH == "aarch64" {
-            println("exception level: EL$(metal::current_el())")
+    }
+}
+func text(x: i32, y: i32, s: str, c: u32) { for i in 0..s.len { glyph(x + (i * 8) as i32, y, s.data[i], c) } }
+
+// a line of text put together in a buffer (there is no heap for "$(...)")
+mut lb: [96]u8
+mut lb_len: usize = 0
+func lb_clear() { lb_len = 0 }
+func lb_char(c: u8) { if lb_len < 96 { lb[lb_len] = c; lb_len += 1 } }
+func lb_str(s: str) { for i in 0..s.len { lb_char(s.data[i]) } }
+func lb_bytes(at: usize, n: usize) { p := bytes(at); for i in 0..n { lb_char(unsafe { p[i] }) } }
+func lb_num(n: u64) {
+    mut d: [20]u8
+    mut k: usize = 0
+    mut v := n
+    for true { d[k] = ('0' as u8) + (v % 10) as u8; k += 1; v = v / 10; if v == 0 { break } }
+    for k > 0 { k -= 1; lb_char(d[k]) }
+}
+func lb_two(n: u8) { lb_char('0' as u8 + n / 10); lb_char('0' as u8 + n % 10) }
+func lb_hex(n: u64) {
+    lb_str("0x")
+    mut started := false
+    mut i: u64 = 16
+    for i > 0 {
+        i -= 1
+        d := ((n >> (i * 4)) & 15) as u8
+        if d != 0 || started || i == 0 { started = true; lb_char(if d < 10 then '0' as u8 + d else 'A' as u8 + d - 10) }
+    }
+}
+func lb_draw(x: i32, y: i32, c: u32) { for i in 0..lb_len { glyph(x + (i * 8) as i32, y, lb[i], c) } }
+
+// ---------------------------------------------------------------- the graphics card
+
+func pci_read(bus: u32, dev: u32, fun: u32, reg: u32) -> u32 {
+    unsafe {
+        metal::outl(0xCF8, 0x80000000 | (bus << 16) | (dev << 11) | (fun << 8) | (reg & 0xFC))
+        return metal::inl(0xCFC)
+    }
+}
+func vbe_write(index: u16, value: u16) { unsafe { metal::outw(0x01CE, index); metal::outw(0x01CF, value) } }
+func vbe_read(index: u16) -> u16 { unsafe { metal::outw(0x01CE, index); return metal::inw(0x01CF) } }
+// QEMU's standard VGA (PCI 1234:1111) with the Bochs VBE registers: the screen's memory is in its BAR 0
+func start_graphics() -> bool {
+    if (vbe_read(0) & 0xFFF0) != 0xB0C0 { return false }
+    for dev in 0..32 {
+        if pci_read(0, dev as u32, 0, 0) == 0x11111234 { lfb = (pci_read(0, dev as u32, 0, 0x10) & 0xFFFFFFF0) as usize }
+    }
+    if lfb == 0 { return false }
+    vbe_write(4, 0)                             // off
+    vbe_write(1, W as u16)
+    vbe_write(2, H as u16)
+    vbe_write(3, 32)
+    vbe_write(4, 0x41)                          // on, with the linear framebuffer
+    return true
+}
+func show(x: i32, y: i32, w: i32, h: i32) {                // that part of the picture to the screen
+    x0 := if x > 0 then x else 0
+    y0 := if y > 0 then y else 0
+    x1 := if x + w < W then x + w else W
+    y1 := if y + h < H then y + h else H
+    if x0 >= x1 || y0 >= y1 { return }
+    p := back()
+    s := unsafe { lfb as ptr[u32] }
+    for yy in y0..y1 {
+        row := (yy * W) as usize
+        for xx in x0..x1 { unsafe { s[row + xx as usize] = p[row + xx as usize] } }
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+const LIGHTS: [3]u32 = [0xF87171, 0xFBBF24, 0x4ADE80]
+const TERMINAL: usize = 0
+const PICTURE: usize = 1
+const SYSTEM: usize = 2
+const EDITOR: usize = 3
+const NWIN: usize = 4
+struct Win { x: i32, y: i32, w: i32, h: i32, shown: bool }
+mut wins: [NWIN]Win
+mut order: [NWIN]usize                          // from the back to the front
+mut focus: usize = TERMINAL
+
+func start_windows() {
+    wins[TERMINAL] = Win { x: 30, y: 50, w: 600, h: 420, shown: true }
+    wins[PICTURE] = Win { x: 630, y: 90, w: MW + 2, h: MH + TITLE_H + 1, shown: true }
+    wins[SYSTEM] = Win { x: 650, y: 470, w: 340, h: 200, shown: true }
+    wins[EDITOR] = Win { x: 110, y: 120, w: 660, h: 560, shown: false }
+    order[0] = EDITOR
+    order[1] = SYSTEM
+    order[2] = PICTURE
+    order[3] = TERMINAL
+}
+
+// ---------------------------------------------------------------- files (in memory; the ones QEMU was given with -initrd, and the editor's)
+
+const MAX_FILES: usize = 32
+const NAME_MAX: usize = 32
+struct File { used: bool, name: [NAME_MAX]u8, name_len: usize, at: usize, len: usize }
+mut files: [MAX_FILES]File
+mut fs_top: usize = FS_BASE
+
+// space for n bytes of file contents (it is never given back: there is enough)
+func fs_take(n: usize) -> usize {
+    if fs_top + n > FS_END { return 0 }
+    at := fs_top
+    fs_top = (fs_top + n + 15) & ~(15 as usize)
+    return at
+}
+func name_is(f: &File, at: usize, n: usize) -> bool {      // is the file's name the n bytes at `at`?
+    if f.name_len != n { return false }
+    p := bytes(at)
+    for i in 0..n { if f.name[i] != unsafe { p[i] } { return false } }
+    return true
+}
+func find_file(at: usize, n: usize) -> i32 {
+    for i in 0..MAX_FILES { if files[i].used && name_is(&files[i], at, n) { return i as i32 } }
+    return -1
+}
+// a new file (or the old one of that name, emptied) with these contents
+func make_file(name_at: usize, name_len: usize, data: usize, len: usize) -> i32 {
+    mut i := find_file(name_at, name_len)
+    if i < 0 {
+        for k in 0..MAX_FILES { if !files[k].used { i = k as i32; break } }
+        if i < 0 { return -1 }
+    }
+    at := fs_take(len)
+    if at == 0 && len > 0 { return -1 }
+    f := i as usize
+    files[f].used = true
+    n := if name_len < NAME_MAX then name_len else NAME_MAX
+    p := bytes(name_at)
+    for k in 0..n { files[f].name[k] = unsafe { p[k] } }
+    files[f].name_len = n
+    src := bytes(data)
+    dst := bytes(at)
+    for k in 0..len { unsafe { dst[k] = src[k] } }
+    files[f].at = at
+    files[f].len = len
+    return i
+}
+func make_file_str(name: str, content: str) { unsafe { make_file(name.data.data as usize, name.len, content.data.data as usize, content.len) } }
+
+// the files of the Multiboot modules (QEMU: -initrd "a.elf,b.gw"); a module's text is its path: its name is the last part
+func load_modules() {
+    unsafe {
+        mb := metal::multiboot_info() as usize
+        if mb == 0 || (metal::mmio_read32(mb) & 8) == 0 { return }
+        count := metal::mmio_read32(mb + 20) as usize
+        list := metal::mmio_read32(mb + 24) as usize
+        for k in 0..count {
+            m := list + k * 16
+            start := metal::mmio_read32(m) as usize
+            end := metal::mmio_read32(m + 4) as usize
+            text := metal::mmio_read32(m + 8) as usize
+            mut n: usize = 0
+            if text != 0 { for bytes(text)[n] != 0 && bytes(text)[n] != ' ' as u8 { n += 1 } }
+            mut from: usize = 0
+            for i in 0..n { c := bytes(text)[i]; if c == '/' as u8 || c == '\\' as u8 { from = i + 1 } }
+            if n - from == 0 { make_file_str("module", ""); continue }
+            make_file(text + from, n - from, start, end - start)
         }
     }
 }
 
-// a tiny command loop on the serial console
-func shell() {
-    for {
-        line := preadln("gawin> ")
-        cmd := line.trim()
-        match cmd {
-            "help" then println("commands: help, mem, halt")
-            "mem" then {
-                mut v := core::vector::Vector[i32]::new() else { println("out of memory: $(err)"); return }
-                for i in 0..1000 { v.push_back(i) }
-                println("allocated a vector of $(v.len()) numbers on the kernel heap")
+const README: str = "This is the Gawin kernel.\n\nEverything here is written in Gawin, without its std: the screen,\nthe font, the mouse and keyboard, these files, and the editor you\nare reading this in.\n\nIn the terminal:\n  ls              the files\n  edit <file>     opens (or makes) a file in the Gawin Editor\n  run <file.elf>  starts a program (see apps/ and api.gw)\n\nIn the editor: arrows, Home, End, Page Up/Down, Ctrl+S saves, Esc closes.\n"
+const HELLO: str = "// A Gawin program for the kernel: see apps/guess.gw for one that runs here.\nimport \"../api.gw\"\n\n__ABI func app_main(k: &api::Api) -> i32 {\n    k.print(\"Hello from an ELF program!\\n\")\n    for i in 1..=5 {\n        k.number(i * i)\n        k.print(\" \")\n    }\n    return 0                // 'run' shows it\n}\n\nfunc main() { }\n"
+
+// ---------------------------------------------------------------- the terminal
+
+const COLS: usize = 73
+const ROWS: usize = 24
+mut grid: [1752]u8                              // COLS * ROWS characters
+mut tint: [1752]u8                              // and their colours (an index into PALETTE)
+const PALETTE: [5]u32 = [0xD8DEE9, 0xA3E635, 0xFBBF24, 0x67E8F9, 0xF87171]
+mut ink: u8 = 0
+mut typed_ink: u8 = 0
+mut trow: usize = 0
+mut tcol: usize = 0
+
+func term_scroll() {
+    for i in 0..(ROWS - 1) * COLS { grid[i] = grid[i + COLS]; tint[i] = tint[i + COLS] }
+    for i in (ROWS - 1) * COLS..ROWS * COLS { grid[i] = ' ' as u8 }
+    trow = ROWS - 1
+}
+func term_newline() { tcol = 0; trow += 1; if trow >= ROWS { term_scroll() } }
+func term_put(c: u8) {
+    if c == 10 { term_newline(); return }
+    if c == 9 { term_put(' ' as u8); term_put(' ' as u8); return }
+    if c < 32 || c > 126 { return }
+    grid[trow * COLS + tcol] = c
+    tint[trow * COLS + tcol] = ink
+    tcol += 1
+    if tcol >= COLS { term_newline() }
+}
+func term_write(s: str) { for i in 0..s.len { term_put(s.data[i]) } }
+func term_line(s: str) { term_write(s); term_newline() }
+func term_lb() { for i in 0..lb_len { term_put(lb[i]) }; term_newline() }
+func term_clear() { for i in 0..ROWS * COLS { grid[i] = ' ' as u8 }; trow = 0; tcol = 0 }
+
+// ---------------------------------------------------------------- the editor
+
+mut ed_file: i32 = -1                           // which file
+mut ed_len: usize = 0
+mut ed_cur: usize = 0                           // the cursor: a place in the text
+mut ed_top: usize = 0                           // the first line that is shown
+mut ed_left: usize = 0                          // the first column that is shown
+mut ed_dirty: bool = false
+mut ed_warned: bool = false                     // Esc once with changes: say so
+mut ed_note: str = ""
+
+func ed() -> ptr[u8] { return bytes(EDIT_BASE) }
+func ed_at(i: usize) -> u8 { return unsafe { ed()[i] } }
+func ed_rows() -> usize { return ((wins[EDITOR].h - TITLE_H - 32) / 16) as usize }
+func ed_cols() -> usize { return ((wins[EDITOR].w - 16 - 48) / 8) as usize }
+func line_start(at: usize) -> usize { mut i := at; for i > 0 && ed_at(i - 1) != 10 { i -= 1 }; return i }
+func line_end(at: usize) -> usize { mut i := at; for i < ed_len && ed_at(i) != 10 { i += 1 }; return i }
+func line_of(at: usize) -> usize { mut n: usize = 0; for i in 0..at { if ed_at(i) == 10 { n += 1 } }; return n }
+
+func open_editor(name_at: usize, name_len: usize) {
+    mut i := find_file(name_at, name_len)
+    if i < 0 { i = make_file(name_at, name_len, 0, 0) }
+    if i < 0 { term_line("no room for another file"); return }
+    f := i as usize
+    if files[f].len > EDIT_CAP { term_line("that file is too big for the editor"); return }
+    ed_file = i
+    ed_len = files[f].len
+    src := bytes(files[f].at)
+    for k in 0..ed_len { unsafe { ed()[k] = src[k] } }
+    ed_cur = 0
+    ed_top = 0
+    ed_left = 0
+    ed_dirty = false
+    ed_warned = false
+    ed_note = "Ctrl+S saves, Esc closes"
+    wins[EDITOR].shown = true
+    to_front(EDITOR)
+}
+func save_editor() {
+    if ed_file < 0 { return }
+    f := ed_file as usize
+    i := make_file(&files[f].name as ptr[u8] as usize, files[f].name_len, EDIT_BASE, ed_len)
+    if i < 0 { ed_note = "not saved: the file memory is full"; return }
+    ed_dirty = false
+    ed_warned = false
+    ed_note = "saved"
+}
+func close_editor() {
+    wins[EDITOR].shown = false
+    ed_file = -1
+    if focus == EDITOR { focus = TERMINAL }
+    redraw(0, 0, W, H)
+}
+func ed_insert(c: u8) {
+    if ed_len >= EDIT_CAP { return }
+    mut i := ed_len
+    for i > ed_cur { unsafe { ed()[i] = ed()[i - 1] }; i -= 1 }
+    unsafe { ed()[ed_cur] = c }
+    ed_len += 1
+    ed_cur += 1
+    ed_dirty = true
+}
+func ed_delete(at: usize) {                                 // the character at `at`
+    if at >= ed_len { return }
+    for i in at..ed_len - 1 { unsafe { ed()[i] = ed()[i + 1] } }
+    ed_len -= 1
+    ed_dirty = true
+}
+// the cursor to the same column of another line
+func ed_go_line(down: bool) {
+    s := line_start(ed_cur)
+    colm := ed_cur - s
+    if down {
+        e := line_end(ed_cur)
+        if e >= ed_len { return }
+        ns := e + 1
+        ne := line_end(ns)
+        ed_cur = if ns + colm < ne then ns + colm else ne
+    } else {
+        if s == 0 { return }
+        ps := line_start(s - 1)
+        ed_cur = if ps + colm < s - 1 then ps + colm else s - 1
+    }
+}
+// the shown lines follow the cursor
+func ed_follow() {
+    ln := line_of(ed_cur)
+    rows := ed_rows()
+    if ln < ed_top { ed_top = ln }
+    if ln >= ed_top + rows { ed_top = ln - rows + 1 }
+    colm := ed_cur - line_start(ed_cur)
+    cols := ed_cols()
+    if colm < ed_left { ed_left = colm }
+    if colm >= ed_left + cols { ed_left = colm - cols + 1 }
+}
+
+// Gawin's colours
+const KEYWORDS: str = " func mut return if else for in match then struct enum variant import module const unsafe pub exposed true false type default break continue defer none for static and or as sizeof "
+const TYPES: str = " i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 usize isize f32 f64 bool char str void ptr Vector String Text "
+const C_TEXT: u32 = 0xD8DEE9
+const C_KEYWORD: u32 = 0xC792EA
+const C_TYPE: u32 = 0x82AAFF
+const C_STRING: u32 = 0xC3E88D
+const C_NUMBER: u32 = 0xF78C6C
+const C_COMMENT: u32 = 0x697098
+const C_INTRINSIC: u32 = 0xFFCB6B
+const C_FUNC: u32 = 0x89DDFF
+
+func is_word_char(c: u8) -> bool { return (c >= 'a' as u8 && c <= 'z' as u8) || (c >= 'A' as u8 && c <= 'Z' as u8) || (c >= '0' as u8 && c <= '9' as u8) || c == '_' as u8 }
+// is the word at `at` (n bytes) in the list (" a b c ")?
+func in_list(list: str, at: usize, n: usize) -> bool {
+    mut i: usize = 0
+    for i + n + 1 < list.len {
+        if list.data[i] == ' ' as u8 && list.data[i + n + 1] == ' ' as u8 {
+            mut same := true
+            for k in 0..n { if list.data[i + 1 + k] != ed_at(at + k) { same = false; break } }
+            if same { return true }
+        }
+        i += 1
+    }
+    return false
+}
+func gawin_file() -> bool {
+    if ed_file < 0 { return false }
+    f := ed_file as usize
+    n := files[f].name_len
+    return n > 3 && files[f].name[n - 3] == '.' as u8 && files[f].name[n - 2] == 'g' as u8 && files[f].name[n - 1] == 'w' as u8
+}
+// one line of text from `s` to `e`, coloured, from column ed_left on
+func draw_code_line(x: i32, y: i32, s: usize, e: usize, cols: usize) {
+    colour := gawin_file()
+    mut i := s
+    for i < e {
+        c := ed_at(i)
+        mut n: usize = 1
+        mut col := C_TEXT
+        if colour {
+            if c == '/' as u8 && i + 1 < e && ed_at(i + 1) == '/' as u8 { n = e - i; col = C_COMMENT }
+            else if c == '"' as u8 || c == '\'' as u8 {
+                n = 1
+                for i + n < e && ed_at(i + n) != c { if ed_at(i + n) == '\\' as u8 { n += 1 }; n += 1 }
+                if i + n < e { n += 1 }
+                col = C_STRING
             }
-            "halt" then { println("bye"); return }
-            "" then {}
-            default then println("unknown command '$(cmd)' (try help)")
+            else if c >= '0' as u8 && c <= '9' as u8 { for i + n < e && is_word_char(ed_at(i + n)) { n += 1 }; col = C_NUMBER }
+            else if is_word_char(c) {
+                for i + n < e && is_word_char(ed_at(i + n)) { n += 1 }
+                col = if n > 2 && c == '_' as u8 && ed_at(i + 1) == '_' as u8 then C_INTRINSIC
+                    else if in_list(KEYWORDS, i, n) then C_KEYWORD
+                    else if in_list(TYPES, i, n) then C_TYPE
+                    else if i + n < e && (ed_at(i + n) == '(' as u8 || ed_at(i + n) == '[' as u8) then C_FUNC
+                    else C_TEXT
+            }
+        }
+        for k in 0..n {
+            column := i + k - s
+            if column >= ed_left && column < ed_left + cols { glyph(x + ((column - ed_left) * 8) as i32, y, ed_at(i + k), col) }
+        }
+        i += n
+    }
+}
+func draw_editor(w: &Win, active: bool) {
+    fill(w.x + 1, w.y + TITLE_H, 46, w.h - TITLE_H - 1, 0x0D1117)
+    rows := ed_rows()
+    cols := ed_cols()
+    tx := w.x + 52
+    ty := w.y + TITLE_H + 6
+    mut at: usize = 0
+    mut ln: usize = 0
+    for ln < ed_top && at < ed_len { if ed_at(at) == 10 { ln += 1 }; at += 1 }
+    cur_line := line_of(ed_cur)
+    for r in 0..rows {
+        if at > ed_len || (at == ed_len && ln > 0 && (ed_len == 0 || ed_at(ed_len - 1) != 10) && r > 0) { break }
+        y := ty + (r * 16) as i32
+        lb_clear()
+        num := ln + 1
+        if num < 1000 { lb_char(' ' as u8) }
+        if num < 100 { lb_char(' ' as u8) }
+        if num < 10 { lb_char(' ' as u8) }
+        lb_num(num as u64)
+        lb_draw(w.x + 6, y, if ln == cur_line then 0xE2E8F0 else 0x4B5563)
+        if ln == cur_line { fill(tx - 4, y, w.w - 56, 16, 0x1A2333) }
+        e := line_end(at)
+        draw_code_line(tx, y, at, e, cols)
+        if active && ln == cur_line {
+            colm := ed_cur - at
+            if colm >= ed_left && colm <= ed_left + cols { fill(tx + ((colm - ed_left) * 8) as i32, y, 2, 16, 0xFBBF24) }
+        }
+        if e >= ed_len { break }
+        at = e + 1
+        ln += 1
+    }
+    // the status line
+    sy := w.y + w.h - 22
+    fill(w.x + 1, sy, w.w - 2, 21, 0x1E293B)
+    lb_clear()
+    lb_str("line "); lb_num((cur_line + 1) as u64); lb_str(", column "); lb_num((ed_cur - line_start(ed_cur) + 1) as u64)
+    lb_str("   "); lb_num(ed_len as u64); lb_str(" bytes")
+    if ed_dirty { lb_str("   (changed)") }
+    lb_draw(w.x + 8, sy + 3, 0xCBD5E1)
+    text(w.x + w.w - 8 - (ed_note.len * 8) as i32, sy + 3, ed_note, 0x94A3B8)
+}
+// a key in the editor (`special` for the keys after 0xE0)
+func editor_key(ch: u8, code: u8, special: bool, ctrl: bool) {
+    if special {
+        if code == 0x48 { ed_go_line(false) }
+        else if code == 0x50 { ed_go_line(true) }
+        else if code == 0x4B { if ed_cur > 0 { ed_cur -= 1 } }
+        else if code == 0x4D { if ed_cur < ed_len { ed_cur += 1 } }
+        else if code == 0x47 { ed_cur = line_start(ed_cur) }
+        else if code == 0x4F { ed_cur = line_end(ed_cur) }
+        else if code == 0x49 { for k in 0..ed_rows() { ed_go_line(false) } }
+        else if code == 0x51 { for k in 0..ed_rows() { ed_go_line(true) } }
+        else if code == 0x53 { ed_delete(ed_cur) }
+        else { return }
+    } else if ctrl && code == 0x1F { save_editor() }
+    else if code == 0x01 {                                      // Esc
+        if ed_dirty && !ed_warned { ed_warned = true; ed_note = "not saved: Esc again closes anyway" }
+        else { close_editor(); return }
+    }
+    else if code == 0x0F { for k in 0..4 { ed_insert(' ' as u8) } }      // Tab: four spaces
+    else if ch == 10 {                                          // a new line, as far in as this one (further after a `{`)
+        s := line_start(ed_cur)
+        mut n: usize = 0
+        for s + n < ed_cur && ed_at(s + n) == ' ' as u8 { n += 1 }
+        mut b := ed_cur
+        for b > s && ed_at(b - 1) == ' ' as u8 { b -= 1 }
+        if b > s && ed_at(b - 1) == '{' as u8 { n += 4 }
+        ed_insert(10)
+        for k in 0..n { ed_insert(' ' as u8) }
+    }
+    else if ch == '}' as u8 {                                   // a `}` at the start of a line goes back one step
+        s := line_start(ed_cur)
+        mut only_spaces := ed_cur - s >= 4
+        for i in s..ed_cur { if ed_at(i) != ' ' as u8 { only_spaces = false } }
+        if only_spaces { for k in 0..4 { ed_cur -= 1; ed_delete(ed_cur) } }
+        ed_insert(ch)
+    }
+    else if ch == 8 { if ed_cur > 0 { ed_cur -= 1; ed_delete(ed_cur) } }
+    else if ch != 0 && !ctrl { ed_insert(ch); if ed_note.len > 0 { ed_note = "" } }
+    else { return }
+    ed_follow()
+    redraw_window(EDITOR)
+}
+
+// ---------------------------------------------------------------- the Mandelbrot set
+
+func mandel_color(n: i32, max: i32) -> u32 {
+    if n >= max { return 0x0B1020 }
+    t := (n * 255 / max) as u32
+    return mix(mix(0x1E3A8A, 0x22D3EE, if t * 3 > 255 then 255 else t * 3), 0xFDE047, if t > 128 then (t - 128) * 2 else 0)
+}
+mut zoom: f64 = 1.0
+func render_mandel() {
+    p := unsafe { MANDEL as ptr[u32] }
+    max := 80
+    for y in 0..MH {
+        for x in 0..MW {
+            cr := -0.6 + (x as f64 - MW as f64 / 2.0) * 3.2 / (MW as f64 * zoom)
+            ci := (y as f64 - MH as f64 / 2.0) * 2.4 / (MH as f64 * zoom)
+            mut zr := 0.0
+            mut zi := 0.0
+            mut n := 0
+            for n < max && zr * zr + zi * zi < 4.0 {
+                t := zr * zr - zi * zi + cr
+                zi = 2.0 * zr * zi + ci
+                zr = t
+                n += 1
+            }
+            unsafe { p[(y * MW + x) as usize] = mandel_color(n, max) }
         }
     }
+}
+
+// ---------------------------------------------------------------- drawing it all
+
+mut mouse_x: i32 = W / 2
+mut mouse_y: i32 = H / 2
+mut ticks_at_start: u64 = 0
+mut mem_mib: u64 = 0
+mut clock: [19]u8                               // "2026-12-31 14:05:09"
+
+const CURSOR: [19]u16 = [0x0001, 0x0003, 0x0007, 0x000F, 0x001F, 0x003F, 0x007F, 0x00FF, 0x01FF, 0x03FF, 0x07FF, 0x0FFF, 0x007F, 0x00F7, 0x00F3, 0x01E1, 0x01E0, 0x03C0, 0x01C0]
+func draw_cursor() {
+    for row in 0..19 {
+        bits := CURSOR[row]
+        for k in 0..12 {
+            if ((bits >> k as u16) & 1) == 0 { continue }
+            edge := k == 0 || ((bits >> (k + 1) as u16) & 1) == 0 || row == 0 || row == 18 || ((CURSOR[row - 1] >> k as u16) & 1) == 0 || ((CURSOR[row + 1] >> k as u16) & 1) == 0
+            fill(mouse_x + k as i32, mouse_y + row as i32, 1, 1, if edge then 0x000000 else 0xFFFFFF)
+        }
+    }
+}
+func draw_title(i: usize, x: i32, y: i32) {
+    if i == TERMINAL { text(x, y, "Terminal", 0xFFFFFF) }
+    else if i == PICTURE { text(x, y, "Mandelbrot", 0xFFFFFF) }
+    else if i == SYSTEM { text(x, y, "System", 0xFFFFFF) }
+    else {
+        lb_clear()
+        lb_str("Gawin Editor - ")
+        if ed_file >= 0 { f := ed_file as usize; for k in 0..files[f].name_len { lb_char(files[f].name[k]) } }
+        if ed_dirty { lb_str(" *") }
+        lb_draw(x, y, 0xFFFFFF)
+    }
+}
+func draw_window(i: usize) {
+    w := wins[i]
+    if !w.shown { return }
+    shade(w.x + 6, w.y + 6, w.w, w.h)
+    active := i == focus
+    fill(w.x, w.y, w.w, TITLE_H, if active then 0x3B4A8C else 0x4B5563)
+    dark := i == TERMINAL || i == EDITOR
+    fill(w.x, w.y + TITLE_H, w.w, w.h - TITLE_H, if dark then 0x111827 else 0xF3F4F6)
+    frame(w.x, w.y, w.w, w.h, 0x1F2937)
+    for k in 0..3 { fill(w.x + w.w - 18 - k * 16, w.y + 8, 9, 9, LIGHTS[k as usize]) }
+    draw_title(i, w.x + 10, w.y + 4)
+    cx := w.x + 8
+    cy := w.y + TITLE_H + 6
+    if i == TERMINAL {
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                ch := grid[r * COLS + c]
+                if ch != ' ' as u8 { glyph(cx + (c * 8) as i32, cy + (r * 16) as i32, ch, PALETTE[tint[r * COLS + c] as usize]) }
+            }
+        }
+        if active { fill(cx + (tcol * 8) as i32, cy + (trow * 16) as i32 + 13, 8, 2, 0xA3E635) }
+    } else if i == PICTURE {
+        p := unsafe { MANDEL as ptr[u32] }
+        x0 := w.x + 1
+        y0 := w.y + TITLE_H
+        ya := if y0 > clip_y0 then y0 else clip_y0
+        yb := if y0 + MH < clip_y1 then y0 + MH else clip_y1
+        xa := if x0 > clip_x0 then x0 else clip_x0
+        xb := if x0 + MW < clip_x1 then x0 + MW else clip_x1
+        b := back()
+        for yy in ya..yb { for xx in xa..xb { unsafe { b[(yy * W + xx) as usize] = p[((yy - y0) * MW + (xx - x0)) as usize] } } }
+    } else if i == SYSTEM {
+        lb_clear(); lb_str("screen  "); lb_num(W as u64); lb_str(" x "); lb_num(H as u64); lb_str(", 32-bit colour")
+        lb_draw(cx, cy, 0x111827)
+        lb_clear(); lb_str("frame   "); lb_hex(lfb as u64)
+        lb_draw(cx, cy + 20, 0x111827)
+        lb_clear(); lb_str("memory  "); lb_num(mem_mib); lb_str(" MiB, files "); lb_num(((fs_top - FS_BASE) / 1024) as u64); lb_str(" KiB")
+        lb_draw(cx, cy + 40, 0x111827)
+        lb_clear(); lb_str("mouse   "); lb_num(mouse_x as u64); lb_str(", "); lb_num(mouse_y as u64)
+        lb_draw(cx, cy + 60, 0x111827)
+        lb_clear(); lb_str("cycles  "); lb_num(unsafe { metal::rdtsc() } - ticks_at_start)
+        lb_draw(cx, cy + 80, 0x111827)
+        text(cx, cy + 116, "written in Gawin: no std, no heap", 0x6B7280)
+        text(cx, cy + 136, "drag a window by its title", 0x6B7280)
+    } else {
+        draw_editor(&w, active)
+    }
+}
+func draw_bar() {
+    fill(0, 0, W, BAR_H, 0x0F172A)
+    fill(0, BAR_H - 1, W, 1, 0x334155)
+    text(12, 5, "Gawin", 0xA3E635)
+    text(68, 5, "click into QEMU to use the mouse, Ctrl+Alt+G lets it go", 0x94A3B8)
+    for i in 0..19 { glyph(W - 12 - 19 * 8 + (i * 8) as i32, 5, clock[i], 0xE2E8F0) }
+}
+func redraw(x: i32, y: i32, w: i32, h: i32) {               // everything in the rectangle, then to the screen
+    clip_x0 = if x > 0 then x else 0
+    clip_y0 = if y > 0 then y else 0
+    clip_x1 = if x + w < W then x + w else W
+    clip_y1 = if y + h < H then y + h else H
+    if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 { return }
+    for yy in clip_y0..clip_y1 {                            // the desktop: from blue at the top to violet at the bottom
+        fill(clip_x0, yy, clip_x1 - clip_x0, 1, mix(0x1E3A5F, 0x5B3A7A, (yy * 255 / H) as u32))
+    }
+    draw_bar()
+    for k in 0..NWIN { draw_window(order[k]) }
+    draw_cursor()
+    show(clip_x0, clip_y0, clip_x1 - clip_x0, clip_y1 - clip_y0)
+}
+func redraw_window(i: usize) { w := wins[i]; redraw(w.x, w.y, w.w + 6, w.h + 6) }
+
+// ---------------------------------------------------------------- the clock
+
+func cmos_raw(reg: u8) -> u8 { unsafe { metal::outb(0x70, reg); return metal::inb(0x71) } }
+func cmos(reg: u8) -> u8 { v := cmos_raw(reg); return (v >> 4) * 10 + (v & 15) }
+func read_clock() -> bool {                                 // true when the clock shows another second than before
+    if (cmos_raw(0x0A) & 0x80) != 0 { return false }        // it updates just now
+    lb_clear()
+    lb_str("20"); lb_two(cmos(9)); lb_char('-' as u8); lb_two(cmos(8)); lb_char('-' as u8); lb_two(cmos(7))
+    lb_char(' ' as u8); lb_two(cmos(4)); lb_char(':' as u8); lb_two(cmos(2)); lb_char(':' as u8); lb_two(cmos(0))
+    mut changed := false
+    for i in 0..19 { if clock[i] != lb[i] { clock[i] = lb[i]; changed = true } }
+    return changed
+}
+
+// ---------------------------------------------------------------- keyboard and mouse (PS/2)
+
+func keymap(shift: bool) -> [128]u8 {                       // scan code (set 1) -> character, made by the compiler
+    mut m: [128]u8
+    digits: str = if shift then "!@#$%^&*()_+" else "1234567890-="
+    top: str = if shift then "QWERTYUIOP{}" else "qwertyuiop[]"
+    middle: str = if shift then "ASDFGHJKL:\"~" else "asdfghjkl;'`"
+    bottom: str = if shift then "|ZXCVBNM<>?" else "\\zxcvbnm,./"
+    for i in 0..digits.len { m[0x02 + i] = digits.data[i] }
+    for i in 0..top.len { m[0x10 + i] = top.data[i] }
+    for i in 0..middle.len { m[0x1E + i] = middle.data[i] }
+    for i in 0..bottom.len { m[0x2B + i] = bottom.data[i] }
+    m[0x39] = ' ' as u8
+    m[0x1C] = 10
+    m[0x0E] = 8
+    return m
+}
+const KEYS := keymap(false)
+const SHIFTED := keymap(true)
+mut shift: bool = false
+mut ctrl: bool = false
+mut extended: bool = false                      // the last byte was 0xE0
+
+func ps2_wait_write() { for i in 0..1000000 { if (unsafe { metal::inb(0x64) } & 2) == 0 { return } } }
+func ps2_wait_read() -> bool { for i in 0..100000 { if (unsafe { metal::inb(0x64) } & 1) != 0 { return true } }; return false }
+func mouse_send(v: u8) {
+    ps2_wait_write(); unsafe { metal::outb(0x64, 0xD4) }
+    ps2_wait_write(); unsafe { metal::outb(0x60, v) }
+    if ps2_wait_read() { unsafe { metal::inb(0x60) } }      // its "acknowledged"
+}
+func start_mouse() {
+    ps2_wait_write(); unsafe { metal::outb(0x64, 0xA8) }    // the second port on
+    ps2_wait_write(); unsafe { metal::outb(0x64, 0x20) }    // the controller's settings ...
+    mut cfg: u8 = 0
+    if ps2_wait_read() { cfg = unsafe { metal::inb(0x60) } }
+    cfg = cfg & 0xDF                                        // ... with the mouse's clock on
+    ps2_wait_write(); unsafe { metal::outb(0x64, 0x60) }
+    ps2_wait_write(); unsafe { metal::outb(0x60, cfg) }
+    mouse_send(0xF6)                                        // the defaults
+    mouse_send(0xF4)                                        // send movements
+}
+
+mut packet: [3]u8
+mut got: usize = 0
+mut buttons: u8 = 0
+mut dragging: bool = false
+mut drag_dx: i32 = 0
+mut drag_dy: i32 = 0
+
+func window_at(x: i32, y: i32) -> i32 {
+    mut k := NWIN
+    for k > 0 {
+        k -= 1
+        w := wins[order[k]]
+        if w.shown && x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h { return order[k] as i32 }
+    }
+    return -1
+}
+func to_front(i: usize) {
+    mut k: usize = 0
+    for order[k] != i { k += 1 }
+    for k < NWIN - 1 { order[k] = order[k + 1]; k += 1 }
+    order[NWIN - 1] = i
+    old := focus
+    focus = i
+    redraw_window(old)
+    redraw_window(i)
+}
+func mouse_byte(b: u8) {
+    if got == 0 && (b & 0x08) == 0 { return }               // not the first byte of a packet: wait for one
+    packet[got] = b
+    got += 1
+    if got < 3 { return }
+    got = 0
+    if (packet[0] & 0xC0) != 0 { return }                   // too fast: dropped
+    dx := packet[1] as i32 - (if (packet[0] & 0x10) != 0 then 256 else 0)
+    dy := packet[2] as i32 - (if (packet[0] & 0x20) != 0 then 256 else 0)
+    ox := mouse_x
+    oy := mouse_y
+    mouse_x = mouse_x + dx
+    mouse_y = mouse_y - dy
+    if mouse_x < 0 { mouse_x = 0 } else if mouse_x > W - 1 { mouse_x = W - 1 }
+    if mouse_y < 0 { mouse_y = 0 } else if mouse_y > H - 1 { mouse_y = H - 1 }
+    left := (packet[0] & 1) != 0
+    was := (buttons & 1) != 0
+    buttons = packet[0] & 7
+    if left && !was {
+        at := window_at(mouse_x, mouse_y)
+        if at >= 0 {
+            i := at as usize
+            w := wins[i]
+            if i == EDITOR && mouse_y < w.y + TITLE_H && mouse_x >= w.x + w.w - 20 && mouse_x < w.x + w.w - 8 { close_editor(); return }   // the red light
+            if i != order[NWIN - 1] { to_front(i) } else if focus != i { focus = i; redraw_window(i) }
+            if mouse_y < w.y + TITLE_H { dragging = true; drag_dx = mouse_x - w.x; drag_dy = mouse_y - w.y }
+        }
+    }
+    if !left { dragging = false }
+    if dragging {
+        i := order[NWIN - 1]
+        old := wins[i]
+        nx := mouse_x - drag_dx
+        ny0 := mouse_y - drag_dy
+        ny := if ny0 < BAR_H then BAR_H else ny0
+        wins[i].x = nx
+        wins[i].y = ny
+        x0 := if old.x < nx then old.x else nx
+        y0 := if old.y < ny then old.y else ny
+        x1 := if old.x > nx then old.x + old.w else nx + old.w
+        y1 := if old.y > ny then old.y + old.h else ny + old.h
+        redraw(x0, y0, x1 - x0 + 7, y1 - y0 + 7)
+    } else {
+        redraw(ox, oy, 13, 20)
+        redraw(mouse_x, mouse_y, 13, 20)
+    }
+    s := wins[SYSTEM]
+    redraw(s.x + 8, s.y + TITLE_H + 66, s.w - 16, 16)       // the mouse's position in the System window
+}
+
+// a byte from the keyboard: the character (0 for keys without one), and what it was
+struct Key { ch: u8, code: u8, special: bool, down: bool }
+func decode_key(b: u8) -> Key {
+    if b == 0xE0 { extended = true; return Key { ch: 0, code: 0, special: false, down: false } }
+    special := extended
+    extended = false
+    code := b & 0x7F
+    down := (b & 0x80) == 0
+    if code == 0x2A || code == 0x36 { shift = down; return Key { ch: 0, code: code, special: special, down: false } }
+    if code == 0x1D { ctrl = down; return Key { ch: 0, code: code, special: special, down: false } }
+    if !down || special { return Key { ch: 0, code: code, special: special, down: down } }
+    return Key { ch: if shift then SHIFTED[code as usize] else KEYS[code as usize], code: code, special: false, down: true }
+}
+
+// ---------------------------------------------------------------- programs (ELF)
+
+mut k_api: api::Api
+func api_print(s: str) { for i in 0..s.len { term_put(s.data[i]) }; redraw_window(TERMINAL) }
+func api_number(n: i64) { lb_clear(); if n < 0 { lb_char('-' as u8) }; lb_num(if n < 0 then (0 - n) as u64 else n as u64); for i in 0..lb_len { term_put(lb[i]) }; redraw_window(TERMINAL) }
+func api_color(c: u8) { ink = if c < 5 then c else 0 }
+func api_clear() { term_clear(); redraw_window(TERMINAL) }
+func api_ticks() -> u64 { return unsafe { metal::rdtsc() } }
+func api_key() -> u8 {                                      // the mouse still moves meanwhile
+    for true {
+        status := unsafe { metal::inb(0x64) }
+        if (status & 1) == 0 { unsafe { metal::pause() }; continue }
+        data := unsafe { metal::inb(0x60) }
+        if (status & 0x20) != 0 { mouse_byte(data); continue }
+        k := decode_key(data)
+        if k.down && k.ch != 0 { return k.ch }
+    }
+    return 0
+}
+func start_api() {
+    k_api = api::Api { print: api_print, number: api_number, color: api_color, key: api_key, clear: api_clear, ticks: api_ticks }
+}
+unsafe __LLVM func call_program(entry: u64, api: u64) -> i32 {
+    "LLVM" => {
+        r'%f = inttoptr i64 $0 to ptr'(entry)
+        r'%a = inttoptr i64 $0 to ptr'(api)
+        r'call i32 %f(ptr %a)'()
+    }
+}
+func u16_at(p: usize) -> usize { return unsafe { (bytes(p)[0] as usize) | (bytes(p)[1] as usize << 8) } }
+func u32_at(p: usize) -> usize { return u16_at(p) | (u16_at(p + 2) << 16) }
+func u64_at(p: usize) -> usize { return u32_at(p) | (u32_at(p + 4) << 32) }
+// loads an ELF executable (x86-64, its parts between 64 and 128 MiB) and calls its entry with the kernel's functions
+func run_program(f: usize) {
+    at := files[f].at
+    len := files[f].len
+    if len < 64 || u32_at(at) != 0x464C457F { term_line("that is no ELF file"); return }
+    if unsafe { bytes(at)[4] } != 2 || u16_at(at + 18) != 0x3E || u16_at(at + 16) != 2 { term_line("that is no x86-64 executable"); return }
+    entry := u64_at(at + 24)
+    phoff := u64_at(at + 32)
+    phsize := u16_at(at + 54)
+    phnum := u16_at(at + 56)
+    mut loaded := 0
+    for k in 0..phnum {
+        ph := at + phoff + k * phsize
+        if ph + 56 > at + len || u32_at(ph) != 1 { continue }           // PT_LOAD
+        off := u64_at(ph + 8)
+        vaddr := u64_at(ph + 16)
+        filesz := u64_at(ph + 32)
+        memsz := u64_at(ph + 40)
+        if vaddr < APP_BASE || vaddr + memsz > APP_END || off + filesz > len {
+            term_line("its parts are not between 64 and 128 MiB: link it with apps/app.ld")
+            return
+        }
+        for i in 0..filesz { unsafe { bytes(vaddr)[i] = bytes(at + off)[i] } }
+        for i in filesz..memsz { unsafe { bytes(vaddr)[i] = 0 } }
+        loaded += 1
+    }
+    if loaded == 0 || entry < APP_BASE || entry >= APP_END { term_line("it has nothing to run"); return }
+    code := unsafe { call_program(entry as u64, &k_api as ptr[u8] as usize as u64) }
+    ink = 2
+    lb_clear()
+    lb_str("[")
+    for i in 0..files[f].name_len { lb_char(files[f].name[i]) }
+    lb_str(" ended with "); lb_num(code as u64); lb_str("]")
+    if tcol != 0 { term_newline() }
+    term_lb()
+    ink = 0
+}
+
+// ---------------------------------------------------------------- the shell
+
+const LINE: usize = 70
+mut line: [LINE]u8
+mut used: usize = 0
+
+func is(word: str) -> bool {
+    if used < word.len { return false }
+    for i in 0..word.len { if line[i] != word.data[i] { return false } }
+    return used == word.len || line[word.len] == ' ' as u8
+}
+// the word after the command: where it is in `line`, and how long
+func arg_at() -> usize { mut i: usize = 0; for i < used && line[i] != ' ' as u8 { i += 1 }; for i < used && line[i] == ' ' as u8 { i += 1 }; return i }
+func arg_len() -> usize { a := arg_at(); mut n: usize = 0; for a + n < used && line[a + n] != ' ' as u8 { n += 1 }; return n }
+func arg_file() -> i32 {
+    n := arg_len()
+    if n == 0 { term_line("which file?"); return -1 }
+    i := find_file(&line as ptr[u8] as usize + arg_at(), n)
+    if i < 0 { lb_clear(); lb_str("no file "); lb_bytes(&line as ptr[u8] as usize + arg_at(), n); term_lb() }
+    return i
+}
+func prompt() { ink = 1; term_write("gawin> "); ink = 0 }
+
+// the machine starts again: the keyboard controller's reset line, else the chipset's reset register, else a triple fault
+mut no_idt: [10]u8
+func reboot() {
+    term_line("rebooting ...")
+    redraw_window(TERMINAL)
+    vbe_write(4, 0)                                         // the screen back to text, as the BIOS expects it
+    unsafe {
+        metal::cli()
+        ps2_wait_write()
+        for (metal::inb(0x64) & 1) != 0 { metal::inb(0x60) }       // nothing left to read
+        ps2_wait_write()
+        metal::outb(0x64, 0xFE)
+        for i in 0..10000000 { metal::pause() }
+        metal::outb(0xCF9, 0x02)
+        metal::io_wait()
+        metal::outb(0xCF9, 0x06)
+        for i in 0..10000000 { metal::pause() }
+        metal::lidt(&no_idt as ptr[u8] as usize)
+        metal::breakpoint()
+        for true { metal::hlt() }
+    }
+}
+// switched off: QEMU's ACPI (0x604 on newer machines, 0xB004 on older), else halted
+func power_off() {
+    term_line("switching off ...")
+    redraw_window(TERMINAL)
+    unsafe {
+        metal::outw(0x604, 0x2000)
+        metal::outw(0xB004, 0x2000)
+        metal::outw(0x4004, 0x3400)                         // (VirtualBox)
+    }
+    term_line("halted: you can close QEMU now")
+    redraw_window(TERMINAL)
+    unsafe { metal::cli(); for true { metal::hlt() } }
+}
+
+func run_command() {
+    if used == 0 { return }
+    if is("help") {
+        term_line("ls  cat <file>  edit <file>  run <file.elf>  rm <file>")
+        term_line("info  time  clear  color  echo <text>  mandel  reboot  poweroff")
+    }
+    else if is("ls") {
+        mut n := 0
+        for i in 0..MAX_FILES {
+            if !files[i].used { continue }
+            lb_clear()
+            lb_str("  ")
+            for k in 0..files[i].name_len { lb_char(files[i].name[k]) }
+            for lb_len < 28 { lb_char(' ' as u8) }
+            lb_num(files[i].len as u64)
+            lb_str(" bytes")
+            term_lb()
+            n += 1
+        }
+        if n == 0 { term_line("no files (give QEMU some: -initrd \"a.elf,b.gw\")") }
+    }
+    else if is("cat") {
+        i := arg_file()
+        if i >= 0 {
+            f := i as usize
+            p := bytes(files[f].at)
+            for k in 0..files[f].len { term_put(unsafe { p[k] }) }
+            if tcol != 0 { term_newline() }
+        }
+    }
+    else if is("edit") {
+        n := arg_len()
+        if n == 0 { term_line("edit <file>: opens it, or makes a new one") }
+        else { open_editor(&line as ptr[u8] as usize + arg_at(), n) }
+    }
+    else if is("rm") { i := arg_file(); if i >= 0 { files[i as usize].used = false; if ed_file == i { close_editor() } } }
+    else if is("run") { i := arg_file(); if i >= 0 { run_program(i as usize) } }
+    else if is("info") {
+        lb_clear(); lb_str("screen: "); lb_num(W as u64); lb_str(" x "); lb_num(H as u64); lb_str(" pixels at "); lb_hex(lfb as u64); term_lb()
+        lb_clear(); lb_str("memory: "); lb_num(mem_mib); lb_str(" MiB"); term_lb()
+        lb_clear(); lb_str("booted by Multiboot: "); lb_str(if unsafe { metal::multiboot_magic() } == 0x2BADB002 then "yes" else "no"); term_lb()
+    }
+    else if is("time") { read_clock(); term_lb() }
+    else if is("clear") { term_clear() }
+    else if is("color") { typed_ink = (typed_ink + 1) % 4; term_line("the text has a new colour") }
+    else if is("echo") { for i in arg_at()..used { term_put(line[i]) }; term_newline() }
+    else if is("mandel") {
+        zoom = if zoom > 30.0 then 1.0 else zoom * 2.0
+        term_line("drawing the Mandelbrot set again, closer ...")
+        redraw_window(TERMINAL)
+        render_mandel()
+        redraw_window(PICTURE)
+    }
+    else if is("reboot") { reboot() }
+    else if is("poweroff") || is("halt") { power_off() }
+    else {
+        ink = 4
+        term_write("unknown command: ")
+        for i in 0..used { term_put(line[i]) }
+        ink = 0
+        term_newline()
+    }
+}
+func terminal_key(k: &Key) {
+    ch := k.ch
+    if ch == 0 { return }
+    if ch == 10 {
+        term_newline()
+        run_command()
+        used = 0
+        prompt()
+    } else if ch == 8 {
+        if used > 0 { used -= 1; if tcol > 0 { tcol -= 1; grid[trow * COLS + tcol] = ' ' as u8 } }
+    } else if used < LINE {
+        line[used] = ch
+        used += 1
+        ink = typed_ink
+        term_put(ch)
+        ink = 0
+    }
+    if focus == TERMINAL { redraw_window(TERMINAL) }
+}
+func key_byte(b: u8) {
+    k := decode_key(b)
+    if !k.down { return }
+    if focus == EDITOR && wins[EDITOR].shown { editor_key(k.ch, k.code, k.special, ctrl); return }
+    if k.ch == 0 { return }
+    if focus != TERMINAL { to_front(TERMINAL) }
+    terminal_key(&k)
+}
+
+// ---------------------------------------------------------------- start
+
+func text_mode_message() {                          // no Bochs VBE card: say so on the text screen
+    s: str = "No Bochs VBE graphics card: start QEMU with -vga std (the default)."
+    for i in 0..s.len { unsafe { metal::mmio_write16(0xB8000 + i * 2, 0x0C00 | s.data[i] as u16) } }
+    unsafe { metal::cli(); for true { metal::hlt() } }
 }
 
 func main() {
-    banner()
-    shell()
+    ticks_at_start = unsafe { metal::rdtsc() }
+    start_windows()
+    start_api()
+    unsafe {
+        mb := metal::multiboot_info() as usize
+        if mb != 0 && (metal::mmio_read32(mb) & 1) != 0 { mem_mib = (metal::mmio_read32(mb + 8) as u64 + 1024) / 1024 }
+    }
+    if !start_graphics() { text_mode_message() }
+    make_file_str("readme.txt", README)
+    make_file_str("hello.gw", HELLO)
+    load_modules()
+    for i in 0..19 { clock[i] = ' ' as u8 }
+    read_clock()
+    term_clear()
+    ink = 3
+    term_line("Gawin kernel - graphics, files, an editor and programs, all by itself.")
+    ink = 0
+    term_line("Type help, or: edit readme.txt")
+    term_newline()
+    prompt()
+    render_mandel()
+    redraw(0, 0, W, H)
+    start_mouse()
+    mut spins: u32 = 0
+    for true {
+        status := unsafe { metal::inb(0x64) }
+        if (status & 1) != 0 {
+            data := unsafe { metal::inb(0x60) }
+            if (status & 0x20) != 0 { mouse_byte(data) } else { key_byte(data) }
+            continue
+        }
+        spins +%= 1
+        if (spins & 0xFFFF) == 0 && read_clock() {
+            redraw(W - 200, 0, 200, BAR_H)
+            s := wins[SYSTEM]
+            redraw(s.x + 8, s.y + TITLE_H + 86, s.w - 16, 16)       // the cycles in the System window
+        }
+        unsafe { metal::pause() }
+    }
 }

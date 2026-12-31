@@ -98,9 +98,13 @@ editors. See [gawinls/README.md](./gawinls/README.md).
 
 ## Kernels
 
-Gawin also builds for machines without an operating system: `gawinc --target none-x64 kernel.gw` produces an image that
-`qemu-system-x86_64 -kernel kernel.elf -serial stdio` (or GRUB) boots. See [examples/kernel](./examples/kernel/kernel.gw)
-and the "Bare metal" section of [docs/LANGUAGE.md](./docs/LANGUAGE.md).
+Gawin also builds for machines without an operating system: `gawinc build --target none-x64 kernel.gw` produces an image that
+`qemu-system-x86_64 -kernel kernel.elf` (or GRUB) boots. [examples/kernel](./examples/kernel/README.md) is a small graphical
+kernel (windows, mouse, keyboard, files, a Gawin editor, ELF programs) that does it all itself, with nothing of std (only `metal`). See the "Bare metal" section of
+[docs/LANGUAGE.md](./docs/LANGUAGE.md).
+
+And for Android phones: `gawinc build --target android -o hello.apk hello.gw` makes an app (a Java entry that runs your Gawin
+program and shows what it prints), signed and ready to install, without the Android SDK. See [docs/ANDROID.md](./docs/ANDROID.md).
 
 ## Downloading & Installation
 

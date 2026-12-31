@@ -1,0 +1,37 @@
+// A program for the Gawin kernel: guess the number (see ../api.gw)
+//   gawinc build --target none-x64 --linker-script apps/app.ld --entry app_main -o guess.elf apps/guess.gw
+import "../api.gw"
+
+__ABI func app_main(k: &api::Api) -> i32 {
+    k.color(3)
+    k.print("Guess the number! It is between 1 and 100.\n")
+    k.color(0)
+    secret := (k.ticks() % 100) as i64 + 1
+    mut tries := 0
+    for true {
+        k.print("your guess (Enter): ")
+        mut n: i64 = 0
+        mut digits := 0
+        for true {
+            c := k.key()
+            if c == 10 { break }
+            if c >= '0' as u8 && c <= '9' as u8 && digits < 3 { n = n * 10 + (c - '0' as u8) as i64; digits += 1; k.number((c - '0' as u8) as i64) }
+        }
+        k.print("\n")
+        if digits == 0 { continue }
+        tries += 1
+        if n < secret { k.print("  more\n") }
+        else if n > secret { k.print("  less\n") }
+        else {
+            k.color(1)
+            k.print("  yes! ")
+            k.number(tries as i64)
+            k.print(if tries == 1 then " try\n" else " tries\n")
+            k.color(0)
+            return tries
+        }
+    }
+    return 0
+}
+
+func main() { }

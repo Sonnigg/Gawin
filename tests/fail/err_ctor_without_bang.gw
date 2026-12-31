@@ -1,0 +1,5 @@
+// error: 'Error' makes an error: write !!Error(...)
+// help: an error constructor (`struct !!func`) is only called with `!!` in front
+func main() {
+    e := Error(5)
+}

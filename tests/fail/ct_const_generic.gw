@@ -1,0 +1,5 @@
+// error: global 'N' is not known at compile time
+// help: 'times' has a const or variadic parameter: it cannot run at compile time yet
+func times[const k: i32](x: i32) -> i32 { return x * k }
+const N := times[3](2)
+func main() { println(N) }

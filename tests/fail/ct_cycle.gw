@@ -1,0 +1,4 @@
+// error: the constant 'A' is defined by itself
+const A: [2]i32 = mk()
+func mk() -> [2]i32 { return [A[0], 1] }
+func main() { println(A[0]) }

@@ -1,0 +1,26 @@
+// T == u8 and const match T: comparing types (at compile time, also in ordinary code and in functions that run at compile time)
+import core::vector
+type Byte = u8
+func describe[type T: u8, u16, str](x: T) -> str {
+    const if T == u8 { return "byte $(x)" } else if T != str { return "unit $(x)" } else { return "text $(x)" }
+}
+func kind[type T](x: T) -> str {
+    return const match T {
+        u8, Byte then "byte"
+        Vector[i32] then "ints"
+        str then "text"
+        Display then "printable $(T)"
+        default then "other"
+    }
+}
+struct Hidden { v: i32 }
+func width[type T](x: T) -> i32 { return if T == u8 then 8 else if T == u16 then 16 else 0 }
+const W := width(3 as u8) + width(1 as u16)
+func main() {
+    println(W, " ", width(1), " ", i32 == i32)
+    println(describe(5 as u8), " ", describe(7 as u16), " ", describe("hi"))
+    mut v: Vector[i32]
+    println(kind(1 as u8), " ", kind(v), " ", kind("s"), " ", kind(3.5))
+    const if Byte == u8 { println("alias is the same type") }
+    const if i32 == i64 { println("no") } else { println("i32 is not i64") }
+}

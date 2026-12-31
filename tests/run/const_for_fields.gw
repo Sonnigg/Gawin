@@ -1,0 +1,45 @@
+// const for f in x: a round for every field of a struct, at compile time
+import core::vector
+import "../modules/fieldmod/shapes.gw"
+
+struct User { pub name: str, pub age: i32, pub admin: bool }
+struct Inner { pub a: i32, pub b: str }
+struct Big { pub id: i32, pub inner: Inner, pub tags: Vector[str], pub label: core::strings::String }
+
+// works for every struct
+for x: type T => {
+    pub func describe() -> str {
+        mut s: str = ""
+        const for f in x { s = "$(s)$(f.__name)=$(f.__data)$(if f.__index + 1 < f.__count then ", " else "")" }
+        return "{ $(s) }"
+    }
+}
+// a clone for every struct whose fields can be copied or cloned
+func copy_of[type T](x: &T) -> T {
+    return T { const for f, type F in x { F { .__name: f.__name, .__data: (const if __COPYABLE(F) then f else f.clone()) } } }
+}
+// writes through the reference, only to the integers
+func reset(u: &User) {
+    const for f, type T in u { const if __KIND(T) == "int" { *mut f = 0 } }
+}
+func main() {
+    mut u := User { name: "Ben", age: 17, admin: true }
+    println(u.describe())
+    reset(&u)
+    println(u.describe())
+    const for f, type T in u { println(f.__name, ": ", __KIND(T)) }
+
+    mut t := Vector[str]::new() else { return }
+    t.push_back("x")
+    b := Big { id: 1, inner: Inner { a: 5, b: "five" }, tags: t, label: core::strings::String::from_str("big") else { return } }
+    mut c := copy_of(&b)
+    c.tags.push_back("y")
+    c.inner.a = 9
+    println(b.tags.len(), " ", c.tags.len(), " ", b.inner.a, " ", c.inner.a, " ", c.label)
+    // nested, and an inner f that hides the outer one
+    const for f in b { const if f.__name == "inner" { const for g in f { println(f.__name, ".", g.__name, " = ", g) } } }
+    const for f in b.inner { const for f in u { print(f.__name, " ") } }
+    println()
+    // the private field of another module is left out
+    println(fieldmod::circle(3).describe())
+}

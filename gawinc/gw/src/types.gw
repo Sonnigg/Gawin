@@ -12,6 +12,10 @@ struct Target {
 for t: Target => {
     // is `str` UTF-16? It is what Windows and JavaScript use
     func wide_text() -> bool { return t.os == "Windows" || t.os == "Browser" }
+    // the folder of an APK for this kind of CPU ("" when it is no Android target)
+    func android_abi() -> Text {
+        return if t.name == "android-arm64" then "arm64-v8a" else if t.name == "android-arm32" then "armeabi-v7a" else if t.name == "android-x64" then "x86_64" else ""
+    }
 }
 func all_targets() -> Vector[Target] {
     mut v: Vector[Target]
@@ -26,6 +30,10 @@ func all_targets() -> Vector[Target] {
     v.push_back(Target { name: "macos-x64", triple: "x86_64-apple-macosx10.15.0", os: "MacOS", arch: "x86_64", ptr_bits: 64 })
     v.push_back(Target { name: "macos-arm64", triple: "arm64-apple-macosx11.0.0", os: "MacOS", arch: "aarch64", ptr_bits: 64 })
     v.push_back(Target { name: "browser-wasm32", triple: "wasm32-unknown-unknown", os: "Browser", arch: "wasm32", ptr_bits: 32 })
+    // Android: Linux underneath, and the program is a normal static Linux executable (adb shell, Termux, or inside an APK)
+    v.push_back(Target { name: "android-arm64", triple: "aarch64-unknown-linux-gnu", os: "Linux", arch: "aarch64", ptr_bits: 64 })
+    v.push_back(Target { name: "android-arm32", triple: "armv7-unknown-linux-gnueabihf", os: "Linux", arch: "arm", ptr_bits: 32 })
+    v.push_back(Target { name: "android-x64", triple: "x86_64-unknown-linux-gnu", os: "Linux", arch: "x86_64", ptr_bits: 64 })
     v.push_back(Target { name: "none-x64", triple: "x86_64-unknown-none-elf", os: "None", arch: "x86_64", ptr_bits: 64 })
     v.push_back(Target { name: "none-arm64", triple: "aarch64-unknown-none-elf", os: "None", arch: "aarch64", ptr_bits: 64 })
     return v
@@ -272,6 +280,10 @@ struct Compiler {
     alias_depth: i32
     ct_depth: i32               // constants that are defined by constants that are ...
     ct_ints: core::map::HashMap[Text, i64]     // the variables of `const for`
+    ctr: CtRun                  // functions that run at compile time (ctrun.gw)
+    ct_why: Text                // why the last constant was not known
+    err_ctor_ok: usize          // the error constructor that `!!` calls now (any other call of one is an error)
+    warned: core::map::HashSet[Text]           // deprecation warnings already given (file:pos)
     t_void: usize
     t_bool: usize
     t_never: usize
@@ -777,6 +789,7 @@ for *mut c: Compiler => {
     }
     func generate_fields(si: &StructInfo, d: &StructDecl, x: usize) -> !!Diag {
         f := c.ast.ct(x)
+        if f.over != 0 { return !!Error(diag(d.file, f.pos, "the fields of a struct cannot come from a value", "`const for f in x` works in functions and struct literals; here: `const for i := 0; type T in Types`")) }
         mut pack: usize = 0
         if f.pack.len > 0 {
             pack = si.subst.get(f.pack)

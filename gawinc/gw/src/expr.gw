@@ -356,7 +356,11 @@ for *mut c: Compiler => {
         if c.is_const_array(id) { l := c.const_array(id, pos); return c.load(l) }
         d := c.ast.consts.at(id)
         cv := c.const_value(id)
-        v := cv else { return c.bad_val(pos, "global '$(d.name)' is not a compile-time constant (phase 1 supports constant globals only)") }
+        v := cv else {
+            why := c.ct_why
+            c.ct_why = ""
+            return c.bad_val(pos, "global '$(d.name)' is not known at compile time", if why.len > 0 then "$(why)" else "a global gets its value while compiling: numbers, text, constants, and calls of functions that can run at compile time")
+        }
         if hint != 0 && d.ty == 0 {
             if c.k(v.t) == Kind::int && c.k(hint) == Kind::int { return val(v.v, hint) }
             if v.t == c.t_f64 && c.k(hint) == Kind::float { x := c.ce(d.value, d.file); if x { return val(c.fhex(const_f64(x), hint), hint) } }
@@ -395,7 +399,8 @@ for *mut c: Compiler => {
         if k == Kind::record || k == Kind::union_of {
             mut ms := Subst { .. }
             mut f := c.method(v.t, "as_str", false, &ms)                               // Display
-            if f == 0 || c.ast.fun(f).params.len() > 0 || c.ast.fun(f).is_guarded { ms = Subst { .. }; f = c.method(v.t, "to_str", false, &ms) }
+            if f == 0 || c.ast.fun(f).params.len() > 0 || c.ast.fun(f).is_guarded || c.of_every_type(f) { ms = Subst { .. }; f = c.method(v.t, "to_str", false, &ms) }
+            if c.of_every_type(f) { f = 0 }                                             // std's as_str() of every type is "$(x)": the built-in text
             if f != 0 && c.ast.fun(f).params.len() == 0 && !c.ast.fun(f).is_guarded {
                 recv := if k == Kind::record then val(c.spill(v), v.t) else v
                 r := c.call_plain(f, &ms, v.t, recv, pos)
@@ -669,6 +674,13 @@ for *mut c: Compiler => {
         e := c.e(i)
         o := e.s
         if o == "&&" || o == "||" { return c.short_circuit(i) }
+        if o == "==" || o == "!=" {                              // T == u8: two types, a bool known at compile time
+            ta := c.type_named_by(e.a)
+            if ta != 0 {
+                tb := c.type_named_by(e.b)
+                if tb != 0 { c.guessed = true; return val(if (ta == tb) == (o == "==") then "true" else "false", c.t_bool) }
+            }
+        }
         if o == "+" && (c.is_text_expr(e.a) || c.is_text_expr(e.b)) {      // "a" + b: the same as "$(a)$(b)" (chains are joined once)
             mut n := Expr { kind: ExprKind::interp, pos: e.pos, .. }
             c.flat_text(i, &n.args)
@@ -755,7 +767,10 @@ for *mut c: Compiler => {
         }
         if (o == "==" || o == "!=") && (ka == Kind::record || ka == Kind::union_of || ka == Kind::opt || ka == Kind::array) && !c.is_err_union(a.t) {
             b = c.conv(b, a.t, pos)
-            if !c.eq_supported(a.t) { return c.bad_val(pos, "values of type '$(c.show(a.t))' cannot be compared with '$(o)'", "compare the fields you care about") }
+            if !c.eq_supported(a.t) {
+                own := c.k(a.t) == Kind::record && c.drop_for(a.t) != 0
+                return c.bad_val(pos, "values of type '$(c.show(a.t))' cannot be compared with '$(o)'", if own then "it has a drop() of its own, so its fields may not say what it holds: give it `func equals(other: &$(c.show(a.t))) -> bool`" else "compare the fields you care about")
+            }
             r := c.eq_values(a, b, pos)
             return if o == "!=" then c.not_(r) else val(r, c.t_bool)
         }
@@ -1145,7 +1160,32 @@ for *mut c: Compiler => {
         mut cur: Text = "undef"
         mut set: Vector[bool]
         for f in si.fields { set.push_back(false) }
-        if e.ct_for != 0 {                                      // const for ... { T { .__name: ..., .__data: ... } }
+        if e.ct_for != 0 && c.ast.ct(e.ct_for).over != 0 {     // const for f, type F in x { F { .__name: f.__name, .__data: f.clone() } }
+            c.guessed = true
+            cf := c.ast.ct(e.ct_for)
+            fields := c.fields_of(cf.over, cf.pos)
+            f := c.f()
+            saved := f.subst.copy()
+            for i, fd in fields {
+                if c.failed { break }
+                sub := FieldSub { var: cf.idx, base: cf.over, name: fd.name, index: i as i64, count: fields.len() as i64 }
+                if cf.ty_var.len > 0 { f.subst.set(cf.ty_var, fd.ty) }
+                tmpl := c.copy_expr(cf.name_tmpl, &sub)
+                value := c.copy_expr(cf.value, &sub)
+                mut n := c.ct_string(tmpl, c.cur_file) else { c.raise(err); break }
+                if n.starts_with(".") { n = cut(n, 1, n.len) }
+                at := c.field_index(t, n)
+                fi := at else { c.fail(cf.pos, "struct '$(y.shown)' has no field '$(n)'"); break }
+                if set.as_slice()[fi] { c.fail(cf.pos, "field '$(n)' is given twice"); break }
+                ft := si.fields.as_slice()[fi].ty
+                v := if value != 0 then c.expr_as(value, ft, cf.pos) else val(c.zero(ft), ft)
+                c.consume(value, v)
+                cur = c.insert_value(cur, t, v.v, v.t, fi)
+                set.as_slice()[fi] = true
+            }
+            *mut f.subst = saved
+        }
+        else if e.ct_for != 0 {                                 // const for ... { T { .__name: ..., .__data: ... } }
             cf := c.ast.ct(e.ct_for)
             pk := if cf.pack.len == 0 then 0 else c.lookup_pack(cf.pack)
             if cf.pack.len > 0 && pk == 0 { return c.bad_val(cf.pos, "'$(cf.pack)' is not a variadic type parameter here") }

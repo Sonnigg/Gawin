@@ -1,0 +1,115 @@
+module std::core::auto, core::auto, auto
+//@GRT-GW
+// The above comment makes this file auto included by the compiler; necessary.
+//
+// Methods that every type has, written once for all of them: `for x: type T`. A struct gets them without writing
+// anything; a type with a method of its own (Vector's clone(), String's as_str(), ...) keeps its own, as the most
+// specific method is always the one that is used.
+//
+//     struct User { name: str, tags: Vector[str], age: i32 }
+//
+//     b := u.clone()                    // a deep copy: tags is cloned, name and age are copied
+//     s := u.as_str()                   // "User { name: Ben, tags: [admin], age: 17 }", the same text as println(u)
+//     h := u.hash()                     // so a User can be a HashMap key
+//     u.equals(&b)                      // the same as u == b
+//     d := User::default()              // the defaults of the fields, else zero
+//     println(u.show())                 // u:12:"main.gw" = User { ... }
+//
+// These methods see every field of a struct, also the private ones of another module (they copy and hash the whole
+// value, like the type itself would): a method of every type written outside of std does not.
+
+const #MIX_A: u64 = 0xBF58476D1CE4E5B9
+const #MIX_B: u64 = 0x94D049BB133111EB
+
+// the same mixing as core::map, so a hash is the same whether or not core::map is in the program
+func #mix(v: u64) -> u64 {
+    mut z := v
+    z = (z ^ (z >> 30)) *% #MIX_A
+    z = (z ^ (z >> 27)) *% #MIX_B
+    return z ^ (z >> 31)
+}
+func #combine(seed: u64, h: u64) -> u64 { return #mix(seed ^ (h +% 0x9E3779B97F4A7C15 +% (seed << 6) +% (seed >> 2))) }
+
+for x: type T => {
+    // the value as text: what println(x) and "$(x)" write
+    pub func as_str() -> str {
+        return "$(x)"
+    }
+
+    // a copy of its own: fields that own memory (a Vector, a String, ...) are cloned, all others copied
+    pub func clone() -> T {
+        const if __COPYABLE(T) {
+            return x
+        } else if __KIND(T) == "struct" {
+            const if __HAS(T, "drop") {
+                __COMPILE_STOP("'$(T)' has a drop() of its own, so a copy of its fields would be dropped twice: give it a clone() too")
+            }
+            return T {
+                const for f, type F in x {
+                    F { .__name: f.__name, .__data: (const if __COPYABLE(F) then f else f.clone()) }
+                }
+            }
+        } else {
+            __COMPILE_STOP("a '$(T)' cannot be cloned by itself: write a clone() for it")
+        }
+    }
+
+    // a hash of the value, for HashMap and HashSet: equal values (==) have equal hashes
+    pub func hash() -> u64 {
+        const if __KIND(T) == "int" || __KIND(T) == "char" || __KIND(T) == "enum" {
+            return #mix(x as u64)
+        } else if __KIND(T) == "bool" {
+            return if x then 0x2545F4914F6CDD1D else 0x5851F42D4C957F2D
+        } else if __KIND(T) == "str" {
+            units := x.units()
+            mut h: u64 = 0xCBF29CE484222325
+            for i: usize := 0; i < units.len; i += 1 { h = (h ^ (units[i] as u64)) *% 0x100000001B3 }
+            return #mix(h ^ (units.len as u64))
+        } else if __KIND(T) == "float" {
+            mut d := x as f64
+            if d == 0.0 { d = 0.0 }                         // -0.0 == 0.0
+            mut bits: u64 = 0
+            unsafe { bits = *(&d as ptr[u64]) }
+            return #mix(bits)
+        } else if __KIND(T) == "array" {
+            mut h: u64 = 0x84222325CBF29CE4
+            for e in x { h = #combine(h, e.hash()) }
+            return h
+        } else if __KIND(T) == "ptr" {
+            mut a: u64 = 0
+            unsafe { a = x as u64 }
+            return #mix(a)                                  // the address
+        } else if __KIND(T) == "struct" {
+            const if __HAS(T, "drop") {
+                __COMPILE_STOP("'$(T)' has a drop() of its own and no hash(): its fields alone may not say what it holds, so give it a hash()")
+            }
+            mut h: u64 = 0xCBF29CE484222325
+            const for f in x { h = #combine(h, f.hash()) }
+            return h
+        } else {
+            __COMPILE_STOP("a '$(T)' has no hash by itself: write a hash() for it")
+        }
+    }
+
+    // == as a method: x.equals(&y). A type that owns memory (Vector, String) has its own, and == uses that one
+    pub func equals(other: &T) -> bool {
+        return x == *other
+    }
+
+    // where it is and what it is: `u:12:"main.gw" = User { name: Ben }` (as Tuple's show())
+    pub func show(lin: i32 = __LINE, fil: str = __FILE) -> str {
+        return "$(x.__name):$(lin):\"$(fil)\" = $(x.as_str())"
+    }
+}
+
+for static type T => {
+    // the default value: a struct's fields get the values written in the struct, everything else is zero
+    pub func default() -> T {
+        const if __KIND(T) == "struct" {
+            return T { .. }
+        } else {
+            mut z: T
+            return z
+        }
+    }
+}

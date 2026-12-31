@@ -1,0 +1,18 @@
+// == compares what values hold: Vector, String and structs of them, and x.equals(&y)
+import core::vector
+import core::map
+struct U { name: str, tags: Vector[str] }
+func main() {
+    mut a := Vector[str]::new() else { return }
+    a.push_back("x")
+    b := a.clone()
+    u := U { name: "a", tags: a }
+    w := U { name: "a", tags: b }
+    println(u == w, " ", u.equals(&w), " ", (3).equals(&3), " ", u.hash() == w.hash())
+    s1 := core::strings::String::from_str("k") else { return }
+    s2 := core::strings::String::from_str("k") else { return }
+    println(s1 == s2, " ", s1.hash() == s2.hash())
+    mut m := HashMap[U, i32]::new() else { return }
+    m.insert(u, 1)
+    println(m.contains(w))
+}

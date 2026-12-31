@@ -27,8 +27,8 @@ QEMU = {"none-x64": "qemu-system-x86_64", "none-arm64": "qemu-system-aarch64"}
 HAVE_QEMU = all(shutil.which(q) for q in QEMU.values())
 # With Wine and qemu-user installed, programs run there instead of in the small emulators of tools/ (which know no threads)
 WINE = os.path.exists("/usr/lib/wine/wine64") and not os.environ.get("GAWIN_NO_WINE")
-QEMU_USER = {t: shutil.which(q) for t, q in (("linux-arm64", "qemu-aarch64"), ("linux-arm32", "qemu-arm")) if shutil.which(q)}
-THREADS = {"linux-x64", "linux-x86"} | set(QEMU_USER) | ({"windows-x64", "windows-x86"} if WINE else set()) | {"macos-x64", "macos-arm64"}
+QEMU_USER = {t: shutil.which(q) for t, q in (("linux-arm64", "qemu-aarch64"), ("linux-arm32", "qemu-arm"), ("android-arm64", "qemu-aarch64"), ("android-arm32", "qemu-arm")) if shutil.which(q)}
+THREADS = {"linux-x64", "linux-x86", "android-x64"} | set(QEMU_USER) | ({"windows-x64", "windows-x86"} if WINE else set()) | {"macos-x64", "macos-arm64"}
 XFAIL = {("int64_on_32bit", "windows-x86"): "Unicorn's x87 emulation formats one float differently (linux-x86 runs the same code natively)"}
 
 def sh(cmd, cwd=None, inp=None, timeout=300):
@@ -62,9 +62,9 @@ def run_bin(path, target):
             rc, out = sh(["node", os.path.join(ROOT, "tools", "run_browser.mjs"), path + ".wasm"], cwd=work, inp=b"")
         elif target.startswith("macos") and target != MAC:
             rc, out = sh([sys.executable, os.path.join(ROOT, "tools", "macho_emurun.py"), path], cwd=work)
-        elif target in ("linux-x64", "linux-x86", MAC):
+        elif target in ("linux-x64", "linux-x86", "android-x64", MAC):
             rc, out = sh([path], cwd=work)
-        elif target.startswith("linux"):
+        elif target.startswith("linux") or target.startswith("android"):
             rc, out = sh([sys.executable, os.path.join(ROOT, "tools", "emurun.py"), path], cwd=work)
         else:
             rc, out = sh([sys.executable, os.path.join(ROOT, "tools", "pe_emurun.py"), path + ".exe"], cwd=work)
@@ -75,7 +75,8 @@ def run_bin(path, target):
 
 def expected_for(name, target):
     osn = target.split("-")[0]
-    for cand in (f"{name}.{target}.out", f"{name}.{osn}.out", f"{name}.out"):
+    if osn == "android": osn = "linux"                  # Android programs are Linux programs
+    for cand in (f"{name}.{target}.out", f"{name}.{target.replace('android-', 'linux-')}.out", f"{name}.{osn}.out", f"{name}.out"):
         p = os.path.join(ROOT, "tests", "expected", cand)
         if os.path.exists(p): return p
     return None

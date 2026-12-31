@@ -1,0 +1,448 @@
+// Android apps: `gawinc build --target android -o hello.apk hello.gw`.
+// The APK holds the Java entry (GawinActivity, apk_dex.gw), the Gawin program for each kind of CPU as lib/<abi>/libgawinmain.so
+// (a normal static Linux executable: the activity starts it and shows what it writes), and AndroidManifest.xml in Android's
+// binary XML. It is signed with APK Signature Scheme v2 (ECDSA P-256), with a key of this computer. No Android SDK is needed.
+module gawinc
+import core::vector
+
+struct ApkLib { abi: Text, path: str }
+
+// ---------------------------------------------------------------- bytes
+
+for *mut b: Buf => {
+    func u16le(x: u32) { b.byte(x as u8); b.byte((x >> 8) as u8) }
+    func u32le(x: u32) { b.u16le(x & 0xFFFF); b.u16le(x >> 16) }
+    func u64le(x: u64) { b.u32le(x as u32); b.u32le((x >> 32) as u32) }
+    func bytes_of(x: []u8) { for v in x { b.byte(v) } }
+    func zeros(n: usize) { for i in 0..n { b.byte(0) } }
+}
+for b: Buf => {
+    func clone() -> Buf { mut n: Buf; n.add_buf(&b); return n }
+    func at(i: usize) -> u8 { return unsafe { b.p[i] } }
+    func part(from: usize, to: usize) -> []u8 { return unsafe { []u8 { data: b.p + from, len: to - from } } }
+}
+func put_u32le(b: &Buf, at: usize, x: u32) { unsafe { b.p[at] = x as u8; b.p[at + 1] = (x >> 8) as u8; b.p[at + 2] = (x >> 16) as u8; b.p[at + 3] = (x >> 24) as u8 } }
+
+// ---------------------------------------------------------------- DER (what an X.509 certificate is written in)
+
+func der(tag: u8, body: &Buf) -> Buf {
+    mut b: Buf
+    b.byte(tag)
+    n := body.len
+    if n < 0x80 { b.byte(n as u8) }
+    else if n < 0x100 { b.byte(0x81); b.byte(n as u8) }
+    else if n < 0x10000 { b.byte(0x82); b.byte((n >> 8) as u8); b.byte(n as u8) }
+    else { b.byte(0x83); b.byte((n >> 16) as u8); b.byte((n >> 8) as u8); b.byte(n as u8) }
+    b.add_buf(body)
+    return b
+}
+func der_of(tag: u8, x: []u8) -> Buf { mut body: Buf; body.bytes_of(x); return der(tag, &body) }
+func der_seq(parts: []Buf) -> Buf { mut body: Buf; for p in parts { body.add_buf(&p) }; return der(0x30, &body) }
+func der_int(big_endian: []u8) -> Buf {              // a positive integer
+    mut i: usize = 0
+    for i + 1 < big_endian.len && big_endian[i] == 0 { i += 1 }
+    mut body: Buf
+    if (big_endian[i] & 0x80) != 0 { body.byte(0) }
+    for k in i..big_endian.len { body.byte(big_endian[k]) }
+    return der(0x02, &body)
+}
+func der_text(tag: u8, s: Text) -> Buf { return der_of(tag, s.units()) }
+
+const OID_EC_KEY: [9]u8 = [0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]              // 1.2.840.10045.2.1
+const OID_P256: [10]u8 = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]         // 1.2.840.10045.3.1.7
+const OID_ECDSA_SHA256: [10]u8 = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02] // 1.2.840.10045.4.3.2
+const OID_CN: [5]u8 = [0x06, 0x03, 0x55, 0x04, 0x03]                                          // 2.5.4.3
+
+func raw(x: []u8) -> Buf { mut b: Buf; b.bytes_of(x); return b }
+func ecdsa_der(sig: &Signature) -> Buf {
+    r := u256_be(&sig.r)
+    s := u256_be(&sig.s)
+    return der_seq([der_int(r), der_int(s)])
+}
+func public_key_info(pubk: &[65]u8) -> Buf {          // SubjectPublicKeyInfo
+    mut bits: Buf
+    bits.byte(0)
+    bits.bytes_of(*pubk)
+    return der_seq([der_seq([raw(OID_EC_KEY), raw(OID_P256)]), der(0x03, &bits)])
+}
+// a self-signed certificate for the key; the same key always gives the same certificate
+func certificate(d: &U256, pubk: &[65]u8) -> Buf {
+    h := sha256(*pubk)
+    mut serial: [8]u8
+    for i in 0..8 { serial[i] = h[i] }
+    serial[0] = (serial[0] & 0x7F) | 0x01
+    name := der_seq([der(0x31, &der_seq([raw(OID_CN), der_text(0x0C, "Gawin Android Debug")]))])
+    mut version: Buf
+    version.add_buf(&der_int([2]))
+    tbs := der_seq([der(0xA0, &version), der_int(serial), der_seq([raw(OID_ECDSA_SHA256)]), name.clone(),
+        der_seq([der_text(0x17, "260101000000Z"), der_text(0x18, "20760101000000Z")]), name.clone(), public_key_info(pubk)])
+    sig := p256_sign(d, sha256(tbs.bytes()))
+    mut bits: Buf
+    bits.byte(0)
+    bits.add_buf(&ecdsa_der(&sig))
+    return der_seq([tbs.clone(), der_seq([raw(OID_ECDSA_SHA256)]), der(0x03, &bits)])
+}
+
+// ---------------------------------------------------------------- the key of this computer
+
+func hex_digit(x: u8) -> u8 { return if x < 10 then 48 + x else 87 + x }
+func key_path() -> str {
+    given := os::getenv("GAWIN_ANDROID_KEY")
+    if given { return given }
+    local := os::getenv("LOCALAPPDATA")
+    if local { return os::path_join(os::path_join(local, "gawin"), "android-debug.key") }
+    home := os::getenv("HOME") else { return "android-debug.key" }
+    return os::path_join(os::path_join(home, ".gawin"), "android-debug.key")
+}
+// the private key: 64 hexadecimal digits in a file; made the first time
+func android_key() -> ?U256 {
+    path := key_path()
+    if os::file_exists(path) {
+        text := os::read_file(path) else { eprintln("error: cannot read the Android key ", path, ": ", err); return none }
+        mut b: [32]u8
+        mut n: usize = 0
+        for c in text {
+            v: u8 = if c >= 48 && c <= 57 then c - 48 else if c >= 97 && c <= 102 then c - 87 else if c >= 65 && c <= 70 then c - 55 else 255
+            if v == 255 { continue }
+            if n < 64 { b[n / 2] = if n % 2 == 0 then v << 4 else b[n / 2] | v }
+            n += 1
+        }
+        d := u256_from_be(b)
+        if n != 64 || !p256_key_ok(&d) { eprintln("error: ", path, " is not an Android key of gawinc (64 hexadecimal digits)"); return none }
+        return d
+    }
+    mut b: [32]u8
+    for true {
+        os::random_bytes(b) else { eprintln("error: no random numbers for a new key: ", err); return none }
+        d := u256_from_be(b)
+        if p256_key_ok(&d) { break }
+    }
+    mut text: Buf
+    for x in b { text.byte(hex_digit(x >> 4)); text.byte(hex_digit(x & 15)) }
+    text.byte(10)
+    os::make_dirs(os::dir_name(path)) else { }
+    os::write_file(path, text.bytes()) else { eprintln("error: cannot write the Android key ", path, ": ", err); return none }
+    eprintln("note: made the key that signs your Android apps: ", path)
+    eprintln("      keep it: an app can only be updated by one signed with the same key")
+    return u256_from_be(b)
+}
+
+// ---------------------------------------------------------------- AndroidManifest.xml in Android's binary XML
+
+const ANDROID_NS: Text = "http://schemas.android.com/apk/res/android"
+// attribute names with the resource ids that Android knows them by (they come first in the string pool, in this order)
+const ATTR_LABEL: u32 = 0x01010001
+const ATTR_NAME: u32 = 0x01010003
+const ATTR_HAS_CODE: u32 = 0x0101000c
+const ATTR_EXPORTED: u32 = 0x01010010
+const ATTR_CONFIG: u32 = 0x0101001f
+const ATTR_MIN_SDK: u32 = 0x0101020c
+const ATTR_VERSION_CODE: u32 = 0x0101021b
+const ATTR_VERSION_NAME: u32 = 0x0101021c
+const ATTR_TARGET_SDK: u32 = 0x01010270
+const ATTR_EXTRACT_LIBS: u32 = 0x010104ea
+
+struct Axml {
+    strings: Vector[Text]
+    ids: Vector[u32]                                     // resource ids of the first strings
+    body: Buf
+}
+struct Attr { ns: bool, name: Text, id: u32, kind: u8, text: Text, num: u32 }          // kind: 3 text, 0x10 number, 0x12 bool
+func attr_text(name: Text, id: u32, v: Text) -> Attr { return Attr { ns: id != 0, name: name, id: id, kind: 3, text: v, num: 0 } }
+func attr_num(name: Text, id: u32, v: u32) -> Attr { return Attr { ns: true, name: name, id: id, kind: 0x10, text: "", num: v } }
+func attr_bool(name: Text, id: u32, v: bool) -> Attr { return Attr { ns: true, name: name, id: id, kind: 0x12, text: "", num: if v then 0xFFFFFFFF else 0 } }
+for *mut x: Axml => {
+    func str_index(s: Text) -> u32 {
+        for i, t in x.strings { if t == s { return i as u32 } }
+        x.strings.push_back(s)
+        return (x.strings.len() - 1) as u32
+    }
+    func attr_index(s: Text, id: u32) -> u32 {              // names of attributes with an id must come before all other strings
+        for i, t in x.strings { if t == s && i < x.ids.len() { return i as u32 } }
+        if x.strings.len() != x.ids.len() { panic("apk.gw: the attribute '$(s)' has to be listed at the start of manifest()") }
+        x.strings.push_back(s)
+        x.ids.push_back(id)
+        return (x.ids.len() - 1) as u32
+    }
+    func node(kind: u32, size: u32) { x.body.u16le(kind); x.body.u16le(16); x.body.u32le(size); x.body.u32le(1); x.body.u32le(0xFFFFFFFF) }
+    func start(name: Text, attrs: []Attr) {
+        // ids first: every attribute name with an id, so that the indices below do not move any more
+        for a in attrs { if a.id != 0 { x.attr_index(a.name, a.id) } }
+        ns := x.str_index(ANDROID_NS)
+        nm := x.str_index(name)
+        mut sorted: Vector[Attr]
+        for a in attrs { sorted.push_back(a.clone()) }
+        for i in 1..sorted.len() {                          // by resource id, as aapt writes them
+            mut j := i
+            for j > 0 && sorted.as_slice()[j - 1].id > sorted.as_slice()[j].id {
+                t := sorted.as_slice()[j].clone()
+                sorted.as_slice()[j] = sorted.as_slice()[j - 1].clone()
+                sorted.as_slice()[j - 1] = t
+                j -= 1
+            }
+        }
+        x.node(0x0102, (36 + 20 * attrs.len) as u32)
+        x.body.u32le(0xFFFFFFFF)
+        x.body.u32le(nm)
+        x.body.u16le(20)
+        x.body.u16le(20)
+        x.body.u16le(attrs.len as u32)
+        x.body.u16le(0)
+        x.body.u16le(0)
+        x.body.u16le(0)
+        for a in sorted {
+            name := if a.id != 0 then x.attr_index(a.name, a.id) else x.str_index(a.name)
+            x.body.u32le(if a.ns then ns else 0xFFFFFFFF)
+            x.body.u32le(name)
+            if a.kind == 3 { v := x.str_index(a.text); x.body.u32le(v); x.body.u16le(8); x.body.byte(0); x.body.byte(3); x.body.u32le(v) }
+            else { x.body.u32le(0xFFFFFFFF); x.body.u16le(8); x.body.byte(0); x.body.byte(a.kind); x.body.u32le(a.num) }
+        }
+    }
+    func end(name: Text) {
+        nm := x.str_index(name)
+        x.node(0x0103, 24)
+        x.body.u32le(0xFFFFFFFF)
+        x.body.u32le(nm)
+    }
+}
+func manifest(package: Text, label: Text, version: u32) -> Buf {
+    mut x := Axml { .. }
+    // all names with an id, in a fixed order, before anything else
+    x.attr_index("label", ATTR_LABEL); x.attr_index("name", ATTR_NAME); x.attr_index("hasCode", ATTR_HAS_CODE); x.attr_index("exported", ATTR_EXPORTED)
+    x.attr_index("configChanges", ATTR_CONFIG); x.attr_index("minSdkVersion", ATTR_MIN_SDK); x.attr_index("versionCode", ATTR_VERSION_CODE)
+    x.attr_index("versionName", ATTR_VERSION_NAME); x.attr_index("targetSdkVersion", ATTR_TARGET_SDK); x.attr_index("extractNativeLibs", ATTR_EXTRACT_LIBS)
+    prefix := x.str_index("android")
+    uri := x.str_index(ANDROID_NS)
+    x.node(0x0100, 24)
+    x.body.u32le(prefix)
+    x.body.u32le(uri)
+    x.start("manifest", [attr_num("versionCode", ATTR_VERSION_CODE, version), attr_text("versionName", ATTR_VERSION_NAME, "1.0"), attr_text("package", 0, package)])
+    x.start("uses-sdk", [attr_num("minSdkVersion", ATTR_MIN_SDK, 24), attr_num("targetSdkVersion", ATTR_TARGET_SDK, 34)])
+    x.end("uses-sdk")
+    x.start("application", [attr_text("label", ATTR_LABEL, label), attr_bool("hasCode", ATTR_HAS_CODE, true), attr_bool("extractNativeLibs", ATTR_EXTRACT_LIBS, true)])
+    // turning the phone does not start the program again: orientation | keyboardHidden | screenSize | screenLayout | smallestScreenSize
+    x.start("activity", [attr_text("name", ATTR_NAME, "dev.gawin.GawinActivity"), attr_text("label", ATTR_LABEL, label), attr_bool("exported", ATTR_EXPORTED, true), attr_num("configChanges", ATTR_CONFIG, 0x0DA0)])
+    no_attrs: Vector[Attr]
+    x.start("intent-filter", no_attrs.as_slice())
+    x.start("action", [attr_text("name", ATTR_NAME, "android.intent.action.MAIN")])
+    x.end("action")
+    x.start("category", [attr_text("name", ATTR_NAME, "android.intent.category.LAUNCHER")])
+    x.end("category")
+    x.end("intent-filter")
+    x.end("activity")
+    x.end("application")
+    x.end("manifest")
+    x.node(0x0101, 24)
+    x.body.u32le(prefix)
+    x.body.u32le(uri)
+    // the string pool (UTF-16)
+    mut chars: Buf
+    mut offsets: Buf
+    for s in x.strings {
+        offsets.u32le(chars.len as u32)
+        mut units: Vector[u16]
+        for u in utf16_of(s) { units.push_back(u) }
+        chars.u16le(units.len() as u32)
+        for u in units { chars.u16le(u as u32) }
+        chars.u16le(0)
+    }
+    for chars.len % 4 != 0 { chars.byte(0) }
+    mut pool: Buf
+    n := x.strings.len() as u32
+    pool.u16le(0x0001); pool.u16le(28); pool.u32le(28 + n * 4 + chars.len as u32)
+    pool.u32le(n); pool.u32le(0); pool.u32le(0); pool.u32le(28 + n * 4); pool.u32le(0)
+    pool.add_buf(&offsets)
+    pool.add_buf(&chars)
+    mut map: Buf
+    map.u16le(0x0180); map.u16le(8); map.u32le(8 + 4 * x.ids.len() as u32)
+    for id in x.ids { map.u32le(id) }
+    mut out: Buf
+    out.u16le(0x0003); out.u16le(8); out.u32le((8 + pool.len + map.len + x.body.len) as u32)
+    out.add_buf(&pool)
+    out.add_buf(&map)
+    out.add_buf(&x.body)
+    return out
+}
+func utf16_of(s: Text) -> Vector[u16] {
+    mut out: Vector[u16]
+    mut i: usize = 0
+    for i < s.len {
+        b := s.data[i]
+        mut cp: u32 = b as u32
+        mut n: usize = 1
+        if b >= 0xF0 { cp = b as u32 & 0x07; n = 4 } else if b >= 0xE0 { cp = b as u32 & 0x0F; n = 3 } else if b >= 0xC0 { cp = b as u32 & 0x1F; n = 2 }
+        for j in 1..n { if i + j < s.len { cp = (cp << 6) | (s.data[i + j] as u32 & 0x3F) } }
+        i += n
+        if cp >= 0x10000 { out.push_back((0xD800 + ((cp - 0x10000) >> 10)) as u16); out.push_back((0xDC00 + ((cp - 0x10000) & 0x3FF)) as u16) }
+        else { out.push_back(cp as u16) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- ZIP (stored, the data of every entry aligned)
+
+const CRC_POLY: u32 = 0xEDB88320
+func crc32_table() -> [256]u32 {
+    mut t: [256]u32
+    for n in 0..256 {
+        mut c := n as u32
+        for k in 0..8 { c = if (c & 1) != 0 then CRC_POLY ^ (c >> 1) else c >> 1 }
+        t[n] = c
+    }
+    return t
+}
+const CRC_TABLE := crc32_table()                         // made by the compiler
+func crc32(data: []u8) -> u32 {
+    mut c: u32 = 0xFFFFFFFF
+    for x in data { c = CRC_TABLE[((c ^ x as u32) & 0xFF) as usize] ^ (c >> 8) }
+    return c ^ 0xFFFFFFFF
+}
+struct ZipEntry { name: Text, offset: usize, size: usize, crc: u32 }
+struct Zip { data: Buf, entries: Vector[ZipEntry] }
+for *mut z: Zip => {
+    func add(name: Text, content: []u8, align: usize) {
+        offset := z.data.len
+        pad0 := (offset + 30 + name.len) % align
+        pad := if pad0 == 0 then 0 else align - pad0
+        crc := crc32(content)
+        z.data.u32le(0x04034b50)
+        z.data.u16le(10); z.data.u16le(0); z.data.u16le(0)          // version, flags, stored
+        z.data.u16le(0); z.data.u16le(0x21)                          // 1980-01-01 00:00 (the same file every time)
+        z.data.u32le(crc); z.data.u32le(content.len as u32); z.data.u32le(content.len as u32)
+        z.data.u16le(name.len as u32); z.data.u16le(pad as u32)
+        z.data.add(name)
+        z.data.zeros(pad)
+        z.data.bytes_of(content)
+        z.entries.push_back(ZipEntry { name: name, offset: offset, size: content.len, crc: crc })
+    }
+    func directory() -> Buf {
+        mut cd: Buf
+        for e in z.entries {
+            cd.u32le(0x02014b50)
+            cd.u16le(20); cd.u16le(10); cd.u16le(0); cd.u16le(0)
+            cd.u16le(0); cd.u16le(0x21)
+            cd.u32le(e.crc); cd.u32le(e.size as u32); cd.u32le(e.size as u32)
+            cd.u16le(e.name.len as u32); cd.u16le(0); cd.u16le(0); cd.u16le(0); cd.u16le(0)
+            cd.u32le(0); cd.u32le(e.offset as u32)
+            cd.add(e.name)
+        }
+        return cd
+    }
+}
+func end_of_directory(count: usize, cd_size: usize, cd_offset: usize) -> Buf {
+    mut b: Buf
+    b.u32le(0x06054b50); b.u16le(0); b.u16le(0)
+    b.u16le(count as u32); b.u16le(count as u32)
+    b.u32le(cd_size as u32); b.u32le(cd_offset as u32)
+    b.u16le(0)
+    return b
+}
+
+// ---------------------------------------------------------------- APK Signature Scheme v2
+
+const CHUNK: usize = 1048576
+const SIG_ECDSA_SHA256: u32 = 0x0201
+// the digest of the parts: every 1 MiB chunk is hashed, then the list of the chunk hashes
+func content_digest(parts: []Buf) -> [32]u8 {
+    mut count: u32 = 0
+    for p in parts { count += ((p.len + CHUNK - 1) / CHUNK) as u32 }
+    mut top := sha256_new()
+    top.feed_byte(0x5a)
+    top.feed_le32(count)
+    for p in parts {
+        mut at: usize = 0
+        for at < p.len {
+            n := if p.len - at < CHUNK then p.len - at else CHUNK
+            mut c := sha256_new()
+            c.feed_byte(0xa5)
+            c.feed_le32(n as u32)
+            c.feed(p.part(at, at + n))
+            top.feed(c.finish())
+            at += n
+        }
+    }
+    return top.finish()
+}
+func prefixed(b: &Buf) -> Buf { mut out: Buf; out.u32le(b.len as u32); out.add_buf(b); return out }
+func signing_block(d: &U256, entries: &Buf, cd: &Buf, eocd: &Buf) -> Buf {
+    digest := content_digest([entries.clone(), cd.clone(), eocd.clone()])
+    pubk := p256_public(d)
+    cert := certificate(d, &pubk)
+    // signed data: digests, certificates, additional attributes
+    mut one_digest: Buf
+    one_digest.u32le(SIG_ECDSA_SHA256)
+    mut dg: Buf
+    dg.bytes_of(digest)
+    one_digest.add_buf(&prefixed(&dg))
+    mut digests: Buf
+    digests.add_buf(&prefixed(&one_digest))
+    mut certs: Buf
+    certs.add_buf(&prefixed(&cert))
+    mut signed: Buf
+    signed.add_buf(&prefixed(&digests))
+    signed.add_buf(&prefixed(&certs))
+    signed.u32le(0)                                          // no additional attributes
+    sig := ecdsa_der(&p256_sign(d, sha256(signed.bytes())))
+    mut one_sig: Buf
+    one_sig.u32le(SIG_ECDSA_SHA256)
+    one_sig.add_buf(&prefixed(&sig))
+    mut sigs: Buf
+    sigs.add_buf(&prefixed(&one_sig))
+    mut signer: Buf
+    signer.add_buf(&prefixed(&signed))
+    signer.add_buf(&prefixed(&sigs))
+    signer.add_buf(&prefixed(&public_key_info(&pubk)))
+    mut signers: Buf
+    signers.add_buf(&prefixed(&signer))
+    value := prefixed(&signers)
+    // the block: size, (length, id, value), size, magic
+    pair_len := 4 + value.len
+    size := (8 + pair_len + 8 + 16) as u64
+    mut block: Buf
+    block.u64le(size)
+    block.u64le(pair_len as u64)
+    block.u32le(0x7109871a)
+    block.add_buf(&value)
+    block.u64le(size)
+    block.add("APK Sig Block 42")
+    return block
+}
+
+// ---------------------------------------------------------------- the APK
+
+// a package name from a file name: dev.gawin.<letters and digits>
+func package_of(stem: str) -> Text {
+    mut s: Text = ""
+    for u in stem.units() {
+        c := u as u32
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { s = "$(s)$((c as u8) as char)" }
+        else if c >= 65 && c <= 90 { s = "$(s)$(((c + 32) as u8) as char)" }
+    }
+    if s.len == 0 || (s.data[0] >= 48 && s.data[0] <= 57) { s = "app$(s)" }
+    return "dev.gawin.$(s)"
+}
+func make_apk(libs: &Vector[ApkLib], apk: str, package: Text, label: Text) -> bool {
+    key := android_key()
+    d := key else { return false }
+    mut z := Zip { .. }
+    version := (os::unix_time_ns() / 60000000000) as u32           // minutes since 1970: every build is newer than the one before
+    m := manifest(package, label, version)
+    z.add("AndroidManifest.xml", m.bytes(), 4)
+    dex := raw(ACTIVITY_DEX)
+    z.add("classes.dex", dex.bytes(), 4)
+    for l in libs {
+        exe := os::read_file(l.path) else { eprintln("error: cannot read ", l.path, ": ", err); return false }
+        z.add("lib/$(l.abi)/libgawinmain.so", exe, 16384)          // a page of 16 KiB, as newer phones have
+    }
+    cd := z.directory()
+    eocd := end_of_directory(z.entries.len(), cd.len, z.data.len)
+    block := signing_block(&d, &z.data, &cd, &eocd)
+    mut out: Buf
+    out.add_buf(&z.data)
+    out.add_buf(&block)
+    out.add_buf(&cd)
+    final := end_of_directory(z.entries.len(), cd.len, z.data.len + block.len)
+    out.add_buf(&final)
+    os::write_file(apk, out.bytes()) else { eprintln("error: cannot write ", apk, ": ", err); return false }
+    return true
+}

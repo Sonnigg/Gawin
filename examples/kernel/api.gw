@@ -1,0 +1,19 @@
+module api
+// What the kernel gives a program that it runs (`run hello.elf`): the program's entry point gets a reference to this.
+// The kernel and the program are compiled with the same gawinc, so they agree on how these functions are called.
+//
+// A program is an ELF executable for none-x64, linked at 64 MiB (apps/app.ld), with the entry `app_main`:
+//
+//     import "../api.gw"
+//     __ABI func app_main(k: &api::Api) -> i32 { k.print("hello\n"); return 0 }
+//     func main() { }                          // (gawinc wants one; the kernel calls app_main)
+//
+// It runs in the kernel (no protection), and has no std: no heap, so no "$(...)" either. Use print and number.
+pub struct Api {
+    pub print: func(str)                        // text into the terminal
+    pub number: func(i64)                       // a number into the terminal
+    pub color: func(u8)                         // the colour of what comes next: 0 normal, 1 green, 2 yellow, 3 cyan, 4 red
+    pub key: func() -> u8                       // waits for a key: its character, 10 for Enter, 8 for Backspace
+    pub clear: func()                           // an empty terminal
+    pub ticks: func() -> u64                    // the time stamp counter of the CPU
+}

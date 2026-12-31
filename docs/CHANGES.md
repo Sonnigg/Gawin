@@ -351,3 +351,79 @@ Found on the way, for every target:
 * `extern` functions tell LLVM to widen small integers (`i8`, `u16`, `bool`), which C compilers rely on. On every target.
 * `tools/macho_emurun.py` runs Mac programs elsewhere, in an emulator: `tools/run_tests.py` uses it. `.github/workflows/macos.yml` runs setup and
   the tests on real Macs.
+
+## The compile-time language
+
+* `const for f in x` / `const for f, type F in x`: a round for every field of a struct, with `f.__name`, `f.__index`, `f.__count`; also
+  as a field generator in struct literals (`T { const for f in x { ... } }`). See LANGUAGE.md, "Compile time". New file `gawinc/gw/src/fields.gw`.
+* Ordinary functions run while compiling, wherever a constant is needed: `const A := sq(7)`, `const CRC := crc_table()`. The compiler interprets
+  them (`gawinc/gw/src/ctrun.gw`), with the same overflow, `as` and bounds rules as the running program; a `panic` is a compile error.
+  A function that returns an array gives an array constant.
+* "global 'X' is not a compile-time constant (phase 1 supports constant globals only)" is now "global 'X' is not known at compile time", and the
+  help says what stopped it (for example `'println' cannot run at compile time: printing needs the running program (line 3 of a.gw)`).
+* `std/tuple-duo-triple/Tuple.gw`: `show()` uses `as_str()`, so both write a tuple the same way.
+
+## Methods of every type: clone(), as_str(), hash(), show(), default()
+
+* New prelude file `std/core/auto/Auto.gw`: `for x: type T` methods that every type has, written in Gawin with `const for f in x`. A struct
+  needs nothing to be cloned, written, hashed (a `HashMap` key) or defaulted. Its own methods still go first. See LANGUAGE.md, "Traits".
+* gawinc: a `for x: type T` method is the last choice (after `Vector[type T]`), is not used for a reference (that uses the method of what
+  it looks at), and is never what `"$(x)"` calls. The ones in std see every field.
+* `__HAS(T, "drop")` is true also for a drop written `for static T => { func drop(mut x: T) }`, as Vector's is.
+* Because every type is `Cloneable` and `Display` now, the tests `traits`, `receiver_bounds_pack`, `receiver_bound_missing` and
+  `to_own_no_copy` ask about other traits / types.
+* The boot compilers in `boot/bin` are new: an old gawinc cannot read Auto.gw (it uses `const for f in x`).
+
+## Stability, __DEPRECATED, and closing gaps
+
+* `docs/STABILITY.md`: the syntax and std never shrink; what is retired gets `__DEPRECATED("...")` and keeps working.
+* `__DEPRECATED("why")` before a function, method, struct, constant or global: every use is a warning (not in std, not in deprecated code).
+* `x.m[T](...)`: type arguments of a method (`b.conv[f64](1)`). Before, `x.m[T]` was always an index and the call failed.
+* `==` uses a type's own `equals(other: &T) -> bool`. New: `Vector.equals` and `Vector.hash` (`std/core/vector/Vector.gw`),
+  `String.equals` (`std/core/strings/Strings-default-owned.gw`), and `equals()` of every type (`std/core/auto`).
+  Fix: `==` on two Vectors or Strings compared where their memory is, so equal ones were not equal. A struct with its own `drop()` and no
+  `equals()` can no longer be compared with `==`.
+* At compile time: methods, static functions, `&x`, `!!Error(...)` and `else` handlers; `if`, `match` and array indexing as constants;
+  `s.data[i]` of a `str`.
+* `tests/fail/auto_hash_vector.gw` became `auto_hash_own_drop.gw`: a Vector has a hash() now.
+
+## !!Error is std code: error constructors of your own
+
+* `!!Error(x)` calls `Error` from `std/core/errors/Errors.gw` (`struct !!func`), instead of the compiler knowing the name. Any
+  `struct !!func` works the same way: `!!NotFound(path)` for an error type of your own. `!!T { .__data: x }` makes the error itself.
+  `!!Error[u8](5)` gives the type. Calling one without `!!` is an error. What `!!Error(x)` means did not change.
+* At compile time: generic functions (types from the arguments, given, or their default), methods of generic types, error constructors.
+* `tests/fail/ct_generic_method.gw` became `ct_const_generic.gw`: generic methods run at compile time now.
+
+## The language server crashed on tests/run/ct_functions.gw (Windows)
+
+* Cause: Windows gives a program's main thread 1 MiB of stack (Linux and macOS: 8 MiB). A function that runs at compile time costs the
+  compiler about 7 to 12 KiB of stack for each call level, so `fib(80)` (80 levels deep) overflowed it in gawinls.exe and gawinc.exe.
+* Every Windows program that gawinc links now gets 8 MiB, as on Linux and macOS. `--stack-size 64M` chooses another size (Windows,
+  browser; on Linux it comes from `ulimit -s`, macOS keeps 8 MiB because ld64.lld cannot set it yet).
+* The compile-time interpreter watches its stack: past 6 MiB it stops with "the functions that run at compile time call each other too
+  deep" instead of crashing. Its largest functions are split up, so a level costs less (about 700 levels fit).
+
+## Comparing types
+
+* `T == u8` / `T != str`: a bool known at compile time, also in ordinary code. `const match T { u8 then ...  Display then ...  default then ... }`
+  picks an arm by type or trait (`stmt.gw: const_match_type`, `consteval.gw: type_named_by`).
+
+## Android
+
+* Targets `android-arm64`, `android-arm32`, `android-x64` (static Linux executables, for adb shell or Termux), and `android`.
+* `-o app.apk` (and `--target android`) builds an app: a Java entry (`dev.gawin.GawinActivity`) that starts the Gawin program and
+  shows its output, the program for each CPU, a binary AndroidManifest.xml, and an APK v2 signature with a key of this computer.
+  No Android SDK needed. See docs/ANDROID.md. New files: `gawinc/gw/src/apk.gw`, `apk_crypto.gw` (SHA-256, ECDSA P-256),
+  `apk_dex.gw`, `tools/android/`, `tools/test_android.py`, `tests/android/`.
+* `tools/run_tests.py` runs the tests for the Android targets too (as Linux programs).
+
+## examples/kernel
+
+* `examples/kernel/kernel.gw` runs in the QEMU window (`qemu-system-x86_64 -kernel kernel.elf`, no `-serial stdio`): 1024 x 768 with
+  32-bit colour through the Bochs VBE registers of QEMU's standard VGA (its framebuffer found on PCI), a font of its own
+  (`font.gw`, rendered from DejaVu Sans Mono), windows that can be dragged, a PS/2 mouse and keyboard, the PC's clock, a Mandelbrot
+  picture, files in memory (also the ones QEMU gets with `-initrd`), the Gawin Editor (Gawin's colours, line numbers, Ctrl+S), and
+  programs as ELF executables (`run guess.elf`; `api.gw`, `apps/`). `reboot` resets properly (keyboard controller, then 0xCF9,
+  then a triple fault), `poweroff` switches QEMU off. Nothing of std, only `metal`. See `examples/kernel/README.md`, `build.sh`,
+  `build.ps1`. x86-64 only (arm64's `virt` machine has no such card).

@@ -37,6 +37,7 @@ for *mut c: Compiler => {
             .field then { if e.s == "__name" && e.a != 0 { return Const::Str(c.var_name(e.a)) }; return none }
             .cast then { r := c.ceval(e.a, file) else { return !!Error(err) }; return r }
             .ident then { r := c.ceval_name(e, file) else { return !!Error(err) }; return r }
+            .call, .else_handler, .if_else, .match_on, .index, .block then { r := c.ct_call(i, file) else { return !!Error(err) }; return r }     // run by ctrun.gw
             .unary then {
                 v := c.ceval(e.a, file) else { return !!Error(err) }
                 a := v else { return none }
@@ -53,6 +54,13 @@ for *mut c: Compiler => {
             }
             .size_of then { r := c.ceval_type_question(e, file) else { return !!Error(err) }; return r }
             .binary then {
+                if e.s == "==" || e.s == "!=" {                       // T == u8: two types
+                    ta := c.type_named_by(e.a)
+                    if ta != 0 {
+                        tb := c.type_named_by(e.b)
+                        if tb != 0 { return Const::Bool((ta == tb) == (e.s == "==")) }
+                    }
+                }
                 v := c.ceval(e.a, file) else { return !!Error(err) }
                 a := v else { return none }
                 if e.s == "&&" && !truthy(a) { return Const::Bool(false) }
@@ -105,6 +113,21 @@ for *mut c: Compiler => {
         r := c.ceval(d.value, d.file) else { return !!Error(err) }
         return r
     }
+    // the type that the expression `i` names (T, u8, Vector[i32], &str), or 0 when it is a value
+    func type_named_by(i: usize) -> usize {
+        if i == 0 { return 0 }
+        x := c.e(i)
+        if x.kind == ExprKind::ident {
+            if x.path.len() <= 1 && (c.find_local(x.s) != 0 || c.ct_local(x.s)) { return 0 }       // a variable
+            generic := c.cur != 0 && c.f().subst.get(x.s) != 0
+            if !generic && !is_prim(x.s) && !c.structs.has(x.s, c.cur_module, c.cur_file) && !c.enums.has(x.s, c.cur_module, c.cur_file) && !c.aliases.has(x.s, c.cur_module, c.cur_file) { return 0 }
+        } else if x.kind != ExprKind::type_value && x.kind != ExprKind::index && !(x.kind == ExprKind::addr_of) { return 0 }
+        te := c.expr_as_type(i)
+        if te == 0 { return 0 }
+        mut empty := Subst { .. }
+        t := c.resolve_type(te, if c.cur != 0 then &c.f().subst else &empty, c.cur_module, c.cur_file) else { return 0 }
+        return t
+    }
     func ceval_type_question(e: &Expr, file: str) -> ?Const, !!Diag {
         if e.s.len == 0 {                                       // sizeof(Pack)
             t := c.ast.ty(e.ty)
@@ -118,7 +141,11 @@ for *mut c: Compiler => {
         if e.s == "__HAS_DROP" { return Const::Bool(c.has_drop(t) && !c.is_counted(t)) }
         if e.s == "__SENDABLE" { return Const::Bool(c.sendable(t)) }
         if e.s == "__COPYABLE" { return Const::Bool(!c.has_drop(t) || c.is_counted(t)) }
-        if e.s == "__HAS" { return Const::Bool(e.path.len() > 0 && c.has_method(t, e.path.as_slice()[0])) }
+        if e.s == "__HAS" {                                     // __HAS(T, "drop") also sees a drop written `for static T => { func drop(mut x: T) }`
+            if e.path.len() == 0 { return Const::Bool(false) }
+            n := e.path.as_slice()[0]
+            return Const::Bool(c.has_method(t, n) || (n == "drop" && c.drop_for(t) != 0))
+        }
         if e.s == "__IMPLEMENTS" {                              // __IMPLEMENTS(T, Display + Hash), also written `const if T: Display`
             mut all := true
             for n in e.path {

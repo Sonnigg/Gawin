@@ -142,7 +142,7 @@ pub unsafe {
 
 for static HashMap[type K, type V] => {
     // an empty map; with a capacity, room for that many entries is allocated up front
-    pub func new(capacity: usize = 0) -> HashMap[K, V], ?void(!!core::strings::str) {
+    pub func new(capacity: usize = 0) -> HashMap[K, V], ?void(!!str) {
         mut m := HashMap[K, V] { hashes: null_ptr() as ptr[u64], keys: null_ptr() as ptr[K], vals: null_ptr() as ptr[V], len: 0, used: 0, slots: 0 }
         if capacity > 0 {
             m.reserve(capacity) else { return core::errors::!!Error(err) }

@@ -21,7 +21,7 @@ pub unsafe {
         pub func new(
             capacity: usize = 256
         ) -> String[CodeUnit],
-           ?void(!!core::strings::str)
+           ?void(!!str)
         {
             return String[CodeUnit] {
                 data: core::vector::Vector[CodeUnit]::new(capacity) else { return core::errors::!!Error(err) }
@@ -31,7 +31,7 @@ pub unsafe {
         pub func from_str(
             s: str[CodeUnit]
         ) -> String[CodeUnit],
-           ?void(!!core::strings::str)
+           ?void(!!str)
         {
             mut vec := core::vector::Vector[CodeUnit]::new(s.len()) else { return core::errors::!!Error(err) }
 
@@ -47,7 +47,7 @@ pub unsafe {
         pub func from_units(
             units: []CodeUnit
         ) -> String[CodeUnit],
-           ?void(!!core::strings::str)
+           ?void(!!str)
         {
             mut vec := core::vector::Vector[CodeUnit]::new(units.len) else { return core::errors::!!Error(err) }
 
@@ -63,7 +63,7 @@ pub unsafe {
         pub func from_char(
             c: core::chars::Char
         ) -> String,
-           ?void(!!core::strings::str)
+           ?void(!!str)
         {
             return core::unicode::encode(c).to_string()
         }
@@ -105,6 +105,14 @@ pub unsafe {
         }
 
         //
+        // Equality (==): the same text
+        //
+
+        pub func equals(other: &String[CodeUnit]) -> bool {
+            return string.data == other.data
+        }
+
+        //
         // Clone
         //
 
@@ -124,6 +132,26 @@ pub unsafe {
             pub func drop() -> void {
                 core::vector::Vector[CodeUnit]::drop(string.data)
             }
+        }
+
+        //
+        // Special compile-time introspection
+        //
+
+        pub func __gawin_string_owned_() -> void {
+            // do nothing, literally a dummy function THOUGH IT SOMEHOW DOESNT WORK RAHJHWABIUB (11:35 AM, 30th december 2026 btw)
+            return
+        }
+    }
+
+    for string: &String[type CodeUnit] => {
+        //
+        // Special compile-time introspection
+        //
+
+        pub func __gawin_string_owned_() -> void {
+            // do nothing, literally a dummy function THOUGH IT SOMEHOW DOESNT WORK RAHJHWABIUB (11:35 AM, 30th december 2026 btw)
+            return
         }
     }
 

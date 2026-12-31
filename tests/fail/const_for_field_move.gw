@@ -1,0 +1,8 @@
+// error: cannot move a value of type 'Vector[i32]' out of a field
+import core::vector
+struct Two { pub a: Vector[i32] }
+func take(v: Vector[i32]) { }
+func main() {
+    t := Two { a: Vector[i32]::new() else { return } }
+    const for f in t { take(f) }
+}

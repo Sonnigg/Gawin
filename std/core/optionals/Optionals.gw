@@ -3,15 +3,23 @@ module std::core::optionals, core::optionals, optionals
 // The above comment makes this file auto included by the compiler; necessary.
 
 for opt: ?type T => {
+    // checks if the value is none
     pub func is_none() -> bool {
         return opt == none
     }
 
+    // checks if the value is not none
     pub func not_none() -> bool {
         return opt != none
     }
 
+    // On opt == none, this function returns an error. Use ?T.unwrap() for panicking behaviour.
     pub func unpack() -> T, !!str {
-        return if opt.not_none() { opt } else { core::errors::!!Error("Unpacking is impossible! Value is none.") }
+        return if opt.not_none() { opt } else { core::errors::!!Error("[ERROR]: Unpacking is impossible! Value is none.") }
+    }
+
+    // On opt == none, this function panics. Use ?T.unpack() for error-making behaviour instead of panicking.
+    pub func unwrap(lin: i32 = __LINE) -> T {
+        return if opt.not_none() { opt } else { panic("(unwrap):: Unwrapping the value for $(opt.__name) resulted in none. Execution panicked and exited.", lin) }
     }
 }

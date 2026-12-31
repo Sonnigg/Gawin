@@ -29,6 +29,8 @@ struct Mods {
     is_pub: bool
     is_unsafe: bool
     is_guarded: bool            // __UNSAFE
+    deprecated: bool            // __DEPRECATED("why")
+    deprecated_why: Text
     is_abi: bool
     is_llvm: bool
     is_std_type: bool
@@ -710,6 +712,7 @@ for *mut p: Parser => {
     }
     func looks_like_struct_lit() -> bool {                     // `{` followed by `}` or [`.`] ident (':'|'=')
         if p.peek(1).op("}") || p.peek(1).op("..") { return true }
+        if p.peek(1).id("const") && p.peek(2).id("for") { return true }          // T { const for f in x { ... } }
         q: usize = if p.peek(1).op(".") then 2 else 1
         return p.peek(q).kind == Tk::ident && (p.peek(q + 1).op(":") || p.peek(q + 1).op("="))
     }
@@ -1053,6 +1056,8 @@ for *mut p: Parser => {
         f.is_pub = m.is_pub
         f.is_unsafe = m.is_unsafe || m.is_guarded || p.unsafe_depth > 0
         f.is_guarded = m.is_guarded
+        f.deprecated = m.deprecated
+        f.deprecated_why = m.deprecated_why
         if m.is_guarded && p.recv.active && f.name == "drop" { p.fail("drop() cannot be __UNSAFE: it runs by itself, also in safe code") }
         f.is_abi = m.is_abi
         f.is_llvm_abi = m.is_llvm
@@ -1137,6 +1142,14 @@ for *mut p: Parser => {
             if p.eat_id("__LLVM") { m.is_llvm = true; continue }
             if p.eat_id("__UNSAFE") { m.is_guarded = true; continue }
             if p.eat_id("__FORMAT") { m.is_format = true; continue }
+            if p.eat_id("__DEPRECATED") {                       // __DEPRECATED("use b() instead") func a() ...
+                m.deprecated = true
+                if p.eat("(") {
+                    if p.cur().kind == Tk::text { m.deprecated_why = p.decode(p.cur().text, p.cur().pos); p.step() } else { p.fail("__DEPRECATED takes a text: __DEPRECATED(\"use new_name() instead\")") }
+                    p.need(")")
+                }
+                continue
+            }
             if p.eat_id("__STD_TYPE") { m.is_std_type = true; continue }
             if p.eat_id("__PACK") {                             // __PACK[n] struct ...: C `#pragma pack(n)`
                 p.need("[")
@@ -1274,7 +1287,7 @@ for *mut p: Parser => {
             return ItemData::Stop(msg)
         }
         if p.peek(1).op(":") || p.peek(1).op(":=") {             // a global variable:  name: Type := value
-            mut c := ConstDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, is_var: true, is_mut: m.is_mut, is_atomic: m.is_atomic, name: p.ident(), .. }
+            mut c := ConstDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, is_var: true, is_mut: m.is_mut, is_atomic: m.is_atomic, deprecated: m.deprecated, deprecated_why: m.deprecated_why, name: p.ident(), .. }
             if p.eat(":") { c.ty = p.parse_type() }
             if p.eat(":=") || p.eat("=") { c.value = p.parse_expr() }
             else if c.ty == 0 { p.fail("expected ':='") }
@@ -1303,7 +1316,7 @@ for *mut p: Parser => {
             if p.peek(1).id("func") { p.step(); return ItemData::Func(p.parse_func(&cm)) }
             return ItemData::Struct(p.ast.structs.push(p.struct_decl(&cm, pos)))
         }
-        mut c := ConstDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, name: p.ident(), .. }
+        mut c := ConstDecl { pos: pos, module_name: p.module_name, is_pub: m.is_pub, deprecated: m.deprecated, deprecated_why: m.deprecated_why, name: p.ident(), .. }
         if p.eat(":") { c.ty = p.parse_type() }
         if !p.eat(":=") && !p.eat("=") { p.fail("expected ':=' in const") }
         c.value = p.parse_expr()
@@ -1312,7 +1325,7 @@ for *mut p: Parser => {
     func skip_layout() { if p.op("[") && p.peek(1).kind == Tk::text { p.step(3) } }          // ["C"]
 
     func struct_decl(m: &Mods, pos: u32) -> StructDecl {
-        mut s := StructDecl { pos: pos, module_name: p.module_name, is_union: p.id("union"), is_abi: m.is_abi, is_std_type: m.is_std_type, is_guarded: m.is_guarded, is_pub: m.is_pub, pack: m.pack, .. }
+        mut s := StructDecl { pos: pos, module_name: p.module_name, is_union: p.id("union"), is_abi: m.is_abi, is_std_type: m.is_std_type, is_guarded: m.is_guarded, deprecated: m.deprecated, deprecated_why: m.deprecated_why, is_pub: m.is_pub, pack: m.pack, .. }
         p.step()
         p.skip_layout()
         s.name = p.ident()
@@ -1383,6 +1396,15 @@ for *mut p: Parser => {
     // <idx> := <start>; (type <T> in <Pack> | <cond>)
     func ct_header(c: &CtFor) {
         *mut c.idx = p.ident()
+        if p.id("in") || (p.op(",") && p.peek(1).id("type")) {     // const for f in x   /   const for f, type T in x
+            if p.eat(",") { p.step(); *mut c.ty_var = p.ident() }
+            p.need_id("in")
+            s := p.no_struct
+            p.no_struct = true
+            *mut c.over = p.parse_expr()
+            p.no_struct = s
+            return
+        }
         p.need(":=")
         *mut c.start = p.parse_expr()
         p.need(";")

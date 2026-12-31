@@ -1,0 +1,4 @@
+// error: function 'secret_seed' is private to module 'ctmod'
+import "../modules/ctmod/tables.gw"
+const X := ctmod::secret_seed()
+func main() { println(X) }

@@ -1,0 +1,7 @@
+// error: 'f' has no '__nmae'
+// help: did you mean '__name'?
+struct A { x: i32 }
+func main() {
+    a := A { x: 1 }
+    const for f in a { println(f.__nmae) }
+}

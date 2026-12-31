@@ -1,0 +1,55 @@
+// clone(), as_str(), hash(), show() and T::default() of every type (std/core/auto)
+import core::vector
+import core::map
+import "../modules/fieldmod/shapes.gw"
+
+struct In { a: i32, b: str }
+struct User { name: str, tags: Vector[str], age: i32 = 18, inner: In, score: f64 }
+struct Grid { cells: [3]u8, on: bool }
+enum Color { red, green }
+// a method of its own wins over the one of every type
+struct Money { cents: i64 }
+for m: Money => { pub func as_str() -> str { return "$(m.cents / 100).$(m.cents % 100) EUR" } }
+
+func copy_all[type T: Cloneable](xs: &Vector[T]) -> Vector[T] {
+    mut out := Vector[T]::new() else { return Vector[T]::new() else { panic("no memory") } }
+    for x in xs { out.push_back(x.clone()) }
+    return out
+}
+
+func main() {
+    mut t := Vector[str]::new() else { return }
+    t.push_back("admin")
+    u := User { name: "Ben", tags: t, age: 17, inner: In { a: 1, b: "x" }, score: 2.5 }
+    // clone: the Vector is cloned, the rest copied
+    mut c := u.clone()
+    c.tags.push_back("dev")
+    c.inner.a = 5
+    println(u.tags.len(), " ", c.tags.len(), " ", u.inner.a, " ", c.inner.a)
+    // as_str is what println writes
+    println(u.as_str())
+    println(c.as_str() == "$(c)")
+    println(Money { cents: 1250 }.as_str(), " / ", Money { cents: 99 })
+    // hash: equal values, equal hashes
+    println(u.inner.hash() == In { a: 1, b: "x" }.hash(), " ", u.inner.hash() == In { a: 2, b: "x" }.hash())
+    println((5).hash() == mix64(5), " ", "hi".hash() == hash_units("hi".units()), " ", true.hash() == true.hash())
+    println(Grid { cells: [1, 2, 3], on: true }.hash() == Grid { cells: [1, 2, 3], on: true }.hash(), " ", Grid { cells: [1, 2, 4], on: true }.hash() == Grid { cells: [1, 2, 3], on: true }.hash())
+    println(Color::green.hash() != Color::red.hash(), " ", (1.5).hash() == (1.5).hash(), " ", (0.0).hash() == (-0.0).hash())
+    mut m := HashMap[In, i32]::new() else { return }
+    m.insert(In { a: 3, b: "z" }, 7)
+    println(m.contains(In { a: 3, b: "z" }), " ", m.contains(In { a: 3, b: "y" }))
+    // default: the defaults of the fields, else zero
+    d := User::default()
+    println(d.age, " ", d.name.len, " ", d.tags.len(), " ", i32::default(), " ", bool::default(), " ", Grid::default())
+    // show: where and what
+    println(u.inner.show(0, "x.gw"))
+    // the private field of another module is copied too
+    println(fieldmod::circle(4).clone())
+    // every type is Cloneable now
+    mut us := Vector[User]::new() else { return }
+    us.push_back(u)
+    mut more := copy_all(&us)
+    more.as_slice()[0].tags.push_back("x")
+    println(us.as_slice()[0].tags.len(), " ", more.as_slice()[0].tags.len())
+    println(c.tags.as_str(), " ", (3.5).as_str(), " ", 'g'.as_str(), " ", true.clone())
+}

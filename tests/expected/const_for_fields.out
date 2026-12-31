@@ -1,0 +1,10 @@
+{ name=Ben, age=17, admin=true }
+{ name=Ben, age=0, admin=true }
+name: str
+age: int
+admin: bool
+1 2 5 9 big
+inner.a = 5
+inner.b = five
+name age admin name age admin 
+{ r=3 }

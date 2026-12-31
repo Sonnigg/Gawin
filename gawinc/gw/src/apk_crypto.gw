@@ -1,0 +1,335 @@
+// What an APK signature needs: SHA-256, HMAC-SHA-256, and ECDSA on the curve P-256 (FIPS 186-4), with the nonce of RFC 6979
+// (no random number is needed to sign, and the same key and data always give the same signature).
+module gawinc
+import core::vector
+
+// ---------------------------------------------------------------- SHA-256
+
+const SHA_K: [64]u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+struct Sha256 {
+    h: [8]u32
+    block: [64]u8
+    used: usize
+    total: u64
+}
+func sha256_new() -> Sha256 {
+    return Sha256 { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], .. }
+}
+func rotr(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32 - n)) }
+for *mut s: Sha256 => {
+    func compress() {
+        mut w: [64]u32
+        for i in 0..16 { w[i] = (s.block[i * 4] as u32 << 24) | (s.block[i * 4 + 1] as u32 << 16) | (s.block[i * 4 + 2] as u32 << 8) | s.block[i * 4 + 3] as u32 }
+        for i in 16..64 {
+            s0 := rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            s1 := rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1
+        }
+        mut a := s.h[0]
+        mut b := s.h[1]
+        mut c := s.h[2]
+        mut d := s.h[3]
+        mut e := s.h[4]
+        mut f := s.h[5]
+        mut g := s.h[6]
+        mut h := s.h[7]
+        for i in 0..64 {
+            t1 := h +% (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) +% ((e & f) ^ (~e & g)) +% SHA_K[i] +% w[i]
+            t2 := (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) +% ((a & b) ^ (a & c) ^ (b & c))
+            h = g
+            g = f
+            f = e
+            e = d +% t1
+            d = c
+            c = b
+            b = a
+            a = t1 +% t2
+        }
+        s.h[0] = s.h[0] +% a
+        s.h[1] = s.h[1] +% b
+        s.h[2] = s.h[2] +% c
+        s.h[3] = s.h[3] +% d
+        s.h[4] = s.h[4] +% e
+        s.h[5] = s.h[5] +% f
+        s.h[6] = s.h[6] +% g
+        s.h[7] = s.h[7] +% h
+    }
+    func feed(data: []u8) {
+        for x in data {
+            s.block[s.used] = x
+            s.used += 1
+            if s.used == 64 { s.compress(); s.used = 0 }
+        }
+        s.total +%= data.len as u64
+    }
+    func feed_byte(x: u8) { b: [1]u8 = [x]; s.feed(b) }
+    func feed_le32(x: u32) { b: [4]u8 = [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8]; s.feed(b) }
+    func finish() -> [32]u8 {
+        bits := s.total *% 8
+        s.feed_byte(0x80)
+        for s.used != 56 { s.feed_byte(0) }
+        mut len: [8]u8
+        for i in 0..8 { len[i] = (bits >> ((56 - i * 8) as u64)) as u8 }
+        s.feed(len)
+        mut out: [32]u8
+        for i in 0..8 { out[i * 4] = (s.h[i] >> 24) as u8; out[i * 4 + 1] = (s.h[i] >> 16) as u8; out[i * 4 + 2] = (s.h[i] >> 8) as u8; out[i * 4 + 3] = s.h[i] as u8 }
+        return out
+    }
+}
+func sha256(data: []u8) -> [32]u8 {
+    mut s := sha256_new()
+    s.feed(data)
+    return s.finish()
+}
+func hmac_sha256(key: []u8, msg: []u8) -> [32]u8 {           // key of at most 64 bytes
+    mut ipad: [64]u8
+    mut opad: [64]u8
+    for i in 0..64 as usize { k: u8 = if i < key.len then key[i] else 0; ipad[i] = k ^ 0x36; opad[i] = k ^ 0x5c }
+    mut s := sha256_new()
+    s.feed(ipad)
+    s.feed(msg)
+    inner := s.finish()
+    mut o := sha256_new()
+    o.feed(opad)
+    o.feed(inner)
+    return o.finish()
+}
+
+// ---------------------------------------------------------------- 256-bit numbers: 8 limbs of 32 bits, the lowest first
+
+struct U256 { w: [8]u32 }
+func u256_zero() -> U256 { return U256 { .. } }
+func u256_small(x: u32) -> U256 { mut r := U256 { .. }; r.w[0] = x; return r }
+func u256_from_be(b: []u8) -> U256 {                   // 32 bytes, the highest first
+    mut r := U256 { .. }
+    for i in 0..8 { k := (7 - i) * 4; r.w[i] = (b[k] as u32 << 24) | (b[k + 1] as u32 << 16) | (b[k + 2] as u32 << 8) | b[k + 3] as u32 }
+    return r
+}
+func u256_be(a: &U256) -> [32]u8 {
+    mut out: [32]u8
+    for i in 0..8 { k := (7 - i) * 4; x := a.w[i]; out[k] = (x >> 24) as u8; out[k + 1] = (x >> 16) as u8; out[k + 2] = (x >> 8) as u8; out[k + 3] = x as u8 }
+    return out
+}
+func u256_cmp(a: &U256, b: &U256) -> i32 {
+    mut i := 8
+    for i > 0 { i -= 1; if a.w[i] != b.w[i] { return if a.w[i] < b.w[i] then -1 else 1 } }
+    return 0
+}
+func u256_is_zero(a: &U256) -> bool { for x in a.w { if x != 0 { return false } }; return true }
+func u256_bit(a: &U256, i: usize) -> bool { return ((a.w[i / 32] >> (i % 32) as u32) & 1) != 0 }
+struct Carried { v: U256, carry: bool }
+func u256_add(a: &U256, b: &U256) -> Carried {           // the sum, and whether it went past 2^256
+    mut r := U256 { .. }
+    mut c: u64 = 0
+    for i in 0..8 { s := a.w[i] as u64 + b.w[i] as u64 + c; r.w[i] = s as u32; c = s >> 32 }
+    return Carried { v: r, carry: c != 0 }
+}
+func u256_sub(a: &U256, b: &U256) -> Carried {           // the difference, and whether it went below 0
+    mut r := U256 { .. }
+    mut br: u64 = 0
+    for i in 0..8 { d := (a.w[i] as u64) -% (b.w[i] as u64) -% br; r.w[i] = d as u32; br = (d >> 32) & 1 }
+    return Carried { v: r, carry: br != 0 }
+}
+
+// arithmetic modulo m (m odd, a and b smaller than m)
+func mod_add(a: &U256, b: &U256, m: &U256) -> U256 {
+    s := u256_add(a, b)
+    if s.carry || u256_cmp(&s.v, m) >= 0 { return u256_sub(&s.v, m).v }
+    return s.v
+}
+func mod_sub(a: &U256, b: &U256, m: &U256) -> U256 {
+    d := u256_sub(a, b)
+    if d.carry { return u256_add(&d.v, m).v }
+    return d.v
+}
+// a * b mod m: the 512-bit product, then reduced bit by bit (slow, but simple and the same on every system)
+func mod_mul(a: &U256, b: &U256, m: &U256) -> U256 {
+    mut p: [16]u32
+    for i in 0..8 {
+        mut c: u64 = 0
+        for j in 0..8 {
+            t := (a.w[i] as u64) * (b.w[j] as u64) + p[i + j] as u64 + c
+            p[i + j] = t as u32
+            c = t >> 32
+        }
+        p[i + 8] = c as u32
+    }
+    mut r := U256 { .. }
+    mut bit := 512
+    for bit > 0 {
+        bit -= 1
+        top := (r.w[7] >> 31) != 0                      // r = 2r + (bit of p)
+        for k in 0..7 { r.w[7 - k] = (r.w[7 - k] << 1) | (r.w[6 - k] >> 31) }
+        r.w[0] = (r.w[0] << 1) | ((p[bit / 32] >> (bit % 32) as u32) & 1)
+        if top || u256_cmp(&r, m) >= 0 { r = u256_sub(&r, m).v }
+    }
+    return r
+}
+func mod_pow(a: &U256, e: &U256, m: &U256) -> U256 {
+    mut r := u256_small(1)
+    mut i: usize = 256
+    for i > 0 {
+        i -= 1
+        r = mod_mul(&r, &r, m)
+        if u256_bit(e, i) { r = mod_mul(&r, a, m) }
+    }
+    return r
+}
+func mod_inv(a: &U256, m: &U256) -> U256 {                // m is prime: a^(m-2)
+    two := u256_small(2)
+    e := u256_sub(m, &two).v
+    return mod_pow(a, &e, m)
+}
+func mod_reduce(a: &U256, m: &U256) -> U256 {            // a < 2^256 and m > 2^255: at most one subtraction
+    if u256_cmp(a, m) >= 0 { return u256_sub(a, m).v }
+    return *a
+}
+
+// ---------------------------------------------------------------- P-256
+
+const P256_P: [32]u8 = [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+const P256_N: [32]u8 = [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51]
+const P256_B: [32]u8 = [0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55, 0x76, 0x98, 0x86, 0xbc, 0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6, 0x3b, 0xce, 0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b]
+const P256_GX: [32]u8 = [0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96]
+const P256_GY: [32]u8 = [0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5]
+
+struct Point { x: U256, y: U256, z: U256 }               // Jacobian: (x / z², y / z³); z = 0 is the point at infinity
+struct Affine { x: U256, y: U256 }
+struct Signature { r: U256, s: U256 }
+
+func m2(a: &U256, p: &U256) -> U256 { return mod_add(a, a, p) }
+// 2·q, for a = -3
+func ec_double(q: &Point, p: &U256) -> Point {
+    if u256_is_zero(&q.z) { return *q }
+    zz := mod_mul(&q.z, &q.z, p)
+    t1 := mod_sub(&q.x, &zz, p)
+    t2 := mod_add(&q.x, &zz, p)
+    t3 := mod_mul(&t1, &t2, p)
+    t3x2 := m2(&t3, p)
+    m := mod_add(&t3x2, &t3, p)                          // 3 (x - z²)(x + z²)
+    yy := mod_mul(&q.y, &q.y, p)
+    xyy := mod_mul(&q.x, &yy, p)
+    xyy2 := m2(&xyy, p)
+    s := m2(&xyy2, p)                                    // 4 x y²
+    mm := mod_mul(&m, &m, p)
+    s2 := m2(&s, p)
+    x3 := mod_sub(&mm, &s2, p)
+    yyyy := mod_mul(&yy, &yy, p)
+    y2 := m2(&yyyy, p)
+    y4 := m2(&y2, p)
+    y8 := m2(&y4, p)                                     // 8 y⁴
+    sx := mod_sub(&s, &x3, p)
+    msx := mod_mul(&m, &sx, p)
+    y3 := mod_sub(&msx, &y8, p)
+    yz := mod_mul(&q.y, &q.z, p)
+    z3 := m2(&yz, p)
+    return Point { x: x3, y: y3, z: z3 }
+}
+func ec_add(a: &Point, b: &Point, p: &U256) -> Point {
+    if u256_is_zero(&a.z) { return *b }
+    if u256_is_zero(&b.z) { return *a }
+    z1z1 := mod_mul(&a.z, &a.z, p)
+    z2z2 := mod_mul(&b.z, &b.z, p)
+    u1 := mod_mul(&a.x, &z2z2, p)
+    u2 := mod_mul(&b.x, &z1z1, p)
+    z2c := mod_mul(&b.z, &z2z2, p)
+    z1c := mod_mul(&a.z, &z1z1, p)
+    s1 := mod_mul(&a.y, &z2c, p)
+    s2 := mod_mul(&b.y, &z1c, p)
+    h := mod_sub(&u2, &u1, p)
+    r := mod_sub(&s2, &s1, p)
+    if u256_is_zero(&h) {
+        if u256_is_zero(&r) { return ec_double(a, p) }
+        return Point { x: u256_small(1), y: u256_small(1), z: u256_zero() }
+    }
+    hh := mod_mul(&h, &h, p)
+    hhh := mod_mul(&h, &hh, p)
+    v := mod_mul(&u1, &hh, p)
+    rr := mod_mul(&r, &r, p)
+    v2 := m2(&v, p)
+    x3a := mod_sub(&rr, &hhh, p)
+    x3 := mod_sub(&x3a, &v2, p)
+    vx := mod_sub(&v, &x3, p)
+    rvx := mod_mul(&r, &vx, p)
+    s1h := mod_mul(&s1, &hhh, p)
+    y3 := mod_sub(&rvx, &s1h, p)
+    zz := mod_mul(&a.z, &b.z, p)
+    z3 := mod_mul(&zz, &h, p)
+    return Point { x: x3, y: y3, z: z3 }
+}
+// k·G, in affine coordinates
+func ec_base_mul(k: &U256) -> Affine {
+    p := u256_from_be(P256_P)
+    g := Point { x: u256_from_be(P256_GX), y: u256_from_be(P256_GY), z: u256_small(1) }
+    mut r := Point { x: u256_small(1), y: u256_small(1), z: u256_zero() }
+    mut i: usize = 256
+    for i > 0 {
+        i -= 1
+        r = ec_double(&r, &p)
+        if u256_bit(k, i) { r = ec_add(&r, &g, &p) }
+    }
+    zi := mod_inv(&r.z, &p)
+    zi2 := mod_mul(&zi, &zi, &p)
+    zi3 := mod_mul(&zi2, &zi, &p)
+    return Affine { x: mod_mul(&r.x, &zi2, &p), y: mod_mul(&r.y, &zi3, &p) }
+}
+// is d a usable private key (1 <= d < n)?
+func p256_key_ok(d: &U256) -> bool { n := u256_from_be(P256_N); return !u256_is_zero(d) && u256_cmp(d, &n) < 0 }
+// the public key: 0x04 || x || y
+func p256_public(d: &U256) -> [65]u8 {
+    q := ec_base_mul(d)
+    mut out: [65]u8
+    out[0] = 4
+    xb := u256_be(&q.x)
+    yb := u256_be(&q.y)
+    for i in 0..32 { out[1 + i] = xb[i]; out[33 + i] = yb[i] }
+    return out
+}
+// ECDSA signature of a SHA-256 digest, with the k of RFC 6979 (section 3.2)
+func p256_sign(d: &U256, digest: [32]u8) -> Signature {
+    n := u256_from_be(P256_N)
+    z0 := u256_from_be(digest)
+    z := mod_reduce(&z0, &n)
+    xb := u256_be(d)
+    hb := u256_be(&z)
+    mut v: [32]u8
+    mut kk: [32]u8
+    for i in 0..32 { v[i] = 1 }
+    mut m: [97]u8                                        // V || one byte || x || h
+    for round in 0..2 {
+        for i in 0..32 { m[i] = v[i]; m[33 + i] = xb[i]; m[65 + i] = hb[i] }
+        m[32] = round as u8
+        kk = hmac_sha256(kk, m)
+        v = hmac_sha256(kk, v)
+    }
+    for true {
+        v = hmac_sha256(kk, v)
+        k := u256_from_be(v)
+        if !u256_is_zero(&k) && u256_cmp(&k, &n) < 0 {
+            rp := ec_base_mul(&k)
+            r := mod_reduce(&rp.x, &n)
+            if !u256_is_zero(&r) {
+                ki := mod_inv(&k, &n)
+                rd := mod_mul(&r, d, &n)
+                zrd := mod_add(&z, &rd, &n)
+                s := mod_mul(&ki, &zrd, &n)
+                if !u256_is_zero(&s) { return Signature { r: r, s: s } }
+            }
+        }
+        mut m2b: [33]u8
+        for i in 0..32 { m2b[i] = v[i] }
+        kk = hmac_sha256(kk, m2b)
+        v = hmac_sha256(kk, v)
+    }
+    return Signature { r: u256_zero(), s: u256_zero() }
+}

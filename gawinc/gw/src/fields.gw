@@ -1,0 +1,161 @@
+// `const for f in x { ... }`: a round for every field of the struct x, unrolled at compile time. Every round compiles its own
+// copy of the body, in which f.__name is the field's name, f.__index its number, f.__count how many there are, and f (or
+// f.__data) the field itself, x.name. So the moves, views and errors of each round are those of ordinary code.
+// `const for f, type T in x` also names the field's type.
+module gawinc
+import core::vector
+
+struct FieldSub {
+    var: Text                   // f
+    base: usize                 // x
+    name: Text                  // of the field
+    index: i64
+    count: i64
+}
+
+for *mut c: Compiler => {
+    // the fields of x's struct that can be seen here (none and an error when x is no struct)
+    func fields_of(over: usize, pos: u32) -> Vector[Field] {
+        mut out: Vector[Field]
+        mut t := c.type_of_expr(over, pos) else { c.raise(err); 0 }
+        if c.failed { return out }
+        for t != 0 && c.k(t) == Kind::reference { t = c.y(t).elem }
+        if t == 0 || c.k(t) != Kind::record || c.si(t).is_union {
+            c.fail(pos, "`const for ... in` goes through the fields of a struct, but this is $(if t == 0 then "no value" else "a '$(c.show(t))'")",
+                "for a variadic type parameter: `const for i := 0; type T in Types`")
+            return out
+        }
+        c.ll(t)
+        si := c.si(t)
+        d := c.ast.structs.at(si.decl)
+        for i, f in si.fields {
+            if i < d.fields.len() && !c.can_see_field(d, &d.fields.as_slice()[i]) { continue }          // private to another module
+            out.push_back(Field { name: f.name, ty: f.ty, is_mut: f.is_mut })
+        }
+        return out
+    }
+
+    func const_for_fields(s: &Stmt, x: &CtFor) {
+        c.guessed = true
+        fields := c.fields_of(x.over, x.pos)
+        if c.failed { return }
+        f := c.f()
+        saved := f.subst.copy()
+        for i, fd in fields {
+            if c.failed || f.terminated { break }
+            sub := FieldSub { var: x.idx, base: x.over, name: fd.name, index: i as i64, count: fields.len() as i64 }
+            if x.ty_var.len > 0 { f.subst.set(x.ty_var, fd.ty) }
+            body := c.copy_block(s.body, &sub)
+            c.scoped(body)
+        }
+        *mut f.subst = saved
+    }
+
+    // ---- copies of the syntax tree with f replaced
+    func copy_block(b: usize, sub: &FieldSub) -> usize {
+        if b == 0 { return 0 }
+        old := c.ast.bl(b).stmts.clone()
+        pos := c.ast.bl(b).pos
+        mut stmts: Vector[usize]
+        for x in old { stmts.push_back(c.copy_stmt(x, sub)) }
+        return c.ast.add_block(Block { stmts: stmts, pos: pos })
+    }
+    func copy_stmt(i: usize, sub: &FieldSub) -> usize {
+        if i == 0 { return 0 }
+        s := c.ast.st(i)
+        mut n := Stmt { kind: s.kind, pos: s.pos, name: s.name, name2: s.name2, is_mut: s.is_mut, ty: s.ty, op: s.op, is_unsafe: s.is_unsafe, .. }
+        e := s.e
+        e2 := s.e2
+        body := s.body
+        else_body := s.else_body
+        init := s.init
+        step := s.step
+        else_if := s.else_if
+        ct := s.ct_for
+        // a variable of the same name hides f from here on (`for f in ...`, `f := ...`)
+        hides := (n.kind == StmtKind::for_in && (n.name == sub.var || n.name2 == sub.var)) || (n.kind == StmtKind::let && n.name == sub.var)
+        n.e = c.copy_expr(e, sub)
+        n.e2 = c.copy_expr(e2, sub)
+        n.init = c.copy_stmt(init, sub)
+        n.step = c.copy_stmt(step, sub)
+        n.else_if = c.copy_stmt(else_if, sub)
+        n.ct_for = c.copy_ct(ct, sub)
+        inner := c.ast.ct_or_none(n.ct_for)
+        if hides || inner == sub.var { n.body = body; n.else_body = c.copy_block(else_body, sub) }
+        else { n.body = c.copy_block(body, sub); n.else_body = c.copy_block(else_body, sub) }
+        return c.ast.add_stmt(n)
+    }
+    func copy_ct(i: usize, sub: &FieldSub) -> usize {
+        if i == 0 { return 0 }
+        x := c.ast.ct(i)
+        mut n := CtFor { idx: x.idx, ty_var: x.ty_var, pack: x.pack, field_type: x.field_type, pos: x.pos, .. }
+        start := x.start
+        cond := x.cond
+        tmpl := x.name_tmpl
+        value := x.value
+        over := x.over
+        n.start = c.copy_expr(start, sub)
+        n.cond = c.copy_expr(cond, sub)
+        n.over = c.copy_expr(over, sub)
+        if n.idx == sub.var { n.name_tmpl = tmpl; n.value = value }
+        else { n.name_tmpl = c.copy_expr(tmpl, sub); n.value = c.copy_expr(value, sub) }
+        return c.ast.add_ct_for(n)
+    }
+    func copy_expr(i: usize, sub: &FieldSub) -> usize {
+        if i == 0 { return 0 }
+        e := c.ast.ex(i)
+        pos := e.pos
+        if e.kind == ExprKind::ident && e.path.len() <= 1 && e.s == sub.var { return c.field_expr(sub, pos) }
+        if e.kind == ExprKind::field && e.field_name == 0 && c.ast.ex(e.a).kind == ExprKind::ident && c.ast.ex(e.a).path.len() <= 1 && c.ast.ex(e.a).s == sub.var {
+            what := e.s
+            if what == "__name" { return c.ast.add_expr(Expr { kind: ExprKind::text, pos: pos, s: sub.name, .. }) }
+            if what == "__data" { return c.field_expr(sub, pos) }
+            if what == "__index" { return c.ast.add_expr(Expr { kind: ExprKind::int, pos: pos, iv: sub.index as u64, .. }) }
+            if what == "__count" { return c.ast.add_expr(Expr { kind: ExprKind::int, pos: pos, iv: sub.count as u64, .. }) }
+            if what.starts_with("__") {                            // f.__nmae
+                mut known: Vector[Text]
+                known.push_back("__name"); known.push_back("__data"); known.push_back("__index"); known.push_back("__count")
+                hint := did_you_mean(what, &known)
+                if hint.len > 0 { c.fail(pos, "'$(sub.var)' has no '$(what)'", "$(hint) ($(sub.var) is the field '$(sub.name)': __name, __data, __index, __count)") }
+            }
+        }
+        mut n := Expr { kind: e.kind, pos: pos, s: e.s, iv: e.iv, bv: e.bv, ty: e.ty, is_const: e.is_const, is_mut: e.is_mut, is_unsafe: e.is_unsafe, rest_zero: e.rest_zero, .. }
+        n.names = e.names.clone()
+        n.name_pos = e.name_pos.clone()
+        n.path = e.path.clone()
+        a := e.a
+        b := e.b
+        cc := e.c
+        blk := e.block
+        ct := e.ct_for
+        fname := e.field_name
+        lp := e.loop
+        old_args := e.args.clone()
+        mut arms: Vector[Arm]
+        for m in e.arms { arms.push_back(Arm { pats: m.pats.clone(), is_default: m.is_default, guard: m.guard, body: m.body, block: m.block, pos: m.pos }) }
+        n.a = c.copy_expr(a, sub)
+        n.b = c.copy_expr(b, sub)
+        n.c = c.copy_expr(cc, sub)
+        n.block = c.copy_block(blk, sub)
+        n.ct_for = c.copy_ct(ct, sub)
+        n.field_name = c.copy_expr(fname, sub)
+        n.loop = c.copy_stmt(lp, sub)
+        for x in old_args { n.args.push_back(c.copy_expr(x, sub)) }
+        for m in arms {
+            mut pats: Vector[usize]
+            for p in m.pats { pats.push_back(c.copy_expr(p, sub)) }
+            n.arms.push_back(Arm { pats: pats, is_default: m.is_default, guard: c.copy_expr(m.guard, sub), body: c.copy_expr(m.body, sub), block: c.copy_block(m.block, sub), pos: m.pos })
+        }
+        return c.ast.add_expr(n)
+    }
+    // x.name, with a copy of x of its own
+    func field_expr(sub: &FieldSub, pos: u32) -> usize {
+        nothing := FieldSub { var: "", base: 0, name: "", index: 0, count: 0 }
+        base := c.copy_expr(sub.base, &nothing)
+        return c.ast.add_expr(Expr { kind: ExprKind::field, pos: pos, s: sub.name, a: base, .. })
+    }
+}
+
+for a: Ast => {
+    func ct_or_none(i: usize) -> Text { return if i == 0 then "" else a.ct(i).idx }
+}

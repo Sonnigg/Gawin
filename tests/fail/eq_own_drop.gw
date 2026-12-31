@@ -1,0 +1,9 @@
+// error: values of type 'File' cannot be compared with '=='
+// help: it has a drop() of its own, so its fields may not say what it holds: give it `func equals(other: &File) -> bool`
+struct File { handle: i64 }
+for static File => { func drop(mut f: File) { } }
+func main() {
+    a := File { handle: 1 }
+    b := File { handle: 1 }
+    println(a == b)
+}

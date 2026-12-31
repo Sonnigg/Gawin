@@ -1,0 +1,14 @@
+1 2 1 5
+User { name: Ben, tags: [admin], age: 17, inner: In { a: 1, b: x }, score: 2.5 }
+true
+12.50 EUR / 0.99 EUR
+true false
+true true true
+true false
+true true true
+true false
+18 0 0 0 false Grid { cells: [0, 0, 0], on: false }
+u.inner:0:"x.gw" = In { a: 1, b: x }
+Circle { r: 4, secret: 42 }
+1 2
+[admin, dev] 3.5 g true

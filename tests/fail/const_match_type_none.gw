@@ -1,0 +1,7 @@
+// error: no arm of this `const match` matches 'f64'
+func f[type T](x: T) -> i32 {
+    return const match T {
+        u8, i32 then 1
+    }
+}
+func main() { println(f(1), f(2.5)) }

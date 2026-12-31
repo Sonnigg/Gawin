@@ -1,0 +1,5 @@
+// error: the functions that run at compile time call each other too deep
+// help: this happened while a function ran at compile time, for a constant
+func r(n: i32) -> i32 { return if n == 0 then 0 else 1 + r(n - 1) }
+const X := r(900)
+func main() { println(X) }

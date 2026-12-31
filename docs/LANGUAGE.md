@@ -56,18 +56,30 @@ additions made while building the compiler are marked **(addition)**.
 * Function pointers **(addition)**: `func(T, U) -> R`, `stdcall func(hwnd: HWND, msg: u32) -> LRESULT` (parameter names
   are optional). A function name used as a value is its address; call through any value of that type, also a struct
   field: `vtbl.Release(obj)`. The calling convention is part of the type. Turning a raw pointer into one needs `unsafe`.
+* `==` / `!=` **(addition)** compare structs, arrays, optionals and variants by their parts. A type with
+  `func equals(other: &T) -> bool` is compared by it: `Vector` (same length, equal elements) and `String` (same text) have one, so a struct
+  of them compares what it holds. A struct with a `drop()` of its own and no `equals()` cannot be compared (compile error): its fields
+  may only say where its memory is.
 * Constant arrays **(addition)**: `const TABLE: [4]u32 = [1, 2, 4, 8]` is a read-only global, indexed in place.
 
 ## Functions
     func name[type T, const n: i32 = 2](a: T, l, r: f64, f64, rest: Types...) -> T, !!str { ... }
-* Generic parameters are inferred from the arguments or given explicitly (`root[3](x)`, `Duo[i32, str]::new(..)`).
+* Generic parameters are inferred from the arguments or given explicitly (`root[3](x)`, `Duo[i32, str]::new(..)`), also those of a
+  method: `b.conv[f64](1)`, `t.as_str[u8]()` **(addition)**. (`x.list[0]()` stays an index when `list` is a field of `x`.)
 * `const` generic parameters are compile-time values (`const if n == 2`, `const match mode`).
+* Types can be compared **(addition)**: `T == u8`, `T != str`, `Vector[i32] == T` is a `bool` known at compile time (an alias is the
+  type it names), in `const if`, in ordinary code and in functions that run at compile time. `const match T { u8, u16 then ...
+  Vector[i32] then ...  Display then ...  default then ... }` picks by type, or by a trait the type has. (`$(T) == "u8"` compares the
+  names as text and still works, but a misspelt name never matches; `T == u8` is checked.)
 * `type... Types` / `args: Types...` are variadic type packs (used by `Tuple`); `sizeof(Types)` is their count.
 * Receivers: `for x: T => { func f() }` (methods, `x.f()`), `for static T => { }` (`T::f()`), `for mut x: T` and
   `for *mut x: T` (methods that change `x`, see References), several types at once (`for c: u8, u16 =>`). `func () -> T` inside a receiver is the call operator
   (`x()`). Static functions of a generic type called without type arguments use the `for static T[default, ...]` block.
 * Named and default arguments: `f(1, b = 2)`.
 * A function whose result type is not `void` must return on every path (checked).
+* `__DEPRECATED("use add() instead") func plus(...)` **(addition)**: the function (method, struct, constant, global) still works as
+  before, and every place that uses it gets a warning with the text. Not inside std, and not inside something that is deprecated
+  itself. This is how std retires something without removing it (see STABILITY.md).
 * **A module defines a function once.** A second one with the same name (or a second method for the same receiver type) is
   an error. Allowed: the same name in another module (yours wins over the std's), for another receiver type
   (`Vector[u8]` beside `Vector[type T]`: the more specific one wins), static beside method, a `#name` of another file, the
@@ -88,7 +100,7 @@ A trait is a `for` block with a name and functions without bodies:
   missing function. Also in parameters: `func swap(p: Pair[type A: Cloneable, type B])`. Only traits can be asked for here.
   On a pack (`Tuple[type... Ts: Cloneable]`) the bound is about each of its types.
   When several blocks have the method, the most specific one is used: a concrete type (`Vector[u8]`), then the block that
-  asks for the most traits, then the plain `Vector[type T]`. Two that ask for equally many is an error at the call.
+  asks for the most traits, then the plain `Vector[type T]`, then `type T` (every type). Two that ask for equally many is an error at the call.
   Built-in `clone()` of plain values (numbers, `bool`, `str`, slices, pointers, enums) counts as `func clone() -> Self`,
   and so does one that returns `Self, ?void(!!E)`.
 * A generic function that nothing uses is checked too, for everything that is wrong whatever `T` is: unknown names, wrong types that have
@@ -101,6 +113,21 @@ A trait is a `for` block with a name and functions without bodies:
 * `core::traits` has `Display` (`as_str`), `Hash` (`hash() -> u64`, required for `HashMap` / `HashSet` keys) and
   `Default`. `print` / `println` use `Display`.
 * A function with a body inside a trait is an error; put code in a `for x: Type => { }` block.
+* **Methods of every type** **(addition)**: `for x: type T => { ... }` gives a method to all types (`for static type T` a static
+  function). A type's own method of the same name goes first. A reference looks through to its value: `r.clone()` of a
+  `&Vector[i32]` is Vector's `clone()`. std has these in `std/core/auto/Auto.gw`, so every program has them:
+  * `x.clone() -> T`: values without a `drop()` are copied; a struct is built again field by field, and a field that owns
+    memory is cloned with its own `clone()`. A struct that has a `drop()` of its own needs a `clone()` of its own (compile error).
+  * `x.as_str() -> str`: the text that `println(x)` and `"$(x)"` write. `"$(x)"` never calls this one, only a type's own `as_str()`.
+  * `x.hash() -> u64`: for numbers, `char`, `bool`, enums, `str`, floats (`-0.0` and `0.0` alike), pointers (the address), arrays and
+    structs (every field's `hash()`, combined). The same values as `core::map`'s hashes, so a struct can be a `HashMap` key as it is.
+  * `x.show(lin: i32 = __LINE, fil: str = __FILE) -> str`: `u:12:"main.gw" = User { ... }`.
+  * `x.equals(other: &T) -> bool`: the same as `x == *other`.
+  * `T::default() -> T`: a struct with the default values of its fields (`age: i32 = 18`), the rest zero; other types zero.
+
+  So every type is `Display`, `Hash` (if hash() compiles for it), `Cloneable` and `Default`; a bound on these traits now only says that
+  the method is there. The methods of every type in std see all fields of a struct, also private ones of another module (`clone()` has to
+  copy them); a method of every type outside std sees what its module sees.
 * **`dyn Trait`** **(addition, 0.5.0)**: a value of *any* type that has the trait, for collections and fields that hold
   different types: `shapes: Vector[dyn Shape]`, `shapes.push_back(Circle { r: 1.0 })`, `shapes.push_back(Rect { ... })`,
   `for s in shapes.as_slice() { total = total + s.area() }`. A value converts to `dyn Trait` wherever one is expected
@@ -123,6 +150,20 @@ A trait is a `for` block with a name and functions without bodies:
 * A caller must handle the error: `f() else { ... }` (the error is `err`, or `else name { }`), `match f() { !!e then .. v then .. }`,
   or pass it on with `else { return !!Error(err) }`. Ignoring it, or using the result as a plain `T`, is a compile error.
 * `-> T, ?void(!!E)` marks an error the caller may leave unhandled: if it happens, the program panics with the error.
+* **Error constructors** **(addition)**: `Error` is not built into the compiler, it is std code (`std/core/errors/Errors.gw`):
+  ```
+  pub struct !!func Error[type T = default](val: T) -> !!T { return !!T { .__data: val } }
+  ```
+  `struct !!func` makes a function that is called with `!!` in front and gives an error. `!!T { .__data: x }` is the error of
+  type `!!T` that holds `x`. Your own work the same way, for your own error types:
+  ```
+  struct FileError { code: Code, path: str }
+  pub struct !!func NotFound(path: str) -> !!FileError { return !!FileError { .__data: FileError { code: Code::missing, path: path } } }
+
+  func open(path: str) -> File, !!FileError { ... return !!NotFound(path) }
+  ```
+  The `T` of `!!Error(5)` is what the function returns (`!!u8`), or given: `!!Error[u8](5)`. Calling one without `!!`
+  (`Error(5)`) is an error, as is one that does not return `!!T`.
 * `else` also works on raw pointers (null is the failure).
 
 ## Variants (tagged unions)
@@ -265,6 +306,44 @@ literals, `sizeof(T)`, `typeof(expr)` (the value type of an expression; referenc
 * `const for i := 0; i < N { ... }` and `const for i := 0; type T in Ts { ... }` in function bodies **(addition)**: the
   body is repeated at compile time, once per value of `i` (which counts up by itself) or per type of the pack `Ts`;
   every round has its own scope. `values[i]` reads one value of a variadic parameter.
+* `const for f in x { ... }` **(addition)**: a round for every field of the struct `x` (a reference is looked through), at compile
+  time. In the body `f` *is* the field: `f`, `f.len()`, `*mut f = 0`, `&f` work as with `x.name`. Also `f.__name` (the field's name as
+  text), `f.__index` and `f.__count` (its position, and how many fields there are). `const for f, type F in x` names the field's type
+  too. Fields that the code cannot see (private fields of another module) are left out. In a struct literal it makes the fields:
+
+  ```
+  for x: type T => {
+      pub func describe() -> str {
+          mut s: str = "$(T) {"
+          const for f in x { s = "$(s) $(f.__name): $(f)" }
+          return "$(s) }"
+      }
+      pub func copy() -> T { return T { const for f, type F in x { F { .__name: f.__name, .__data: (const if __COPYABLE(F) then f else f.clone()) } } } }
+  }
+  ```
+* Ordinary functions run at compile time **(addition)**: wherever a value must be known at compile time (a `const`, a global's value,
+  `const if`, `const match`, an array length, a const parameter), a call is run by the compiler. `const A := sq(7)`, `[size()]u8`,
+  `const if fib(10) == 55`. A function that returns an array makes an array constant like a written one:
+
+  ```
+  func crc_table() -> [256]u32 {
+      mut t: [256]u32
+      for n in 0..256 { mut c := n as u32; for k in 0..8 { c = if (c & 1) != 0 then 0xEDB88320 ^ (c >> 1) else c >> 1 }; t[n] = c }
+      return t
+  }
+  const CRC := crc_table()           // 256 numbers in the program, none computed when it runs
+  ```
+
+  What runs: integers, floats, `bool`, `str`, enums, arrays, structs (of these), local variables, `if`, `match`, all loops, `break`,
+  `continue`, interpolation, `as`, `.len`, constants, and calls of other such functions (also recursive; the same call with the same
+  values runs once), methods (`v.len2()`, `for *mut v` ones too), static functions (`Vec2::unit()`, `Vec2.unit()`), `&x` (to read), and
+  functions with errors: `!!Error(...)`, `f() else { ... }`, `else e { return -1 }`, `const X := parse("12") else { 0 }`. An error that
+  nothing handles is a compile error with its text. The rules are those of the running program: an overflow, a division by zero, an index
+  out of bounds or a `panic(...)` is an error of the compilation, with the line where it happened. A constant can also be
+  `if`, `match` or an index into an array constant (`const U := CRC[2]`). Generic functions run too (`biggest(4, 9)`, `zero[u8]()`,
+  `const if __KIND(T)` inside), and the methods of generic types (`Box[type T]`), and error constructors (`!!Error`, your own). What needs
+  the running program cannot run: pointers, memory (`Vector`, `String`), files, printing, const and variadic type parameters (for now).
+  The error then says which line stopped it. Limits: 20 million steps, 1000 calls deep (about 700 when every level is an `if` plus a call: the compiler's stack is the limit), 16 million array elements.
 * Questions about a type **(addition)**, for `const if` and as values:
   `__KIND(T)` - `"int" "float" "bool" "char" "str" "ptr" "ref" "func" "struct" "union" "enum" "variant" "result"
   "optional" "array" "slice" "void" "never"`; `__SIGNED(T)`; `__BITS(T)` (integer / float width, 32 for `char`, 1 for

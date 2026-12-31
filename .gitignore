@@ -22,3 +22,5 @@ target/
 __pycache__/
 /tests/abi/abi.o
 benchmark.csv
+# the example kernel and its programs, when built
+/examples/kernel/*.elf

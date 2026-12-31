@@ -1,0 +1,7 @@
+// error: 'File' has a drop() of its own and no hash(): its fields alone may not say what it holds, so give it a hash()
+struct File { handle: i64 }
+for static File => { func drop(mut f: File) { } }
+func main() {
+    f := File { handle: 3 }
+    println(f.hash())
+}

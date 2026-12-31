@@ -1,0 +1,32 @@
+// error constructors (struct !!func): std's Error and your own, also with type arguments
+import core::vector
+enum Code { missing, denied }
+struct FileError { code: Code, path: str }
+// own error constructors: what !!Error does, for an error type of your own
+pub struct !!func NotFound(path: str) -> !!FileError {
+    return !!FileError { .__data: FileError { code: Code::missing, path: path } }
+}
+pub struct !!func Denied(path: str) -> !!FileError {
+    return !!FileError { .__data: FileError { code: Code::denied, path: path } }
+}
+func open(path: str) -> i32, !!FileError {
+    if path == "secret" { return !!Denied(path) }
+    if path.len == 0 { return !!NotFound("(empty)") }
+    return 3
+}
+func small(n: i32) -> u8, !!u8 {
+    if n > 255 { return !!Error(255) }
+    if n < 0 { return !!Error[u8](0) }
+    return n as u8
+}
+func owned() -> void, !!core::strings::String {
+    s := core::strings::String::from_str("boom") else { return }
+    return !!Error(s)
+}
+func main() {
+    a := open("secret") else { println("denied ", err.path, " ", err.code == Code::denied); -1 }
+    b := open("") else { println("missing ", err.path); -1 }
+    println(a, " ", b, " ", open("x") else { 0 })
+    println(small(300) else { err }, " ", small(-1) else { err }, " ", small(7) else { 0 })
+    owned() else { println("owned: ", err) }
+}

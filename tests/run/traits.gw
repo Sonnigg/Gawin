@@ -35,7 +35,7 @@ func make[type T: Default]() -> T { return T::default() }
 func describe[type T: Shape](s: T) { println(s.name(), " area ", s.area(), ", unit area ", T::unit().area()) }
 func both[type T: Display + Hash](v: T) -> str { return "$(v.as_str()) #$(v.hash() % 1000)" }
 func kind[type T](v: T) -> str {
-    const if T: Display { return "displayable" } else { return "plain" }
+    const if T: Shape { return "shape" } else { return "plain" }   // (every type is a Display: std/core/auto)
 }
 
 func main() {
@@ -47,7 +47,7 @@ func main() {
     describe(Square { side: 2.0 })
     describe(Circle { r: 2.0 })
     println(both(p) == both(Point { x: 1, y: 2 }))
-    println(kind(p), " ", kind(Plain { v: 1 }), " ", __IMPLEMENTS(Square, Shape), " ", __IMPLEMENTS(Plain, Shape))
+    println(kind(Square { side: 2.0 }), " ", kind(Plain { v: 1 }), " ", __IMPLEMENTS(Square, Shape), " ", __IMPLEMENTS(Plain, Shape))
     mut seen := core::map::HashSet[Point]::new()
     seen.insert(p)
     seen.insert(Point { x: 1, y: 2 })

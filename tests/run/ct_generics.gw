@@ -1,0 +1,18 @@
+// generic functions, methods of generic types and error constructors at compile time
+struct Box[T] { v: T }
+for b: Box[type T] => { pub func get() -> T { return b.v } }
+func biggest[type T](a: T, b: T) -> T { return if a > b then a else b }
+func kind_of[type T](x: T) -> str { const if __KIND(T) == "int" { return "int" } else { return "other" } }
+func zero[type T]() -> T { return 0 as T }
+func n() -> i32 { b := Box[i32] { v: 3 }; return b.get() }
+const N := n()
+const M := biggest(4, 9)
+const F := biggest(1.5, 0.5)
+const K := "$(kind_of(3))/$(kind_of(true))"
+const Z := zero[u8]()
+struct Bad { at: i32 }
+pub struct !!func BadAt(at: i32) -> !!Bad { return !!Bad { .__data: Bad { at: at } } }
+func check(n: i32) -> i32, !!Bad { if n > 9 { return !!BadAt(n) }; return n }
+const A := check(3) else { -1 }
+const B := check(12) else { err.at * 2 }
+func main() { println(N, " ", M, " ", F, " ", K, " ", Z, " ", A, " ", B) }
