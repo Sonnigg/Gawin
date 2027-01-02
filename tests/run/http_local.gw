@@ -1,0 +1,59 @@
+// http: a client and a small server, in two threads
+// targets: linux,windows-x,macos,android      (the emulators of Windows on ARM have no sockets)
+import http
+import json
+import net
+import thread
+
+struct Order { id: i32, items: Vector[str] }
+
+func answer(r: &http::Request) -> http::Response {
+    match r.path() {
+        "/hello" then { return http::reply("Hello $(r.query("name") else "nobody")!") }
+        "/order" then {
+            o := json::decode[Order](r.content()) else { return http::reply(err, status = 400) }
+            return http::reply("{\"count\": $(o.items.len() + o.id as usize)}", kind = "application/json", status = 201)
+        }
+        "/old/place" then { mut a := http::reply("", status = 302); a.headers.push_back(http::Header { name: "Location", value: "../hello?name=Moved+on" }); return a }
+        "/loop" then { mut a := http::reply("", status = 302); a.headers.push_back(http::Header { name: "Location", value: "/loop" }); return a }
+        default then { return http::reply("$(r.method) $(r.path()): nothing here", status = 404) }
+    }
+}
+func server(l: net::Listener) {
+    mut p := l
+    for i in 0..8 { http::serve_one(&p, answer) else { println("server: ", err) } }
+    // one that answers in pieces
+    mut s := p.accept(5000) else { return }
+    mut b: [2000]u8
+    s.read(b) else { return }
+    s.write_text("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Kind:  odd \r\n\r\n5;x=1\r\nHello\r\n8\r\n in part\r\n1\r\ns\r\n0\r\n\r\n") else { return }
+}
+
+func main() {
+    const if __MYOS == "Browser" { println("(no servers in a page)") }
+    else {
+        l := net::listen(0) else { println(err); return }
+        base := "http://127.0.0.1:$(l.port)"
+        t := thread::start(server, l) else { println(err); return }
+        r := http::get("$(base)/hello?name=J%C3%BCrgen%20%26%20Co") else { println(err); return }
+        println(r.status, " ", r.ok(), " ", r.text(), " ", r.header("content-type") else "?")
+        p := http::post("$(base)/order", "{\"id\": 40, \"items\": [\"a\", \"b\"]}") else { println(err); return }
+        println(p.status, " ", p.text())
+        q := http::post("$(base)/order", "{\"id\": \"x\"}") else { println(err); return }
+        println(q.status, " ", q.text())
+        m := http::get("$(base)/old/place") else { println(err); return }
+        println(m.status, " ", m.text(), " ", m.url.ends_with("/hello?name=Moved+on"))
+        mut d := http::request("delete", "$(base)/ä b".replace(" ", "%20"))
+        n := d.send() else { println(err); return }
+        println(n.status, " ", n.text(), " ", n.ok())
+        mut e := http::request("GET", "$(base)/loop")
+        e.follow = 1
+        f := e.send() else { println(err); return }
+        println(f.status)
+        c := http::get("$(base)") else { println(err); return }
+        println(c.status, " ", c.body.len(), " ", c.header("X-Kind") else "?", " ", c.text())
+        t.join()
+        for u in ["ftp://x", "http://", "http://a b/", "http://127.0.0.1:99999/"] { x := http::get(u) else { println(err); continue }; println(x.status) }
+        println(http::escape("a b&ü/"), " ", http::unescape("a+b%26%C3%BC"))
+    }
+}

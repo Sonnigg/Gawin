@@ -1,0 +1,529 @@
+module std::window, window
+//@CHECKED
+// Windows of macOS: AppKit, through the functions of the Objective-C runtime. One code for Apple Silicon and Intel.
+// The view of a window is a class made here (#make_class); AppKit calls its methods, and they put events into the window's queue.
+
+import core::vector
+import canvas
+import os
+
+extern "objc" func objc_getClass(name: ptr[u8]) -> ptr[void]
+extern "objc" func objc_getProtocol(name: ptr[u8]) -> ptr[void]
+extern "objc" func sel_registerName(name: ptr[u8]) -> ptr[void]
+extern "objc" func objc_msgSend() -> void                                      // the type of the method is said at each call
+extern "objc" func objc_allocateClassPair(base: ptr[void], name: ptr[u8], extra: usize) -> ptr[void]
+extern "objc" func objc_registerClassPair(c: ptr[void]) -> void
+extern "objc" func class_addMethod(c: ptr[void], sel: ptr[void], f: ptr[void], types: ptr[u8]) -> i8
+extern "objc" func class_addProtocol(c: ptr[void], p: ptr[void]) -> i8
+extern "objc" func class_addIvar(c: ptr[void], name: ptr[u8], size: usize, align: i32, types: ptr[u8]) -> i8
+extern "objc" func object_setInstanceVariable(o: ptr[void], name: ptr[u8], v: ptr[void]) -> ptr[void]
+extern "objc" func object_getInstanceVariable(o: ptr[void], name: ptr[u8], v: ptr[ptr[void]]) -> ptr[void]
+extern "objc" func objc_autoreleasePoolPush() -> ptr[void]
+extern "objc" func objc_autoreleasePoolPop(p: ptr[void]) -> void
+extern "AppKit" func NSApplicationLoad() -> i8
+extern "CoreFoundation" func CFDataCreate(a: ptr[void], p: ptr[u8], n: isize) -> ptr[void]
+extern "CoreFoundation" func CFRelease(p: ptr[void]) -> void
+extern "CoreGraphics" func CGDataProviderCreateWithCFData(d: ptr[void]) -> ptr[void]
+extern "CoreGraphics" func CGColorSpaceCreateWithName(name: ptr[void]) -> ptr[void]
+extern "CoreGraphics" func CGImageCreate(w: usize, h: usize, bits: usize, per_pixel: usize, row: usize, space: ptr[void], info: u32, data: ptr[void], decode: ptr[f64], smooth: i32, intent: i32) -> ptr[void]
+
+struct #Point { x: f64  y: f64 }                // NSSize too
+struct #Rect { x: f64  y: f64  w: f64  h: f64 }
+struct #Range { at: usize  n: usize }
+const #NOWHERE: usize = 0x7FFFFFFFFFFFFFFF      // NSNotFound
+
+struct Sys {
+    window: ptr[void]
+    view: ptr[void]
+    layer: ptr[void]
+    cursor: ptr[void]
+    composing: usize            // the length of what an input method has not finished
+    right: bool                 // a click with Control held is the right button
+    type_x: f32
+    type_y: f32
+    type_h: f32
+}
+mut #app: ptr[void]
+mut #class: ptr[void]
+mut #colors: ptr[void]
+
+unsafe {
+    // ---------------------------------------------------------------- Objective-C: names, and one function for each type of method
+    func #nil() -> ptr[void] { return 0 as usize as ptr[void] }
+    func #cls(name: str) -> ptr[void] { n := "$(name)\0"; return objc_getClass(n.units().ptr) }
+    func #sel(name: str) -> ptr[void] { n := "$(name)\0"; return sel_registerName(n.units().ptr) }
+    func #m(o: ptr[void], name: str) -> ptr[void] { return (objc_msgSend as cdecl func(ptr[void], ptr[void]) -> ptr[void])(o, #sel(name)) }
+    func #m1(o: ptr[void], name: str, a: ptr[void]) -> ptr[void] { return (objc_msgSend as cdecl func(ptr[void], ptr[void], ptr[void]) -> ptr[void])(o, #sel(name), a) }
+    func #m2(o: ptr[void], name: str, a: ptr[void], b: ptr[void]) -> ptr[void] { return (objc_msgSend as cdecl func(ptr[void], ptr[void], ptr[void], ptr[void]) -> ptr[void])(o, #sel(name), a, b) }
+    func #mi(o: ptr[void], name: str, a: isize) -> ptr[void] { return (objc_msgSend as cdecl func(ptr[void], ptr[void], isize) -> ptr[void])(o, #sel(name), a) }
+    func #mf(o: ptr[void], name: str, a: f64) -> ptr[void] { return (objc_msgSend as cdecl func(ptr[void], ptr[void], f64) -> ptr[void])(o, #sel(name), a) }
+    func #mp(o: ptr[void], name: str, a: #Point) -> void { (objc_msgSend as cdecl func(ptr[void], ptr[void], #Point) -> void)(o, #sel(name), a) }
+    func #int(o: ptr[void], name: str) -> isize { return (objc_msgSend as cdecl func(ptr[void], ptr[void]) -> isize)(o, #sel(name)) }
+    func #yes(o: ptr[void], name: str) -> bool { return (objc_msgSend as cdecl func(ptr[void], ptr[void]) -> i8)(o, #sel(name)) != 0 }
+    func #float(o: ptr[void], name: str) -> f64 { return (objc_msgSend as cdecl func(ptr[void], ptr[void]) -> f64)(o, #sel(name)) }
+    func #point(o: ptr[void], name: str) -> #Point { return (objc_msgSend as cdecl func(ptr[void], ptr[void]) -> #Point)(o, #sel(name)) }
+    // results that do not fit into registers have a function of their own on Intel
+    const if __ARCH == "x86_64" {
+        extern "objc" func objc_msgSend_stret() -> void
+        func #rect(o: ptr[void], name: str) -> #Rect { return (objc_msgSend_stret as cdecl func(ptr[void], ptr[void]) -> #Rect)(o, #sel(name)) }
+        func #rect_of(o: ptr[void], name: str, r: #Rect) -> #Rect { return (objc_msgSend_stret as cdecl func(ptr[void], ptr[void], #Rect) -> #Rect)(o, #sel(name), r) }
+    } const else {
+        func #rect(o: ptr[void], name: str) -> #Rect { return (objc_msgSend as cdecl func(ptr[void], ptr[void]) -> #Rect)(o, #sel(name)) }
+        func #rect_of(o: ptr[void], name: str, r: #Rect) -> #Rect { return (objc_msgSend as cdecl func(ptr[void], ptr[void], #Rect) -> #Rect)(o, #sel(name), r) }
+    }
+    func #new(class: str) -> ptr[void] { return #m(#m(#cls(class), "alloc"), "init") }
+    // an NSString; it lives until the pool is emptied
+    func #ns(s: str) -> ptr[void] {
+        o := (objc_msgSend as cdecl func(ptr[void], ptr[void], ptr[u8], usize, usize) -> ptr[void])(#m(#cls("NSString"), "alloc"), #sel("initWithBytes:length:encoding:"), s.units().ptr, s.len, 4)
+        return #m(o, "autorelease")
+    }
+    func #text(o: ptr[void]) -> str {
+        if o as usize == 0 { return "" }
+        p := #m(o, "UTF8String") as ptr[u8]
+        if p as usize == 0 { return "" }
+        mut n: usize = 0
+        for p[n] != 0 { n += 1 }
+        return (grt::str_from(p, n)).to_own()
+    }
+
+    // ---------------------------------------------------------------- the methods of the view (it is the window's delegate, too)
+    func #state(o: ptr[void]) -> ptr[State] {
+        n := "gawin\0"
+        mut v := #nil()
+        object_getInstanceVariable(o, n.units().ptr, &v as ptr[ptr[void]])
+        return v as ptr[State]
+    }
+    func #mods(e: &Event, f: usize) { *mut e.shift = f & 0x20000 != 0; *mut e.ctrl = f & 0x100000 != 0; *mut e.alt = f & 0x80000 != 0 }
+    cdecl func #on_mouse(o: ptr[void], _sel: ptr[void], ev: ptr[void]) -> void {
+        s := #state(o)
+        if s as usize == 0 { return }
+        kind := #int(ev, "type")
+        if kind == 8 || kind == 17 { #m(s.sys.cursor, "set"); return }                       // the mouse comes in: AppKit has put the arrow back
+        if kind == 9 { add_event(s, plain_event(Kind::mouse_leave)); return }
+        flags := #int(ev, "modifierFlags") as usize
+        p := #point(ev, "locationInWindow")                                                 // from the lower left corner, in points
+        mut e := plain_event(Kind::mouse_move)
+        e.x = p.x as f32 * s.scale
+        e.y = s.height as f32 - p.y as f32 * s.scale
+        #mods(&e, flags)
+        match kind {
+            1 then { s.sys.right = flags & 0x40000 != 0; e.kind = Kind::mouse_down; e.button = if s.sys.right then 1 else 0 }
+            2 then { e.kind = Kind::mouse_up; e.button = if s.sys.right then 1 else 0; s.sys.right = false }
+            3 then { e.kind = Kind::mouse_down; e.button = 1 }
+            4 then { e.kind = Kind::mouse_up; e.button = 1 }
+            25 then { e.kind = Kind::mouse_down; e.button = #int(ev, "buttonNumber") as i32 }
+            26 then { e.kind = Kind::mouse_up; e.button = #int(ev, "buttonNumber") as i32 }
+            22 then {
+                e.kind = Kind::wheel
+                y := #float(ev, "scrollingDeltaY") as f32
+                e.wheel = if #yes(ev, "hasPreciseScrollingDeltas") then y / 57.0 else y     // a trackpad counts points, a wheel notches
+                if y == 0.0 { return }
+            }
+            default then { }
+        }
+        add_event(s, e)
+    }
+    cdecl func #on_key(o: ptr[void], _sel: ptr[void], ev: ptr[void]) -> void {               // the key itself is known already (sys_pump): now its text
+        if #int(ev, "modifierFlags") as usize & 0x100000 == 0 { #m1(o, "interpretKeyEvents:", #m1(#cls("NSArray"), "arrayWithObject:", ev)) }
+    }
+    cdecl func #say_yes(_o: ptr[void], _sel: ptr[void]) -> i32 { return 1 }
+    cdecl func #ignore(_o: ptr[void], _sel: ptr[void], _x: ptr[void]) -> void { }
+    // ---- NSTextInputClient: dead keys, input methods, the emoji list
+    func #plain(t: ptr[void]) -> str { return #text(if #m1(t, "isKindOfClass:", #cls("NSAttributedString")) as usize & 255 != 0 then #m(t, "string") else t) }
+    cdecl func #insert(o: ptr[void], _sel: ptr[void], t: ptr[void], _where: #Range) -> void {
+        s := #state(o)
+        s.sys.composing = 0
+        v := #plain(t)
+        if v.len == 0 || v.units()[0] < 32 || v.units()[0] == 127 { return }                 // (no Tab or Return: they are keys)
+        mut e := plain_event(Kind::text)
+        e.text = v
+        add_event(s, e)
+    }
+    cdecl func #mark(o: ptr[void], _sel: ptr[void], t: ptr[void], _picked: #Range, _where: #Range) -> void { s := #state(o); s.sys.composing = #int(t, "length") as usize }
+    cdecl func #unmark(o: ptr[void], _sel: ptr[void]) -> void { s := #state(o); s.sys.composing = 0 }
+    cdecl func #has_mark(o: ptr[void], _sel: ptr[void]) -> i32 { return if #state(o).sys.composing > 0 then 1 else 0 }
+    cdecl func #marked(o: ptr[void], _sel: ptr[void]) -> #Range { n := #state(o).sys.composing; return #Range { at: if n > 0 then 0 else #NOWHERE, n: n } }
+    cdecl func #selected(o: ptr[void], _sel: ptr[void]) -> #Range { return #Range { at: #state(o).sys.composing, n: 0 } }
+    cdecl func #attributes(_o: ptr[void], _sel: ptr[void]) -> ptr[void] { return #m(#cls("NSArray"), "array") }
+    cdecl func #substring(_o: ptr[void], _sel: ptr[void], _r: #Range, _real: ptr[void]) -> ptr[void] { return #nil() }
+    cdecl func #index_at(_o: ptr[void], _sel: ptr[void], _p: #Point) -> usize { return #NOWHERE }
+    cdecl func #first_rect(o: ptr[void], _sel: ptr[void], _r: #Range, _real: ptr[void]) -> #Rect {        // where the list of choices belongs, on the screen
+        s := #state(o)
+        k := s.scale as f64
+        r := #Rect { x: s.sys.type_x as f64 / k, y: (s.height as f32 - s.sys.type_y - s.sys.type_h) as f64 / k, w: 1.0, h: s.sys.type_h as f64 / k }
+        return #rect_of(s.sys.window, "convertRectToScreen:", r)
+    }
+    // ---- the delegate
+    cdecl func #may_close(o: ptr[void], _sel: ptr[void], _w: ptr[void]) -> i32 { s := #state(o); s.closed = true; add_event(s, plain_event(Kind::close)); return 0 }
+    func #measure(s: ptr[State]) -> bool {
+        r := #rect(s.sys.view, "frame")
+        s.scale = #float(s.sys.window, "backingScaleFactor") as f32
+        w := (r.w * s.scale as f64 + 0.5) as i32
+        h := (r.h * s.scale as f64 + 0.5) as i32
+        if (w == s.width && h == s.height) || w <= 0 || h <= 0 { return false }
+        s.width = w
+        s.height = h
+        #mf(s.sys.layer, "setContentsScale:", s.scale as f64)
+        return true
+    }
+    cdecl func #on_size(o: ptr[void], _sel: ptr[void], _note: ptr[void]) -> void { s := #state(o); if #measure(s) { add_event(s, plain_event(Kind::resized)) } }
+    cdecl func #on_focus(o: ptr[void], _sel: ptr[void], _note: ptr[void]) -> void { add_event(#state(o), plain_event(Kind::focus)) }
+    cdecl func #on_blur(o: ptr[void], _sel: ptr[void], _note: ptr[void]) -> void { add_event(#state(o), plain_event(Kind::blur)) }
+    // ---- files that are dropped here
+    cdecl func #on_drag(_o: ptr[void], _sel: ptr[void], _info: ptr[void]) -> usize { return 1 }          // "copy"
+    cdecl func #on_drop(o: ptr[void], _sel: ptr[void], info: ptr[void]) -> i32 {
+        list := #m2(#m(info, "draggingPasteboard"), "readObjectsForClasses:options:", #m1(#cls("NSArray"), "arrayWithObject:", #cls("NSURL")), #nil())
+        n := if list as usize == 0 then 0 as isize else #int(list, "count")
+        for i in 0..n {
+            u := #mi(list, "objectAtIndex:", i)
+            if !#yes(u, "isFileURL") { continue }
+            mut e := plain_event(Kind::dropped)
+            e.text = #text(#m(u, "path"))
+            add_event(#state(o), e)
+        }
+        return if n > 0 then 1 else 0
+    }
+
+    func #method(name: str, f: ptr[void], types: str) { t := "$(types)\0"; class_addMethod(#class, #sel(name), f, t.units().ptr) }
+    func #make_class() {
+        n := "GawinView\0"
+        #class = objc_allocateClassPair(#cls("NSView"), n.units().ptr, 0)
+        v := "gawin\0"
+        t := "^v\0"
+        class_addIvar(#class, v.units().ptr, 8, 3, t.units().ptr)
+        for x in ["mouseDown:", "mouseUp:", "mouseDragged:", "mouseMoved:", "mouseEntered:", "mouseExited:", "cursorUpdate:", "rightMouseDown:", "rightMouseUp:", "rightMouseDragged:",
+                  "otherMouseDown:", "otherMouseUp:", "otherMouseDragged:", "scrollWheel:"] { #method(x, #on_mouse as ptr[void], "v@:@") }
+        #method("keyDown:", #on_key as ptr[void], "v@:@")
+        #method("acceptsFirstResponder", #say_yes as ptr[void], "c@:")
+        #method("doCommandBySelector:", #ignore as ptr[void], "v@::")
+        #method("insertText:replacementRange:", #insert as ptr[void], "v@:@{_NSRange=QQ}")
+        #method("setMarkedText:selectedRange:replacementRange:", #mark as ptr[void], "v@:@{_NSRange=QQ}{_NSRange=QQ}")
+        #method("unmarkText", #unmark as ptr[void], "v@:")
+        #method("hasMarkedText", #has_mark as ptr[void], "c@:")
+        #method("markedRange", #marked as ptr[void], "{_NSRange=QQ}@:")
+        #method("selectedRange", #selected as ptr[void], "{_NSRange=QQ}@:")
+        #method("validAttributesForMarkedText", #attributes as ptr[void], "@@:")
+        #method("attributedSubstringForProposedRange:actualRange:", #substring as ptr[void], "@@:{_NSRange=QQ}^{_NSRange=QQ}")
+        #method("characterIndexForPoint:", #index_at as ptr[void], "Q@:{CGPoint=dd}")
+        #method("firstRectForCharacterRange:actualRange:", #first_rect as ptr[void], "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
+        #method("windowShouldClose:", #may_close as ptr[void], "c@:@")
+        #method("windowDidResize:", #on_size as ptr[void], "v@:@")
+        #method("windowDidChangeBackingProperties:", #on_size as ptr[void], "v@:@")
+        #method("windowDidBecomeKey:", #on_focus as ptr[void], "v@:@")
+        #method("windowDidResignKey:", #on_blur as ptr[void], "v@:@")
+        #method("draggingEntered:", #on_drag as ptr[void], "Q@:@")
+        #method("performDragOperation:", #on_drop as ptr[void], "c@:@")
+        for x in ["NSTextInputClient", "NSWindowDelegate", "NSDraggingDestination"] {
+            c := "$(x)\0"
+            p := objc_getProtocol(c.units().ptr)
+            if p as usize != 0 { class_addProtocol(#class, p) }
+        }
+        objc_registerClassPair(#class)
+    }
+
+    // the connection to the screen: once for the program, also for dialogs without a window
+    func #start() -> bool {
+        if #app as usize != 0 { return true }
+        NSApplicationLoad()
+        #app = #m(#cls("NSApplication"), "sharedApplication")
+        if #app as usize == 0 { return false }
+        // a key that is held repeats, as everywhere else, instead of offering accents
+        #m1(#m(#cls("NSUserDefaults"), "standardUserDefaults"), "registerDefaults:", #m2(#cls("NSDictionary"), "dictionaryWithObject:forKey:", #ns("NO"), #ns("ApplePressAndHoldEnabled")))
+        #mi(#app, "setActivationPolicy:", 0)                                                // a program with windows and a place in the Dock
+        bar := #new("NSMenu")
+        item := #new("NSMenuItem")
+        menu := #new("NSMenu")
+        #item(menu, "Hide", "hide:", "h")
+        #item(menu, "Quit", "performClose:", "q")                                           // asks the window, like its red button
+        #m1(item, "setSubmenu:", menu)
+        #m1(bar, "addItem:", item)
+        #m1(#app, "setMainMenu:", bar)
+        #m(#app, "finishLaunching")
+        #colors = CGColorSpaceCreateWithName(#ns("kCGColorSpaceSRGB"))
+        #make_class()
+        return true
+    }
+    func #item(menu: ptr[void], title: str, action: str, key: str) {
+        (objc_msgSend as cdecl func(ptr[void], ptr[void], ptr[void], ptr[void], ptr[void]) -> ptr[void])(menu, #sel("addItemWithTitle:action:keyEquivalent:"), #ns(title), #sel(action), #ns(key))
+    }
+
+    func sys_open(s: ptr[State], title: str, w: i32, h: i32) -> !!str {
+        pool := objc_autoreleasePoolPush()
+        if !#start() { objc_autoreleasePoolPop(pool); return !!Error("there is no screen") }
+        r := #Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }
+        s.sys.window = (objc_msgSend as cdecl func(ptr[void], ptr[void], #Rect, usize, usize, i32) -> ptr[void])(#m(#cls("NSWindow"), "alloc"), #sel("initWithContentRect:styleMask:backing:defer:"), r, 15, 2, 0)
+        if s.sys.window as usize == 0 { objc_autoreleasePoolPop(pool); return !!Error("macOS refused the window") }
+        view := (objc_msgSend as cdecl func(ptr[void], ptr[void], #Rect) -> ptr[void])(#m(#class as ptr[void], "alloc"), #sel("initWithFrame:"), r)
+        n := "gawin\0"
+        object_setInstanceVariable(view, n.units().ptr, s as ptr[void])
+        s.sys.view = view
+        s.sys.layer = #m(#m(#cls("CALayer"), "layer"), "retain")
+        #m1(s.sys.layer, "setContentsGravity:", #ns("topLeft"))                             // while the window grows, the picture stays where it is
+        #m1(view, "setLayer:", s.sys.layer)
+        #mi(view, "setWantsLayer:", 1)
+        s.sys.cursor = #m(#cls("NSCursor"), "arrowCursor")
+        // tells about the mouse: 1 in and out, 2 moves, 4 which cursor, 0x80 always, 0x200 the whole view
+        area := (objc_msgSend as cdecl func(ptr[void], ptr[void], #Rect, usize, ptr[void], ptr[void]) -> ptr[void])(#m(#cls("NSTrackingArea"), "alloc"), #sel("initWithRect:options:owner:userInfo:"), r, 0x287, view, #nil())
+        #m1(view, "addTrackingArea:", area)
+        #m(area, "release")
+        #m1(view, "registerForDraggedTypes:", #m1(#cls("NSArray"), "arrayWithObject:", #ns("public.file-url")))
+        #mi(s.sys.window, "setReleasedWhenClosed:", 0)
+        #m1(s.sys.window, "setTitle:", #ns(title))
+        #m1(s.sys.window, "setContentView:", view)
+        #m1(s.sys.window, "setDelegate:", view)
+        #m1(s.sys.window, "makeFirstResponder:", view)
+        #m(s.sys.window, "center")
+        #m1(s.sys.window, "makeKeyAndOrderFront:", #nil())
+        #mi(#app, "activateIgnoringOtherApps:", 1)
+        #measure(s)
+        mut fresh: Vector[Event]
+        put(&s.events, fresh)
+        objc_autoreleasePoolPop(pool)
+    }
+    func sys_close(s: ptr[State]) {
+        pool := objc_autoreleasePoolPush()
+        #m1(s.sys.window, "setDelegate:", #nil())
+        n := "gawin\0"
+        object_setInstanceVariable(s.sys.view, n.units().ptr, #nil())
+        #m(s.sys.window, "close")
+        #m(s.sys.view, "release")
+        #m(s.sys.layer, "release")
+        #m(s.sys.window, "release")
+        objc_autoreleasePoolPop(pool)
+    }
+
+    // ---------------------------------------------------------------- keys
+    func #key(ev: ptr[void]) -> Key {
+        // what the key means on this keyboard, else where it is
+        t := #text(#m(ev, "charactersIgnoringModifiers"))
+        if t.len == 1 {
+            c := t.units()[0]
+            if c >= 'a' && c <= 'z' { return (c - 'a' + 1) as i32 as Key }
+            if c >= 'A' && c <= 'Z' { return (c - 'A' + 1) as i32 as Key }
+            if c >= '0' && c <= '9' { return (c - '0' + 27) as i32 as Key }
+            if c == '+' { return Key::plus }
+            if c == '-' { return Key::minus }
+            if c == ',' { return Key::comma }
+            if c == '.' { return Key::period }
+        }
+        return #key_at(#int(ev, "keyCode"))
+    }
+    func #key_at(n: isize) -> Key {
+        return match n {
+            36, 76 then Key::enter
+            53 then Key::escape
+            51 then Key::backspace
+            48 then Key::tab
+            49 then Key::space
+            123 then Key::left
+            124 then Key::right
+            126 then Key::up
+            125 then Key::down
+            115 then Key::home
+            119 then Key::end
+            116 then Key::page_up
+            121 then Key::page_down
+            114 then Key::insert
+            117 then Key::delete
+            56, 60 then Key::shift
+            54, 55 then Key::ctrl                   // Command
+            58, 61 then Key::alt
+            59, 62 then Key::system                 // Control
+            122 then Key::f1
+            120 then Key::f2
+            99 then Key::f3
+            118 then Key::f4
+            96 then Key::f5
+            97 then Key::f6
+            98 then Key::f7
+            100 then Key::f8
+            101 then Key::f9
+            109 then Key::f10
+            103 then Key::f11
+            111 then Key::f12
+            18 then Key::n1
+            19 then Key::n2
+            20 then Key::n3
+            21 then Key::n4
+            23 then Key::n5
+            22 then Key::n6
+            26 then Key::n7
+            28 then Key::n8
+            25 then Key::n9
+            29 then Key::n0
+            0 then Key::a
+            11 then Key::b
+            8 then Key::c
+            2 then Key::d
+            14 then Key::e
+            3 then Key::f
+            5 then Key::g
+            4 then Key::h
+            34 then Key::i
+            38 then Key::j
+            40 then Key::k
+            37 then Key::l
+            46 then Key::m
+            45 then Key::n
+            31 then Key::o
+            35 then Key::p
+            12 then Key::q
+            15 then Key::r
+            1 then Key::s
+            17 then Key::t
+            32 then Key::u
+            9 then Key::v
+            13 then Key::w
+            7 then Key::x
+            16 then Key::y
+            6 then Key::z
+            default then Key::unknown
+        }
+    }
+    func sys_waker(_s: ptr[State]) -> isize { return 1 }
+    func sys_wake(_h: isize) {
+        pool := objc_autoreleasePoolPush()
+        ev := (objc_msgSend as cdecl func(ptr[void], ptr[void], usize, #Point, usize, f64, isize, ptr[void], i16, isize, isize) -> ptr[void])(#cls("NSEvent"),
+            #sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"), 15, #Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, #nil(), 0, 0x4757, 0)
+        (objc_msgSend as cdecl func(ptr[void], ptr[void], ptr[void], i32) -> void)(#app, #sel("postEvent:atStart:"), ev, 0)
+        objc_autoreleasePoolPop(pool)
+    }
+    func sys_pump(s: ptr[State], ms: i32) {
+        pool := objc_autoreleasePoolPush()
+        date := #cls("NSDate")
+        mut until := if ms < 0 then #m(date, "distantFuture") else if ms == 0 then #m(date, "distantPast") else #mf(date, "dateWithTimeIntervalSinceNow:", ms as f64 / 1000.0)
+        for {
+            ev := (objc_msgSend as cdecl func(ptr[void], ptr[void], usize, ptr[void], ptr[void], i32) -> ptr[void])(#app, #sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), 0xFFFFFFFFFFFFFFFF, until, #ns("kCFRunLoopDefaultMode"), 1)
+            if ev as usize == 0 { break }
+            kind := #int(ev, "type")
+            if kind == 15 && #int(ev, "data1") == 0x4757 { s.woken = true }
+            // (keys are taken here: AppKit tells a view nothing of a key that goes up while Command is held)
+            if kind >= 10 && kind <= 12 && #m(ev, "window") as usize == s.sys.window as usize && s.sys.composing == 0 {
+                flags := #int(ev, "modifierFlags") as usize
+                mut e := plain_event(if kind == 11 then Kind::key_up else Kind::key_down)
+                #mods(&e, flags)
+                if kind == 12 {
+                    e.key = #key_at(#int(ev, "keyCode"))
+                    down := match e.key { .shift then e.shift
+                        .ctrl then e.ctrl
+                        .alt then e.alt
+                        default then flags & 0x40000 != 0 }
+                    if !down { e.kind = Kind::key_up }
+                } else { e.key = #key(ev); e.repeated = #yes(ev, "isARepeat") }
+                if e.key != Key::unknown || kind != 12 { add_event(s, e) }
+            }
+            #m1(#app, "sendEvent:", ev)
+            until = #m(date, "distantPast")
+        }
+        objc_autoreleasePoolPop(pool)
+    }
+
+    func #image(c: &Canvas, alpha: bool) -> ptr[void] {
+        w := c.width as usize
+        h := c.height as usize
+        data := CFDataCreate(#nil(), c.data().ptr as ptr[u8], (w * h * 4) as isize)          // (a copy)
+        from := CGDataProviderCreateWithCFData(data)
+        r := CGImageCreate(w, h, 8, 32, w * 4, #colors, 0x2000 | (if alpha then 4 as u32 else 6), from, 0 as usize as ptr[f64], 0, 0)     // 32 bits, the lowest byte first; 4: alpha, 6: none
+        CFRelease(from)
+        CFRelease(data)
+        return r
+    }
+    func sys_show(s: ptr[State], c: &Canvas) {
+        if c.width <= 0 || c.height <= 0 { return }
+        pool := objc_autoreleasePoolPush()
+        img := #image(c, false)
+        t := #cls("CATransaction")
+        #m(t, "begin")
+        #mi(t, "setDisableActions:", 1)                                                    // no soft change from one picture to the next
+        #m1(s.sys.layer, "setContents:", img)
+        #m(t, "commit")
+        #m(t, "flush")
+        CFRelease(img)
+        objc_autoreleasePoolPop(pool)
+    }
+    func sys_title(s: ptr[State], t: str) { pool := objc_autoreleasePoolPush(); #m1(s.sys.window, "setTitle:", #ns(t)); objc_autoreleasePoolPop(pool) }
+    func sys_resize(s: ptr[State], w: i32, h: i32) { #mp(s.sys.window, "setContentSize:", #Point { x: w as f64, y: h as f64 }) }
+    func sys_cursor(s: ptr[State], c: Cursor) {
+        s.sys.cursor = #m(#cls("NSCursor"), match c {
+            .hand then "pointingHandCursor"
+            .text then "IBeamCursor"
+            .cross then "crosshairCursor"
+            .resize_h then "resizeLeftRightCursor"
+            .resize_v then "resizeUpDownCursor"
+            default then "arrowCursor"                                                     // (the system shows by itself that a program is busy)
+        })
+        #m(s.sys.cursor, "set")
+    }
+    func sys_typing(s: ptr[State], _on: bool, x: f32, y: f32, h: f32) { s.sys.type_x = x; s.sys.type_y = y; s.sys.type_h = h }
+    func sys_icon(_s: ptr[State], c: &Canvas) {                                            // of the program, in the Dock
+        img := #image(c, true)
+        i := (objc_msgSend as cdecl func(ptr[void], ptr[void], ptr[void], #Point) -> ptr[void])(#m(#cls("NSImage"), "alloc"), #sel("initWithCGImage:size:"), img, #Point { x: 128.0, y: 128.0 })
+        #m1(#app, "setApplicationIconImage:", i)
+        #m(i, "release")
+        CFRelease(img)
+    }
+    func sys_clip_get(_s: ptr[State]) -> str {
+        pool := objc_autoreleasePoolPush()
+        r := #text(#m1(#m(#cls("NSPasteboard"), "generalPasteboard"), "stringForType:", #ns("public.utf8-plain-text")))
+        objc_autoreleasePoolPop(pool)
+        return r
+    }
+    func sys_clip_set(_s: ptr[State], t: str) {
+        pool := objc_autoreleasePoolPush()
+        b := #m(#cls("NSPasteboard"), "generalPasteboard")
+        #m(b, "clearContents")
+        #m2(b, "setString:forType:", #ns(t), #ns("public.utf8-plain-text"))
+        objc_autoreleasePoolPop(pool)
+    }
+    func sys_dark() -> bool {
+        pool := objc_autoreleasePoolPush()
+        NSApplicationLoad()
+        r := #text(#m1(#m(#cls("NSUserDefaults"), "standardUserDefaults"), "stringForKey:", #ns("AppleInterfaceStyle")))
+        objc_autoreleasePoolPop(pool)
+        return r == "Dark"
+    }
+    // ---------------------------------------------------------------- dialogs
+    func #alert(title: str, text: str, buttons: []str) -> isize {
+        pool := objc_autoreleasePoolPush()
+        if !#start() { objc_autoreleasePoolPop(pool); eprintln(title, ": ", text); return -1 }
+        a := #new("NSAlert")
+        #m1(a, "setMessageText:", #ns(title))
+        #m1(a, "setInformativeText:", #ns(text))
+        for b in buttons { #m1(a, "addButtonWithTitle:", #ns(b)) }
+        #mi(#app, "activateIgnoringOtherApps:", 1)
+        r := #int(a, "runModal") - 1000
+        #m(a, "release")
+        objc_autoreleasePoolPop(pool)
+        return r
+    }
+    func sys_message(title: str, text: str) { #alert(title, text, ["OK"]) }
+    func sys_ask(title: str, text: str) -> Answer {
+        r := #alert(title, text, ["Yes", "No", "Cancel"])
+        return if r == 0 then Answer::yes else if r == 1 then Answer::no else Answer::cancel
+    }
+    func #panel(title: str, name: str, kinds: str, what: i32) -> ?str {                     // 0 open, 1 save, 2 a folder
+        pool := objc_autoreleasePoolPush()
+        if !#start() { objc_autoreleasePoolPop(pool); return none }
+        p := if what == 1 then #m(#cls("NSSavePanel"), "savePanel") else #m(#cls("NSOpenPanel"), "openPanel")
+        #m1(p, "setTitle:", #ns(title))
+        #m1(p, "setMessage:", #ns(title))
+        if what == 1 && name.len > 0 { #m1(p, "setNameFieldStringValue:", #ns(name)) }
+        if what == 2 { #mi(p, "setCanChooseFiles:", 0); #mi(p, "setCanChooseDirectories:", 1) }
+        if what == 0 {
+            list := #m(#cls("NSMutableArray"), "array")
+            mut all := false
+            parts := kinds.split('|')
+            for i := 1 as usize; i < parts.len(); i += 2 {
+                for x in parts.at(i).split(';').as_slice() { if x == "*.*" || x == "*" { all = true } else { #m1(list, "addObject:", #ns(x.replace("*.", ""))) } }
+            }
+            if !all && #int(list, "count") > 0 { #m1(p, "setAllowedFileTypes:", list) }
+        }
+        #mi(#app, "activateIgnoringOtherApps:", 1)
+        mut r: ?str = none
+        if #int(p, "runModal") == 1 { r = #text(#m(#m(p, "URL"), "path")) }
+        objc_autoreleasePoolPop(pool)
+        return r
+    }
+    func sys_file(title: str, name: str, kinds: str, save: bool) -> ?str { return #panel(title, name, kinds, if save then 1 else 0) }
+    func sys_folder(title: str) -> ?str { return #panel(title, "", "", 2) }
+}

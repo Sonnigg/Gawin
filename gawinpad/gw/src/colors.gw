@@ -1,0 +1,127 @@
+// The colours of a line of source text. A line only needs to know whether it begins inside of a /* comment */.
+module pad
+import core::vector
+
+enum Lang { plain, gawin, hash, slashes }              // hash: # begins a comment (Perl, Python, shell...), slashes: // and /* */ (C, JavaScript...)
+enum Ink { text, comment, string, number, keyword, kind, call, constant }
+struct Colored { pieces: Vector[Piece]  goes_on: bool }          // goes_on: the next line begins inside of a comment
+struct Piece { len: usize  ink: Ink }
+
+const KEYWORDS: [39]str = ["func", "struct", "enum", "variant", "union", "type", "const", "mut", "pub", "exposed", "import", "module", "return", "if", "else", "then", "for", "in", "match", "break", "continue", "default",
+                           "unsafe", "extern", "as", "static", "dyn", "and", "or", "not", "atomic", "cdecl", "stdcall", "goto", "spawn", "sizeof", "typeof", "panic", "public"]
+const TYPES: [27]str = ["str", "wstr", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64", "f128", "bool", "void", "usize", "isize", "char", "never", "ptr", "nwstr", "size", "addrof", "deref", "any"]
+
+func lang_of(path: str) -> Lang {
+    p := path.to_lower()
+    for e in [".gw", ".g"] { if p.ends_with(e) { return Lang::gawin } }
+    for e in [".pl", ".py", ".sh", ".ps1", ".yml", ".yaml", ".toml", ".gitignore"] { if p.ends_with(e) { return Lang::hash } }
+    for e in [".c", ".h", ".cpp", ".hpp", ".js", ".ts", ".json", ".css", ".java", ".rs", ".go", ".cs"] { if p.ends_with(e) { return Lang::slashes } }
+    return Lang::plain
+}
+func comment_sign(l: Lang) -> str { return if l == Lang::hash then "#" else if l == Lang::plain then "" else "//" }
+
+func ink_of_word(w: str) -> Ink {
+    for k in KEYWORDS { if w == k { return Ink::keyword } }
+    for k in TYPES { if w == k { return Ink::kind } }
+    if w == "true" || w == "false" || w == "none" || w == "err" || w.starts_with("__") { return Ink::constant }
+    return Ink::text
+}
+
+struct Scan { u: []__OS_DEFAULT  s: str  i: usize  lang: Lang  out: Vector[Piece] }
+for *mut c: Scan => {
+    func now(k: usize = 0) -> u32 { return if c.i + k < c.u.len then c.u[c.i + k] as u32 else 0 }
+    func piece(from: usize, ink: Ink) {
+        if c.i == from { return }
+        n := c.out.len()
+        if n > 0 && c.out.at(n - 1).ink == ink { p := &c.out.as_slice()[n - 1]; *mut p.len += c.i - from; return }
+        c.out.push_back(Piece { len: c.i - from, ink: ink })
+    }
+    // a text with its $(...), which is code again
+    func string(quote: u32, deep: i32) {
+        mut from := c.i
+        c.i += 1
+        for c.i < c.u.len {
+            x := c.now()
+            if x == 92 { c.i = if c.i + 2 < c.u.len then c.i + 2 else c.u.len; continue }
+            if x == quote { c.i += 1; break }
+            if x == 36 && c.now(1) == 40 && c.lang == Lang::gawin && quote == 34 && deep < 4 {
+                c.piece(from, Ink::string)
+                from = c.i
+                c.i += 2
+                c.piece(from, Ink::constant)
+                c.code(deep + 1)
+                from = c.i
+                if c.i < c.u.len { c.i += 1; c.piece(from, Ink::constant) }
+                from = c.i
+                continue
+            }
+            c.i += 1
+        }
+        c.piece(from, Ink::string)
+    }
+    // up to the end of the line, or (inside of $(...)) up to its bracket; true: the line ends inside of a comment
+    func code(deep: i32) -> bool {
+        mut round := 0
+        for c.i < c.u.len {
+            from := c.i
+            x := c.now()
+            if deep > 0 && x == 41 && round == 0 { return false }
+            if x == 40 { round += 1 }
+            if x == 41 { round -= 1 }
+            if c.lang != Lang::hash && x == 47 && c.now(1) == 47 { c.i = c.u.len; c.piece(from, Ink::comment); continue }
+            if c.lang == Lang::hash && x == 35 { c.i = c.u.len; c.piece(from, Ink::comment); continue }
+            if c.lang != Lang::hash && x == 47 && c.now(1) == 42 { c.i += 2; if c.comment(from) { return true }; continue }
+            if x == 34 || x == 39 { c.string(x, deep); continue }
+            if x >= 48 && x <= 57 {
+                for is_word(c.now()) || (c.now() == 46 && c.now(1) >= 48 && c.now(1) <= 57) { c.i += 1 }
+                c.piece(from, Ink::number)
+                continue
+            }
+            if is_word(x) {
+                for c.i < c.u.len && is_word(c.now()) { c.i += 1 }
+                mut ink := Ink::text
+                if c.lang == Lang::gawin { ink = ink_of_word(c.s.substr(from, c.i as isize)) }
+                if ink == Ink::text && x >= 65 && x <= 90 { ink = Ink::kind }
+                if ink == Ink::text && c.now() == 40 { ink = Ink::call }
+                c.piece(from, ink)
+                continue
+            }
+            c.i += 1
+            c.piece(from, Ink::text)
+        }
+        return false
+    }
+    func comment(from: usize) -> bool {
+        for c.i < c.u.len { if c.now() == 42 && c.now(1) == 47 { c.i += 2; c.piece(from, Ink::comment); return false }; c.i += 1 }
+        c.piece(from, Ink::comment)
+        return true
+    }
+}
+
+// the pieces of a line, and whether the next one begins inside of a comment
+func color_line(s: str, lang: Lang, inside: bool) -> Colored {
+    mut c := Scan { u: s.units(), s: s, i: 0, lang: lang, .. }
+    mut open_end := false
+    if lang != Lang::plain {
+        if inside { open_end = c.comment(0) }
+        if !open_end { open_end = c.code(0) }
+    }
+    return Colored { pieces: c.out.clone(), goes_on: open_end }
+}
+
+// fills d.states for the lines up to `last`
+for *mut d: Doc => {
+    func prepare_states(last: usize) {
+        n := d.lines.len()
+        mut i := d.states_ok
+        if i > 0 && d.states.len() < i { i = d.states.len() }
+        for d.states.len() < n { d.states.push_back(0) }
+        if i == 0 { d.states.as_slice()[0] = 0; i = 1 }
+        for i < n && i <= last {
+            c := color_line(d.line(i - 1), d.kind, d.states.at(i - 1) == 1)
+            d.states.as_slice()[i] = if c.goes_on then 1 else 0
+            i += 1
+        }
+        d.states_ok = i
+    }
+}

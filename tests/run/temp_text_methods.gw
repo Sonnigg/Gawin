@@ -1,0 +1,20 @@
+// methods that give back the same text, called on a text that nobody else holds
+func made(n: i32) -> str { return "b$(n)" }
+func round(n: i32) {
+    a := made(n).to_str()
+    b := made(n).to_utf8()
+    c := made(n).to_utf16()
+    d := made(n).clone()
+    e := made(n).to_own()
+    x := (65 as core::chars::Char).to_str()
+    v := made(n)
+    f := v.to_str()
+    g := v.clone()
+    println(a, b, c, d, e, x, v, f, g, made(n).to_str().len)
+}
+func main() {
+    round(1)
+    before := grt::live_allocations()
+    round(2)
+    println("left: ", grt::live_allocations() - before)
+}

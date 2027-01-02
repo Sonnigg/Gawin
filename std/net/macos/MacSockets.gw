@@ -1,0 +1,11 @@
+module std::net::sockets
+// The socket functions of libSystem, in a module of their own (net has a connect() and listen() too).
+pub extern "System" func socket(family: i32, kind: i32, protocol: i32) -> i32
+pub extern "System" func connect(fd: i32, to: ptr[u8], n: u32) -> i32
+pub extern "System" func bind(fd: i32, to: ptr[u8], n: u32) -> i32
+pub extern "System" func listen(fd: i32, n: i32) -> i32
+pub extern "System" func accept(fd: i32, from: ptr[u8], n: ptr[u32]) -> i32
+pub extern "System" func getsockname(fd: i32, to: ptr[u8], n: ptr[u32]) -> i32
+pub extern "System" func setsockopt(fd: i32, level: i32, name: i32, value: ptr[u8], n: u32) -> i32
+pub extern "System" func getaddrinfo(host: ptr[u8], port: ptr[u8], hints: ptr[u8], out: ptr[ptr[u8]]) -> i32
+pub extern "System" func freeaddrinfo(p: ptr[u8]) -> void

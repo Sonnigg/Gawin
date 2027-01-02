@@ -18,6 +18,9 @@ def main():
     a = ap.parse_args()
     tmp = tempfile.mkdtemp(prefix="gwlsstd"); std = os.path.join(tmp, "std")
     shutil.copytree(os.path.join(ROOT, "std"), std, ignore=shutil.ignore_patterns("win32"))
+    # a file belongs to its module without importing the other files of it (they are found beside it)
+    for rel, line in (("canvas/Font.gw", 'import "Canvas.gw"'), ("canvas/Image.gw", 'import "Canvas.gw"'), ("gui/Text.gw", 'import "Gui.gw"'), ("canvas/Canvas.gw", 'import "Font.gw"'), ("canvas/Canvas.gw", 'import "Image.gw"')):
+        f = os.path.join(std, rel); x = open(f, newline="").read(); open(f, "w", newline="").write(x.replace(line, "", 1))
     version = [1]
     def start(target):
         c = T.Client([os.path.abspath(a.server)], dict(os.environ, GAWIN_STD=std))

@@ -2,7 +2,7 @@
 module gawinc
 import core::vector
 
-const LS_VERSION := "0.2.0"
+const LS_VERSION := "0.3.1"
 
 struct Doc {
     uri: Text
@@ -123,7 +123,7 @@ for *mut s: Server => {
     func target_of(path: Text) -> Text {
         w := s.wish(path)
         if w.len > 0 { return w }
-        return if !s.plain && inside_dir(path, s.std_dir) then target_for(path, s.target_name()) else s.target_name()
+        return if !s.plain then target_for(path, s.target_name()) else s.target_name()
     }
     func setup(root: Text, whole_std: bool, target: Text) -> Setup {
         mut o := Setup { std_dir: s.std_dir, target: target, plain: s.plain, whole_std: whole_std, .. }

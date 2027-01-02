@@ -1,0 +1,479 @@
+// Building, running, terminals, new projects, and finding in many files.
+module pad
+import core::vector
+import canvas
+import gui
+import thread
+import window
+import os
+
+// a tool of Gawin: the one beside this program, else the one in PATH
+func tool(name: str) -> str {
+    exe := "$(name)$(if WINDOWS then ".exe" else "")"
+    me := os::exe_path() else { return exe }
+    near := os::path_join(os::dir_name(me), exe)
+    return if os::is_file(near) then near else exe
+}
+// the programs of this folder first, for everything that is started in a terminal
+func set_path() {
+    me := os::exe_path() else { return }
+    dir := os::dir_name(me)
+    if !os::is_file(tool("gawinc")) { return }
+    sep := if WINDOWS then ";" else ":"
+    os::set_env("PATH", "$(dir)$(sep)$(os::getenv("PATH") else "")")
+}
+// the folder with the gawin.pl that a file belongs to, "" when there is none
+func project_of(path: str) -> str {
+    mut dir := path
+    for i in 0..40 {
+        if os::is_file(os::path_join(dir, "gawin.pl")) { return dir }
+        up := os::dir_name(dir)
+        if up.len >= dir.len || up.len == 0 { return "" }
+        dir = up
+    }
+    return ""
+}
+func shell() -> Vector[str] {
+    mut v: Vector[str]
+    own := os::getenv("GAWINPAD_SHELL") else ""
+    if own.len > 0 { v.push_back(own); return v }
+    if !WINDOWS { v.push_back(os::getenv("SHELL") else "/bin/sh"); return v }
+    for p in ["$(os::getenv("ProgramFiles") else "C:\\Program Files")\\PowerShell\\7\\pwsh.exe", "$(os::getenv("SystemRoot") else "C:\\Windows")\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"] {
+        if os::is_file(p) { v.push_back(p); v.push_back("-NoLogo"); return v }
+    }
+    v.push_back(os::getenv("ComSpec") else "cmd.exe")
+    return v
+}
+
+// ---------------------------------------------------------------- finding in files, in a thread of its own
+struct Search { not: Vector[str]  dir: str  what: str  exact: bool  whole: bool  to: thread::Channel[Hit]  stop: thread::Channel[bool]  waker: window::Waker }
+const MOST_HITS := 2000
+func search(s: Search) -> usize {
+    mut count: usize = 0
+    for f in all_files(s.dir).as_slice() {
+        if s.stop.try_receive() != none { return count }
+        path := os::path_join(s.dir, f)
+        mut open := false
+        for x in s.not.as_slice() { if same_path(x, path) { open = true } }
+        if open { continue }
+        info := os::file_info(path) else { continue }
+        if info.size > 4000000 { continue }
+        mut d := empty_doc()
+        d.load(path) else { continue }
+        before := count
+        for i in 0..d.lines.len() {
+            k := find_in(d.line(i), s.what, 0, s.exact, s.whole) else { continue }
+            s.to.send(Hit { path: path, at: at(i, k), len: s.what.len, text: d.line(i).to_own() })
+            count += 1
+            if count >= MOST_HITS { s.waker.wake(); return count }
+        }
+        if count != before { s.waker.wake() }
+    }
+    s.waker.wake()
+    return count
+}
+
+const WINDOW_TEMPLATE := "import gui\n\nfunc main() {\n    mut ui := gui::open(\"NAME\", 420, 260) else { println(err); return }\n    mut count := 0\n    for ui.frame() {\n        ui.heading(\"Hello from NAME!\")\n        ui.label(\"You clicked \$(count) times.\")\n        if ui.main_button(\"Click me\") { count += 1 }\n    }\n}\n"
+
+func right_name(s: str) -> bool {
+    if s.len == 0 || !(unit(s, 0) >= 97 && unit(s, 0) <= 122) { return false }
+    for i in 0..s.len { c := unit(s, i); if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false } }
+    return true
+}
+// runs something to its end and gives what it wrote
+func output_of(argv: []str, dir: str) -> str, !!str {
+    mut p := os::start(argv, dir = dir) else { return !!Error(err) }
+    p.close_input()
+    mut all: Vector[u8]
+    mut b: [4096]u8
+    for { n := p.read(b); if n == 0 { break }; for i in 0..n { all.push_back(b[i]) } }
+    s := bytes_text(all.as_slice(), 0, all.len())
+    return if p.wait() == 0 then s else { return !!Error(s.trim()) }
+}
+
+for *mut a: App => {
+    // ------------------------------------------------------------ the panel at the bottom: 0 problems, 1 found, 2 run, 3 terminal
+    func open_bottom(tab: i32) { a.bottom_tab = tab; a.show_bottom = true }
+    func toggle_bottom(tab: i32) {
+        if a.show_bottom && a.bottom_tab == tab { a.show_bottom = false; a.to_editor = true; return }
+        a.open_bottom(tab)
+        if tab == 3 { if !a.terminal.is_running() { a.start_terminal() }; a.to_terminal = true }
+    }
+    func start_terminal() { v := shell(); dir := if a.folder.len > 0 then a.folder else ""; a.terminal.start(v.as_slice(), dir, a.waker.at(0), keep = a.terminal.used) }
+
+    // ------------------------------------------------------------ running
+    // what has to be started for the file in front (or for `only`), and where
+    func run_command(what: str, only: str) -> Vector[str], !!str {
+        mut v: Vector[str]
+        mut file := only
+        if file.len == 0 && a.any() { d := a.doc(); if d.kind == Lang::gawin && d.path.len > 0 { file = d.path } }
+        mut dir := if file.len > 0 then project_of(os::dir_name(file)) else if a.folder.len > 0 then project_of(a.folder) else ""
+        mut text := ""
+        if file.len > 0 { text = os::read_text(file) else "" }
+        starts := text.starts_with("func main(") || text.find("\nfunc main(") != none
+        release := a.release == 1
+        // a program of its own in the folder of a project (a test, an example) is not the project
+        if dir.len > 0 && (!starts || same_path(file, os::path_join(os::path_join(dir, "src"), "main.gw"))) {
+            main := os::read_text(os::path_join(os::path_join(dir, "src"), "main.gw")) else ""
+            a.run_dir = dir
+            v.push_back(tool("gwpm"))
+            v.push_back(what)
+            if release { v.push_back("--release"); if has_windows(main) { v.push_back("--gawinc-arg"); v.push_back("--windowed") } }
+            return v
+        }
+        if file.len == 0 { return !!Error("Open a .gw file or a project first") }
+        if !starts { return !!Error("$(os::base_name(file)) has no func main(), and it belongs to no project") }
+        a.run_dir = os::dir_name(file)
+        v.push_back(tool("gawinc"))
+        v.push_back(what)
+        v.push_back(if release then "-O3" else "-O0")
+        if release && what == "build" && has_windows(text) { v.push_back("--windowed") }
+        if dir.len > 0 { v.push_back("-I"); v.push_back(os::path_join(dir, "src")) }
+        v.push_back(file)
+        return v
+    }
+    func run(what: str, only: str = "") {
+        if a.any() { k := a.tabs.at(a.now); if a.docs.as_slice()[k].path.len == 0 && a.docs.as_slice()[k].dirty() { if !a.save(k, false) { return } } }
+        a.save_all()
+        if a.ask != Ask::nothing { return }                          // a question came up
+        v := a.run_command(what, only) else { a.say(err); return }
+        a.runner.stop()
+        a.open_bottom(2)
+        a.to_terminal = what == "run"
+        a.run_what = what
+        a.runner.clear_all()
+        mut line := ""
+        for i in 0..v.len() { line = "$(line)$(if i == 0 then os::base_name(v.at(0)).replace(".exe", "") else " $(v.at(i))")" }
+        a.runner.feed_text("\x1b[2m$(line)\x1b[0m\r\n")
+        a.runner.start(v.as_slice(), a.run_dir, a.waker.at(0), keep = true)
+    }
+    func stop_run() { if a.runner.is_running() { a.runner.stop(); a.runner.feed_text("$(if a.runner.x > 0 then "\r\n" else "")\x1b[2mStopped\x1b[0m\r\n") } }
+    func look_at_programs() {
+        if a.runner.look() {
+            s := (os::monotonic_ns() - a.runner.began) / 1000000
+            time := if s < 10000 then "$(s) ms" else "$(s / 1000) s"
+            r := a.runner.code
+            if a.runner.x > 0 { a.runner.feed_text("\r\n") }
+            a.runner.feed_text(if r == 0 then "\x1b[2m$(if a.run_what == "build" then "Built" else "Finished, exit code 0") ($(time))\x1b[0m\r\n" else "\x1b[31m$(if a.run_what == "build" then "Not built" else "Finished"), exit code $(r)\x1b[0m\x1b[2m ($(time))\x1b[0m\r\n")
+            a.refresh()
+        }
+        if a.terminal.look() { a.terminal.feed_text("\r\n\x1b[2mThe shell has ended. Enter starts it again\x1b[0m\r\n") }
+        for a.hunt_box.len() > 0 {
+            h := a.hunt_box.as_slice()[0].try_receive() else { break }
+            a.found.push_back(h)
+            a.found_title = "$(a.found.len())$(if a.found.len() >= MOST_HITS as usize then "+" else "") line$(if a.found.len() == 1 then "" else "s") with \"$(a.hunt.what)\""
+        }
+    }
+
+    func begin_hunt() {
+        a.end_hunt()
+        mut v: Vector[Hit]
+        a.found = v
+        a.found_scroll = 0.0
+        a.found_title = "Nothing with \"$(a.hunt.what)\""
+        a.open_bottom(1)
+        c := thread::Channel[Hit]::new()
+        stop := thread::Channel[bool]::new()
+        // texts that are open and not saved yet are searched here, as they look now
+        mut open: Vector[str]
+        for i in 0..a.tabs.len() {
+            d := &a.docs.as_slice()[a.tabs.at(i)]
+            if d.path.len == 0 || !d.dirty() || !inside(d.path, a.folder) { continue }
+            open.push_back(d.path)
+            for j in 0..d.lines.len() { k := find_in(d.line(j), a.hunt.what, 0, a.hunt.exact, a.hunt.whole) else { continue }; a.found.push_back(Hit { path: d.path, at: at(j, k), len: a.hunt.what.len, text: d.line(j).to_own() }) }
+        }
+        t := thread::start(search, Search { not: open, dir: a.folder, what: a.hunt.what, exact: a.hunt.exact, whole: a.hunt.whole, to: c.share(), stop: stop.share(), waker: a.waker.at(0) }) else { a.say(err); return }
+        a.hunt_box.push_back(c)
+        a.hunt_stop.push_back(stop)
+        a.hunter.push_back(t)
+    }
+    func end_hunt() {
+        for i in 0..a.hunt_stop.len() { a.hunt_stop.as_slice()[i].send(true) }
+        mut x: Vector[thread::Thread[usize]]
+        a.hunter = x
+        mut y: Vector[thread::Channel[Hit]]
+        a.hunt_box = y
+        mut z: Vector[thread::Channel[bool]]
+        a.hunt_stop = z
+    }
+
+    // ------------------------------------------------------------ the buttons at the right of the menus
+    func toolbar(ui: &gui::Gui, width: f32, h: f32) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        k := ui.scale_of()
+        n := ui.u(30)
+        y := round((h - n) / 2.0)
+        mut x := width - ui.u(8) - n
+        running := a.runner.is_running()
+        for what in [2, 1, 0] {                                       // stop, build, run
+            b := ui.widget_at(canvas::rect(x, y, n, n), keyboard = false)
+            on := what < 2 || running
+            if b.hover && on { c.fill_round(x, y, n, n, ui.u(6), t.widget_hover) }
+            cx := x + n / 2.0
+            cy := y + n / 2.0
+            if what == 0 {
+                green := if is_dark(t) then 0xFF6CC070 as u32 else 0xFF2C8A3B
+                mut j: f32 = 0.0
+                for j < 12.0 * k { c.fill_rect(cx - 5.0 * k + j, cy - (12.0 * k - j) * 0.58, 1.0, (12.0 * k - j) * 1.16, green); j += 1.0 }
+            } else if what == 1 {
+                // a hammer
+                c.line(cx - 5.0 * k, cy + 6.0 * k, cx + 2.0 * k, cy - 2.0 * k, 2.2 * k, t.dim)
+                c.line(cx - 2.5 * k, cy - 5.0 * k, cx + 5.5 * k, cy + 1.5 * k, 4.2 * k, t.text)
+            } else { c.fill_round(cx - 5.0 * k, cy - 5.0 * k, 10.0 * k, 10.0 * k, 2.0 * k, if running then t.danger else canvas::fade(t.dim, 0.35)) }
+            ui.tooltip(if what == 0 then "Run (Shift+F10 or F5)" else if what == 1 then "Build (Ctrl+F9)" else "Stop (Ctrl+F2)")
+            if b.clicked && on { if what == 0 { a.run("run") } else if what == 1 { a.run("build") } else { a.stop_run() } }
+            x -= n + ui.u(2)
+        }
+        w := ui.u(110)
+        ui.begin_at(canvas::rect(x + n - w - ui.u(4), round((h - ui.text_px() * 1.25 - ui.u(12)) / 2.0), w, h))
+        ui.combo(["Debug", "Release"], &a.release)
+        ui.end()
+    }
+
+    // ------------------------------------------------------------ the bottom
+    func bottom_panel(ui: &gui::Gui, r: canvas::Rect) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        f := &ui.font
+        size := ui.text_px()
+        head := round(f.line_height(size) + ui.u(12))
+        c.fill_rect(r.x, r.y, r.w, r.h, t.panel)
+        // the edge that can be pulled
+        s := ui.widget_at(canvas::rect(r.x, r.y - ui.u(3), r.w, ui.u(6)), keyboard = false)
+        if s.hover || s.held { ui.set_cursor(window::Cursor::resize_v) }
+        if s.held && !s.pressed { a.bottom_h = max(90.0, (r.bottom() - s.y) / ui.scale_of()) as i32; ui.redraw() }
+        c.fill_rect(r.x, r.y, r.w, 1.0, if s.hover || s.held then t.accent else t.border)
+        mut errors := 0
+        mut warnings := 0
+        for p in a.problems.as_slice() { if p.warning { warnings += 1 } else { errors += 1 } }
+        bar := ui.widget_at(canvas::rect(r.x, r.y + ui.u(3), r.w, head - ui.u(3)), keyboard = false)
+        mut x := r.x + ui.u(6)
+        for i in 0..4 as i32 {
+            name := match i {
+                0 then if errors + warnings > 0 then "Problems  $(errors + warnings)" else "Problems"
+                1 then "Found"
+                2 then "Run"
+                default then "Terminal"
+            }
+            w := f.width(size, name) + ui.u(24) + (if i == 2 && a.runner.is_running() then ui.u(12) else 0.0)
+            over := bar.hover && bar.x >= x && bar.x < x + w
+            if a.bottom_tab == i { c.fill_rect(x + ui.u(6), r.y + head - ui.u(3), w - ui.u(12), ui.u(2), t.accent) } else if over { c.fill_round(x, r.y + ui.u(4), w, head - ui.u(8), ui.u(5), canvas::fade(t.dim, 0.14)) }
+            c.text(f, size, x + ui.u(12), r.y + (head - f.line_height(size)) / 2.0, name, if a.bottom_tab == i then t.text else t.dim)
+            if i == 2 && a.runner.is_running() { c.fill_circle(x + w - ui.u(13), r.y + head / 2.0, ui.u(3), if is_dark(t) then 0xFF6CC070 else 0xFF2C8A3B) }
+            if bar.pressed && over { a.bottom_tab = i; if i == 3 { if !a.terminal.is_running() { a.start_terminal() }; a.to_terminal = true }; ui.redraw() }
+            x += w
+        }
+        cx := r.right() - ui.u(18)
+        cy := r.y + head / 2.0
+        k := 4.0 * ui.scale_of()
+        if bar.hover && bar.x > cx - ui.u(12) { c.fill_round(cx - ui.u(10), cy - ui.u(10), ui.u(20), ui.u(20), ui.u(4), canvas::fade(t.dim, 0.3)) }
+        c.line(cx - k, cy - k, cx + k, cy + k, 1.4 * ui.scale_of(), t.dim)
+        c.line(cx - k, cy + k, cx + k, cy - k, 1.4 * ui.scale_of(), t.dim)
+        if bar.pressed && bar.x > cx - ui.u(12) { a.show_bottom = false; a.to_editor = true; ui.redraw() }
+        if a.bottom_tab == 1 { s2 := a.found_title; c.text(f, size, x + ui.u(20), r.y + (head - f.line_height(size)) / 2.0, fitting(f, size, s2, cx - x - ui.u(40)), t.dim) }
+
+        view := canvas::rect(r.x, r.y + head, r.w, r.h - head)
+        a.in_terminal = false
+        if a.bottom_tab >= 2 {
+            if a.to_terminal && !ui.covered() { ui.focus_next(); a.to_terminal = false } else if a.to_terminal { ui.redraw() }
+            term := if a.bottom_tab == 2 then &a.runner else &a.terminal
+            h := term.view(ui, view, if a.bottom_tab == 2 then "Shift+F10 or the green arrow runs the program." else "")
+            a.in_terminal = h.focused
+            if a.bottom_tab == 3 && !a.terminal.is_running() && h.focused { for q in h.keys.as_slice() { if q.key == window::Key::enter { a.start_terminal(); break } } }
+            if term.clicked != none { z := term.clicked.unwrap(); a.open_from_terminal(&z) }
+            n := ui.context_menu(["Copy\tCtrl+Shift+C", "Paste\tCtrl+V", "-", "Clear"])
+            if n == 0 { ui.window.set_clipboard(term.marked_text()) }
+            if n == 1 { term.send(ui.window.clipboard().replace("\r\n", "\r").replace("\n", "\r")) }
+            if n == 3 { *mut term.back = 0; term.feed_text("\x1b[3J"); if term.is_running() { term.send("\x0c") } else { term.clear_all() } }
+            return
+        }
+        if a.bottom_tab == 0 { a.problem_list(ui, view) } else { a.hit_list(ui, view) }
+    }
+    func open_from_terminal(z: &Place) {
+        mut path := z.path
+        if !absolute(path) {
+            dir := if a.bottom_tab == 2 then a.run_dir else a.folder
+            path = os::path_join(dir, path)
+            if !os::is_file(path) && a.folder.len > 0 { path = os::path_join(a.folder, z.path) }
+        }
+        if os::is_file(path) { a.go_to(path, at(z.line - 1, z.col - 1)) } else { a.say("There is no file $(z.path)") }
+    }
+    func short_path(path: str) -> str { return if a.folder.len > 0 && inside(path, a.folder) then part(path, a.folder.len + 1, path.len) else path }
+
+    // a list with lines of the same height; gives the line that was clicked, else -1
+    func rows_of(ui: &gui::Gui, view: canvas::Rect, count: usize, scroll: &f32) -> isize {
+        rh := round(ui.font.line_height(ui.text_px()) + ui.u(7))
+        h := ui.widget_at(view, keyboard = false)
+        *mut scroll = ui.scroll_bar(view, rh * count as f32 + ui.u(8), *scroll)
+        a.row_hot = -1
+        if h.hover && h.x < view.right() - ui.u(12) { k := ((h.y - view.y + *scroll) / rh) as isize; if k >= 0 && k < count as isize { a.row_hot = k } }
+        return if h.clicked then a.row_hot else -1
+    }
+    func problem_list(ui: &gui::Gui, view: canvas::Rect) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        f := &ui.font
+        size := ui.text_px()
+        rh := round(f.line_height(size) + ui.u(7))
+        if a.problems.len() == 0 { c.text(f, size, view.x + ui.u(14), view.y + ui.u(8), if a.server.ready then "No problems. Nice." else "The language server is starting...", t.dim); return }
+        mut scroll := a.problem_scroll
+        hit := a.rows_of(ui, view, a.problems.len(), &scroll)
+        a.problem_scroll = scroll
+        before := c.clip()
+        c.set_clip(before.common(view))
+        for i in (scroll / rh) as usize..a.problems.len() {
+            y := round(view.y + rh * i as f32 - scroll)
+            if y > view.bottom() { break }
+            p := a.problems.at(i)
+            if i as isize == a.row_hot { c.fill_rect(view.x, y, view.w, rh, canvas::fade(t.dim, 0.14)) }
+            c.fill_circle(view.x + ui.u(18), y + rh / 2.0, ui.u(4), if p.warning then 0xFFE0A030 else t.danger)
+            ty := y + (rh - f.line_height(size)) / 2.0
+            s := first_line(p.text)
+            x := c.text(f, size, view.x + ui.u(32), ty, fitting(f, size, s, view.w * 0.7), t.text)
+            c.text(f, size, x + ui.u(14), ty, fitting(f, size, "$(a.short_path(p.path)):$(p.from.line + 1)", view.right() - x - ui.u(30)), t.dim)
+        }
+        c.set_clip(before)
+        if hit >= 0 { p := a.problems.at(hit as usize); a.go_to(p.path, p.from) }
+    }
+    func hit_list(ui: &gui::Gui, view: canvas::Rect) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        size := ui.text_px()
+        rh := round(ui.font.line_height(size) + ui.u(7))
+        if a.found.len() == 0 { c.text(&ui.font, size, view.x + ui.u(14), view.y + ui.u(8), if a.found_title.len > 0 then a.found_title else "Ctrl+Shift+F searches all files, Shift+F12 finds the usages of a name.", t.dim); return }
+        mut scroll := a.found_scroll
+        hit := a.rows_of(ui, view, a.found.len(), &scroll)
+        a.found_scroll = scroll
+        before := c.clip()
+        c.set_clip(before.common(view))
+        for i in (scroll / rh) as usize..a.found.len() {
+            y := round(view.y + rh * i as f32 - scroll)
+            if y > view.bottom() { break }
+            h := a.found.at(i)
+            if i as isize == a.row_hot { c.fill_rect(view.x, y, view.w, rh, canvas::fade(t.dim, 0.14)) }
+            ty := y + (rh - ui.font.line_height(size)) / 2.0
+            place := "$(a.short_path(h.path)):$(h.at.line + 1)"
+            x := c.text(&ui.font, size, view.x + ui.u(14), ty, place, t.dim) + ui.u(14)
+            n := blanks(h.text)
+            s := part(h.text, n, h.text.len)
+            if h.at.col >= n && h.at.col - n + h.len <= s.len {
+                x1 := ui.mono.width_of(size, s, 0, h.at.col - n)
+                x2 := ui.mono.width_of(size, s, 0, h.at.col - n + h.len)
+                c.fill_round(x + x1 - 1.0, y + 2.0, x2 - x1 + 2.0, rh - 4.0, ui.u(3), if is_dark(t) then 0xFF6A5420 else 0xFFFFE08A)
+            }
+            code_text(ui, size, x, ty, s, view.w)
+        }
+        c.set_clip(before)
+        if hit >= 0 { h := a.found.at(hit as usize); a.go_to(h.path, h.at) }
+    }
+
+    // ------------------------------------------------------------ dialogs
+    func begin_project() {
+        a.name = ""
+        a.project_kind = 0
+        a.project_git = true
+        if a.project_dir.len == 0 { a.project_dir = os::path_join(os::getenv(if WINDOWS then "USERPROFILE" else "HOME") else ".", "GawinProjects") }
+        a.begin_ask(Ask::project)
+    }
+    func project_dialog(ui: &gui::Gui, first: bool) -> bool {
+        mut done := false
+        ui.begin_dialog("New project", 520)
+        ui.hint("Name")
+        if first { ui.focus_next() }
+        if ui.text_box(&a.name, hint = "my_program") { a.problem = "" }
+        mut enter := ui.submitted()
+        ui.hint("Folder")
+        ui.row([0, 90])
+        ui.text_box(&a.project_dir)
+        if ui.submitted() { enter = true }
+        if ui.button("Browse") { p := gui::pick_folder("Folder for projects"); if p { a.project_dir = p } }
+        ui.hint("What should it be?")
+        ui.radio("A program for the terminal", &a.project_kind, 0)
+        ui.radio("An application with a window", &a.project_kind, 1)
+        ui.radio("A library for other projects", &a.project_kind, 2)
+        ui.space()
+        ui.checkbox("Create a git repository", &a.project_git)
+        name := a.name.trim()
+        if a.problem.len > 0 { ui.colored(a.problem, ui.theme.danger) }
+        else if name.len > 0 && !right_name(name) { ui.colored("Small letters, digits and _ only, and a letter first: it is the name of a module, too.", ui.theme.danger) }
+        else { ui.hint(if name.len > 0 then "Creates $(os::path_join(a.project_dir, name))" else " ") }
+        ui.space()
+        ui.row([0, 0])
+        if ui.button("Cancel") || ui.shortcut("escape") { done = true }
+        else if (ui.main_button("Create") || enter) && name.len > 0 && right_name(name) { done = a.make_project(name) }
+        ui.end()
+        return done
+    }
+    func make_project(name: str) -> bool {
+        dir := full_path(a.project_dir.trim())
+        path := os::path_join(dir, name)
+        if os::is_dir(path) || os::is_file(path) { a.problem = "There is a $(name) already"; return false }
+        os::make_dirs(dir) else { a.problem = "$(dir): $(err)"; return false }
+        mut v: Vector[str]
+        for s in [tool("gwpm"), "-q", "new", name] { v.push_back(s) }
+        if a.project_kind == 2 { v.push_back("--lib") }
+        output_of(v.as_slice(), dir) else { a.problem = err; return false }
+        start := os::path_join(os::path_join(path, "src"), if a.project_kind == 2 then "$(name).gw" else "main.gw")
+        if a.project_kind == 1 { os::write_text(start, WINDOW_TEMPLATE.replace("NAME", name)) else { a.problem = err; return false } }
+        if a.project_git { out := output_of(["git", "init", "-q"], path)
+            match out {
+                !!e then { a.say("Created without git: $(first_line(e))") }
+                _ then { }
+            }
+         }
+        a.open_folder(path)
+        a.open_dirs.insert(os::path_join(path, "src"))
+        a.refresh()
+        a.open(start)
+        return true
+    }
+    func hunt_dialog(ui: &gui::Gui, first: bool) -> bool {
+        mut done := false
+        ui.begin_dialog("Find in files", 480)
+        if first { ui.focus_next() }
+        ui.text_box(&a.hunt.what, hint = "Text")
+        enter := ui.submitted()
+        ui.row([130, 0])
+        ui.checkbox("Match case", &a.hunt.exact)
+        ui.checkbox("Whole word", &a.hunt.whole)
+        ui.space()
+        ui.row([0, 0])
+        if ui.button("Cancel") || ui.shortcut("escape") { done = true }
+        else if (ui.main_button("Find") || enter) && a.hunt.what.len > 0 { a.begin_hunt(); done = true }
+        ui.end()
+        return done
+    }
+    func symbol_dialog(ui: &gui::Gui, first: bool) -> bool {
+        if a.hits_for != a.name {
+            a.hits_for = a.name
+            mut v: Vector[str]
+            mut w: Vector[usize]
+            for i in 0..a.outline.len() {
+                s := a.outline.at(i)
+                if item_points(s.name, a.name) == 0 { continue }
+                mut space := ""
+                if a.name.len == 0 { for k in 0..s.depth { space = "$(space)      " } }
+                v.push_back("$(space)$(s.name)$(if s.detail.len > 0 then "    $(first_line(s.detail))" else "")")
+                w.push_back(i)
+            }
+            a.hit = if v.len() > 0 then 0 else -1
+            a.hits = v
+            a.hit_of = w
+        }
+        mut done := false
+        ui.begin_dialog("Go to symbol", 560)
+        if first { ui.focus_next() }
+        n := a.hits.len() as i32
+        if ui.shortcut("down") && a.hit + 1 < n { a.hit += 1 }
+        if ui.shortcut("up") && a.hit > 0 { a.hit -= 1 }
+        ui.text_box(&a.name, hint = "Part of its name")
+        mut go := ui.submitted()
+        if ui.list(a.hits.as_slice(), &a.hit, 330) { go = true }
+        if ui.shortcut("escape") { done = true }
+        if go && a.hit >= 0 && a.hit < n { done = true; a.remember_spot(); d := a.doc(); d.go(d.ending_of(a.outline.at(a.hit_of.at(a.hit as usize)).at), false); *mut d.middle = true }
+        ui.end()
+        return done
+    }
+}
+func has_windows(text: str) -> bool { return text.find("import gui") != none || text.find("import window") != none }

@@ -15,6 +15,8 @@ func stem_of(p: str) -> str { f := file_name(p); d := f.rfind(".") else { return
 func short_file(f: str) -> str { return file_name(f) }
 func same_name(a: str, b: str) -> bool { return a.to_lower() == b.to_lower() }
 
+func is_system_folder(n: str) -> bool { l := n.to_lower(); return l == "windows" || l == "linux" || l == "macos" || l == "browser" || l == "none" }
+
 // file name patterns: `*`, `?`, `[abc]`, `[a-z]`, `[!x]`; case does not matter
 func glob_match(pattern: str, name: str) -> bool {
     p := pattern.to_lower()
@@ -64,6 +66,18 @@ for *mut c: Compiler => {
     func is_std(path: str) -> bool {
         f := to_slash(path)
         return f.contains("/std/") || f.starts_with("std/") || (c.std_dir.len > 0 && f.starts_with(to_slash(c.std_dir)))
+    }
+    // the files that can hold more of the module of `path`
+    func beside(path: str) -> Vector[str] {
+        dir := dir_of(path)
+        home := if is_system_folder(file_name(dir)) then dir_of(dir) else dir
+        mut v := c.list_gw(home, false)
+        for s in ["windows", "linux", "macos", "browser", "none"] {
+            if s.to_utf8() != c.tg.os.to_lower() && !(home != dir && same_name(s, file_name(dir))) { continue }
+            sub := child(home, s.to_utf8(), true)
+            if sub.len > 0 { for f in c.list_gw(sub, false) { v.push_back(f) } }
+        }
+        return v
     }
     func skip_for_target(path: str) -> bool {
         l := to_slash(path).to_lower()
@@ -130,6 +144,7 @@ for *mut c: Compiler => {
         if !c.loaded.insert(key) { return }
         if c.rec.on { c.rec.files.push_back(path) }
         src := c.read_source(path) else { return !!Error(err) }
+        if src.contains("//@CHECKED") { c.checked_std.insert(path) }          // a std file with the rules of ordinary programs
         lx := lex(src, path) else { return !!Error(err) }
         mut p := new_parser(lx, path, take(&c.ast))
         u := p.parse_unit()
@@ -150,9 +165,10 @@ for *mut c: Compiler => {
         c.units.push_back(u)
         c.collect(&items, path) else { return !!Error(err) }
         imports := take(&c.pending)
-        // a module is all of its files: the other files in this folder that declare the same module come with it
-        if user && mine.len() > 0 {
-            for f in c.list_gw(dir_of(path), false) {
+        // a module is all of its files: the others in this folder that declare the same module come with it, and those in the folder
+        // of the target below it (windows/, linux/, macos/, browser/, none/). A file in such a folder belongs to the folder above.
+        if mine.len() > 0 && !to_slash(path).contains("/win32/") {
+            for f in c.beside(path) {
                 if c.skip_for_target(f) || c.loaded.contains(c.canon(f)) { continue }
                 theirs := c.declared_modules(f) else { return !!Error(err) }
                 mut same := false
@@ -177,6 +193,7 @@ for *mut c: Compiler => {
         last := segs.as_slice()[segs.len() - 1]
         mut got: Vector[Text]
         mut found: usize = 0
+        me := c.canon(from_file)
         mut dirs: Vector[str]
         dirs.push_back(from_dir)
         for d in c.include_dirs { dirs.push_back(d) }
@@ -198,6 +215,7 @@ for *mut c: Compiler => {
                 }
             }
             for f in c.list_gw(d, false) {
+                if c.canon(f) == me { continue }          // json.gw may `import json` of std: a file does not mean itself
                 if segs.len() == 1 && same_name(stem_of(f), "$(last)") { found += c.take_file(f, &got) else { return !!Error(err) }; continue }
                 ms := c.declared_modules(f) else { return !!Error(err) }
                 if has_text(&ms, full) { found += c.take_file(f, &got) else { return !!Error(err) } }
@@ -376,12 +394,12 @@ for *mut c: Compiler => {
                     *mut d.file = file
                     if d.is_guarded { c.any_guarded = true }
                     // `str` is built into the compiler (with the same layout)
-                    if !(d.name == "str" && d.is_std_type) { c.name_twice("struct", d.name, d.module_name, file, it.pos); c.structs.add(d.name, d.module_name, file, id) }
+                    if !(d.name == "str" && d.is_std_type) { c.name_twice("struct", d.name, d.module_name, file, it.pos); c.structs.add(d.name, d.module_name, file, id, d.is_pub) }
                 }
-                ItemData::Enum(id) then { d := c.ast.enums.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice("enum", d.name, d.module_name, file, it.pos); c.enums.add(d.name, d.module_name, file, id) }
-                ItemData::Variant(id) then { d := c.ast.variants.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice("variant", d.name, d.module_name, file, it.pos); c.variants.add(d.name, d.module_name, file, id) }
-                ItemData::Alias(id) then { d := c.ast.aliases.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; if !c.names_itself(d) { c.name_twice("type", d.name, d.module_name, file, it.pos) }; c.aliases.add(d.name, d.module_name, file, id) }
-                ItemData::Const(id) then { d := c.ast.consts.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice(if d.is_var then "global" else "constant", d.name, d.module_name, file, it.pos); c.consts.add(d.name, d.module_name, file, id) }
+                ItemData::Enum(id) then { d := c.ast.enums.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice("enum", d.name, d.module_name, file, it.pos); c.enums.add(d.name, d.module_name, file, id, d.is_pub) }
+                ItemData::Variant(id) then { d := c.ast.variants.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice("variant", d.name, d.module_name, file, it.pos); c.variants.add(d.name, d.module_name, file, id, d.is_pub) }
+                ItemData::Alias(id) then { d := c.ast.aliases.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; if !c.names_itself(d) { c.name_twice("type", d.name, d.module_name, file, it.pos) }; c.aliases.add(d.name, d.module_name, file, id, d.is_pub) }
+                ItemData::Const(id) then { d := c.ast.consts.at(id); *mut d.module_name = c.declared_name(norm_mod(d.module_name), in_std); *mut d.file = file; c.name_twice(if d.is_var then "global" else "constant", d.name, d.module_name, file, it.pos); c.consts.add(d.name, d.module_name, file, id, d.is_pub) }
                 ItemData::Receiver(inner) then { c.collect(&inner, file) else { return !!Error(err) } }
                 ItemData::Trait(id) then { c.add_trait(id, file) }
                 ItemData::Stop(x) then { m := c.ct_string(x, file) else { return !!Error(err) }; return !!Error(diag(file, it.pos, "$(m)")) }

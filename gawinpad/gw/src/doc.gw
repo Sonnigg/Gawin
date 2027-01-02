@@ -1,0 +1,707 @@
+// A text that is edited: its lines, the caret, undo, finding, and how it stands in its file. Nothing here draws anything.
+module pad
+import core::vector
+import core::sort
+import canvas
+import os
+
+struct Pos { line: usize  col: usize }                    // col: units of str, not letters
+struct Range { from: Pos  to: Pos }
+struct Rows { first: usize  last: usize }
+func at(line: usize, col: usize) -> Pos { return Pos { line: line, col: col } }
+func same(a: Pos, b: Pos) -> bool { return a.line == b.line && a.col == b.col }
+func less(a: Pos, b: Pos) -> bool { return a.line < b.line || (a.line == b.line && a.col < b.col) }
+func first_of(a: Pos, b: Pos) -> Pos { return if less(b, a) then b else a }
+func last_of(a: Pos, b: Pos) -> Pos { return if less(b, a) then a else b }
+
+// one change: at `where`, `old` became `new`. Changes with the same number are undone together
+struct Edit { from: Pos  to: Pos  new: str }               // for the language server: what was put where, one after the other
+struct Closer { line: usize  left: usize  what: u32 }        // so many letters are after it in its line
+struct Change { where: Pos  old: str  new: str  group: u64  caret: Pos  mark: Pos }
+
+struct Doc {
+    used: bool                  // false: this tab was closed, its place is free
+    path: str                   // "": it has no file yet
+    number: i32                 // ... then it is "Untitled 1"
+    lines: Vector[str]          // never empty
+    caret: Pos
+    mark: Pos                   // the other end of what is marked
+    goal: f32                   // where up and down want to go, in pixels; -1: where the caret is
+    steps: Vector[Change]       // what was changed, for undo
+    done: usize                 // so many of them are in the text; the others, up to `known`, were undone
+    known: usize
+    group: u64
+    typing: bool                // the next letter belongs to the last change
+    saved_at: isize             // so many changes were made when it was saved (-1: that text cannot come back)
+    version: u64                // goes up with every change of the text
+    crlf: bool                  // lines end with \r\n in the file
+    bom: bool
+    tabs: bool                  // Tab writes a tab, not four spaces
+    time: u64                   // of the file, when it was read or written
+    asked_time: u64             // ... for which the user was told that it has changed
+    scroll: f32
+    scroll_x: f32
+    longest: f32                // the longest line that was seen last, in pixels
+    show: bool                  // scroll to the caret
+    middle: bool                // ... and put it into the middle
+    blink: u64
+    kind: Lang
+    states: Vector[u8]          // for colours: does a line begin inside of a comment?
+    states_ok: usize            // so many of them are right
+    // ---- the language server
+    known_there: bool           // it has this text
+    edits: Vector[Edit]         // what it has not heard of yet
+    number_there: i64
+    // ---- where things were drawn, for what is shown beside them
+    caret_x: f32
+    caret_y: f32
+    line_h: f32
+    left: f32                   // where column 0 is
+    mouse: Pos                  // the mouse is on this letter
+    mouse_on: bool
+    list_open: bool             // up, down, Enter, Tab and Escape belong to a list
+    closers: Vector[Closer]     // the ) ] and " that came by themselves, in this line: typing them goes over them
+    blocks: Vector[usize]       // the } lines that came by themselves, counted from the end of the text
+    enter_free: bool            // ... but Enter does not: what is typed is the whole name already
+    run_line: isize             // the arrow beside this line was clicked; -1: none
+}
+
+func empty_doc() -> Doc {
+    mut d := Doc { used: true, path: "", goal: -1.0, blink: os::monotonic_ns(), kind: Lang::gawin, .. }
+    d.lines.push_back("")
+    return d
+}
+
+// ---------------------------------------------------------------- units and letters
+func unit(s: str, i: usize) -> u32 { return s.units()[i] as u32 }
+func is_word(c: u32) -> bool { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128 }
+func part(s: str, from: usize, to: usize) -> str { return if from >= to then "" else s.substr(from, to as isize) }
+func letter_before(s: str, i: usize) -> usize { mut k := if i > 0 then i - 1 else 0; for canvas::in_char(s, k) { k -= 1 }; return k }
+func letter_after(s: str, i: usize) -> usize { mut k := if i < s.len then i + 1 else s.len; for canvas::in_char(s, k) { k += 1 }; return k }
+func lower(c: u32) -> u32 { return if c >= 65 && c <= 90 then c + 32 else c }
+func blanks(s: str) -> usize { mut n: usize = 0; for n < s.len && (unit(s, n) == 32 || unit(s, n) == 9) { n += 1 }; return n }
+
+// where `what` stands in s from `start` on
+func find_in(s: str, what: str, start: usize, exact: bool, whole: bool) -> ?usize {
+    a := s.units()
+    b := what.units()
+    if b.len == 0 { return none }
+    mut i := start
+    for i + b.len <= a.len {
+        mut k: usize = 0
+        for k < b.len && (a[i + k] == b[k] || (!exact && lower(a[i + k] as u32) == lower(b[k] as u32))) { k += 1 }
+        if k == b.len && (!whole || ((i == 0 || !is_word(a[i - 1] as u32)) && (i + k == a.len || !is_word(a[i + k] as u32)))) { return i }
+        i += 1
+    }
+    return none
+}
+
+func later_first(a: &Edit, b: &Edit) -> bool { return less(b.from, a.from) }
+func is_utf8(b: []u8) -> bool {
+    mut i: usize = 0
+    for i < b.len {
+        c := b[i] as u32
+        n: usize = if c < 0x80 then 0 else if c >= 0xC2 && c < 0xE0 then 1 else if c >= 0xE0 && c < 0xF0 then 2 else if c >= 0xF0 && c < 0xF5 then 3 else 9
+        if n == 9 || i + n >= b.len + (if n == 0 then 1 as usize else 0) { return false }
+        for k in 1..n + 1 { if b[i + k] as u32 & 0xC0 != 0x80 { return false } }
+        if n == 2 && ((c == 0xE0 && b[i + 1] < 0xA0) || (c == 0xED && b[i + 1] >= 0xA0)) { return false }          // too long, or half of a pair
+        if n == 3 && ((c == 0xF0 && b[i + 1] < 0x90) || (c == 0xF4 && b[i + 1] >= 0x90)) { return false }
+        i += n + 1
+    }
+    return true
+}
+
+for *mut d: Doc => {
+    func line(i: usize) -> str { return d.lines.at(i) }
+    func name() -> str { return if d.path.len > 0 then os::base_name(d.path) else "Untitled $(d.number)" }
+    func dirty() -> bool { return d.saved_at != d.done as isize }
+    func marked() -> bool { return !same(d.caret, d.mark) }
+    func low() -> Pos { return first_of(d.caret, d.mark) }
+    func high() -> Pos { return last_of(d.caret, d.mark) }
+    func end() -> Pos { n := d.lines.len() - 1; return at(n, d.line(n).len) }
+    func ending_of(p: Pos) -> Pos {                      // p, or the nearest place that there is
+        l := if p.line < d.lines.len() then p.line else d.lines.len() - 1
+        s := d.line(l)
+        mut c := if p.col < s.len then p.col else s.len
+        for canvas::in_char(s, c) { c -= 1 }
+        return at(l, c)
+    }
+
+    // the text between two places, with \n
+    func text(from: Pos, to: Pos) -> str {
+        if from.line == to.line { return part(d.line(from.line), from.col, to.col) }
+        mut all: String
+        s := d.line(from.line)
+        all.push_str(part(s, from.col, s.len))
+        for i in from.line + 1..to.line { all.push_str("\n"); all.push_str(d.line(i)) }
+        all.push_str("\n")
+        all.push_str(part(d.line(to.line), 0, to.col))
+        return all.as_str().to_own()
+    }
+    func all_text() -> str { return d.text(at(0, 0), d.end()) }
+
+    // puts `new` in the place of what is between two places; gives its end
+    func put(from: Pos, to: Pos, new: str) -> Pos {
+        head := part(d.line(from.line), 0, from.col)
+        last := d.line(to.line)
+        tail := part(last, to.col, last.len)
+        d.version += 1
+        if d.known_there { d.edits.push_back(Edit { from: from, to: to, new: new.to_own() }) }
+        if from.line < d.states_ok { d.states_ok = from.line + 1 }
+        if from.line == to.line && new.find("\n") == none {
+            d.lines.as_slice()[from.line] = head + new + tail
+            return at(from.line, from.col + new.len)
+        }
+        pieces := new.split('\n')
+        n := pieces.len()
+        mut v := Vector[str]::new(d.lines.len() + n) else { panic(err) }
+        for i in 0..from.line { v.push_back(d.lines.at(i)) }
+        for i in 0..n {
+            p := pieces.at(i).to_own()
+            v.push_back(if i == 0 && n == 1 then head + p + tail else if i == 0 then head + p else if i == n - 1 then p + tail else p)
+        }
+        for i in to.line + 1..d.lines.len() { v.push_back(d.lines.at(i)) }
+        d.lines = v
+        return at(from.line + n - 1, (if n == 1 then from.col else 0) + pieces.at(n - 1).len)
+    }
+
+    // every change of the text by the user goes through here, so that it can be undone. same_step: together with the change before it
+    func change(from: Pos, to: Pos, new: str, typing: bool = false, same_step: bool = false) {
+        old := d.text(from, to)
+        if old == new { d.caret = to; d.mark = to; d.typing = false; d.moved(); return }
+        if d.saved_at > d.done as isize { d.saved_at = -1 }                         // what was saved had been undone, and that is forgotten now
+        before := d.caret
+        before_mark := d.mark
+        end := d.put(from, to, new)
+        // one letter after the other is one step
+        n := d.done
+        mut joined := false
+        if typing && d.typing && n > 0 && old.len == 0 && d.saved_at != n as isize {
+            l := &d.steps.as_slice()[n - 1]
+            if l.old.len == 0 && l.where.line == from.line && l.where.col + l.new.len == from.col && l.new.find("\n") == none {
+                joined_text := l.new + new
+                *mut l.new = joined_text
+                joined = true
+            }
+        }
+        if !joined {
+            if !same_step { d.group += 1 }
+            c := Change { where: from, old: old, new: new.to_own(), group: d.group, caret: before, mark: before_mark }
+            if n < d.steps.len() { d.steps.as_slice()[n] = c } else { d.steps.push_back(c) }
+            d.done = n + 1
+        }
+        d.known = d.done
+        d.typing = typing
+        d.caret = end
+        d.mark = end
+        d.moved()
+    }
+    func moved() { d.goal = -1.0; d.show = true; d.blink = os::monotonic_ns() }
+
+    func step_back() -> bool {
+        if d.done == 0 { return false }
+        group := d.steps.at(d.done - 1).group
+        for d.done > 0 && d.steps.at(d.done - 1).group == group {
+            d.done -= 1
+            c := d.steps.at(d.done)
+            d.put(c.where, d.after(c.where, c.new), c.old)
+            d.caret = c.caret
+            d.mark = c.mark
+        }
+        d.typing = false
+        d.moved()
+        return true
+    }
+    func step_again() -> bool {
+        if d.done >= d.known { return false }
+        group := d.steps.at(d.done).group
+        for d.done < d.known && d.steps.at(d.done).group == group {
+            c := d.steps.at(d.done)
+            end := d.put(c.where, d.after(c.where, c.old), c.new)
+            d.caret = end
+            d.mark = end
+            d.done += 1
+        }
+        d.typing = false
+        d.moved()
+        return true
+    }
+    // where a text ends that begins at p
+    func after(p: Pos, s: str) -> Pos {
+        mut line := p.line
+        mut col := p.col
+        u := s.units()
+        for i in 0..u.len { if u[i] as u32 == 10 { line += 1; col = 0 } else { col += 1 } }
+        return at(line, col)
+    }
+
+    // ------------------------------------------------------------ what the keys do
+    func type_text(s: str, typing: bool = false) { d.change(d.low(), d.high(), s, typing) }
+    func go(p: Pos, marking: bool) { d.caret = p; if !marking { d.mark = p }; d.typing = false; d.moved() }
+
+    func left(p: Pos) -> Pos {
+        if p.col > 0 { return at(p.line, letter_before(d.line(p.line), p.col)) }
+        return if p.line > 0 then at(p.line - 1, d.line(p.line - 1).len) else p
+    }
+    func right(p: Pos) -> Pos {
+        s := d.line(p.line)
+        if p.col < s.len { return at(p.line, letter_after(s, p.col)) }
+        return if p.line + 1 < d.lines.len() then at(p.line + 1, 0) else p
+    }
+    func word_left(p: Pos) -> Pos {
+        if p.col == 0 { return d.left(p) }
+        s := d.line(p.line)
+        mut k := p.col
+        for k > 0 && (unit(s, k - 1) == 32 || unit(s, k - 1) == 9) { k -= 1 }
+        if k > 0 {
+            word := is_word(unit(s, k - 1))
+            for k > 0 && unit(s, k - 1) != 32 && unit(s, k - 1) != 9 && is_word(unit(s, k - 1)) == word { k -= 1 }
+        }
+        return at(p.line, k)
+    }
+    func word_right(p: Pos) -> Pos {
+        s := d.line(p.line)
+        if p.col >= s.len { return d.right(p) }
+        mut k := p.col
+        word := is_word(unit(s, k))
+        for k < s.len && unit(s, k) != 32 && unit(s, k) != 9 && is_word(unit(s, k)) == word { k += 1 }
+        for k < s.len && (unit(s, k) == 32 || unit(s, k) == 9) { k += 1 }
+        return at(p.line, k)
+    }
+    func home(p: Pos) -> Pos { n := blanks(d.line(p.line)); return at(p.line, if p.col == n then 0 else n) }       // first to the text, then to the edge
+
+    // the word around p
+    func word_at(p: Pos) -> Range {
+        s := d.line(p.line)
+        mut a := p.col
+        mut b := p.col
+        for a > 0 && is_word(unit(s, a - 1)) { a -= 1 }
+        for b < s.len && is_word(unit(s, b)) { b += 1 }
+        return Range { from: at(p.line, a), to: at(p.line, b) }
+    }
+
+    // is a name there, and not a keyword, a number, a word in a comment or in a text
+    func is_name(p: Pos) -> bool {
+        w := d.word_at(p)
+        if same(w.from, w.to) || p.line >= d.lines.len() { return false }
+        s := d.line(p.line)
+        first := unit(s, w.from.col)
+        if first >= 48 && first <= 57 { return false }
+        mut from: usize = 0
+        for q in color_line(s, d.kind, p.line < d.states.len() && d.states.at(p.line) == 1).pieces.as_slice() {
+            if w.from.col >= from && w.from.col < from + q.len { return q.ink != Ink::comment && q.ink != Ink::string && q.ink != Ink::number && q.ink != Ink::keyword }
+            from += q.len
+        }
+        return true
+    }
+    func one_indent() -> str { return if d.tabs then "\t" else "    " }
+    func enter() {
+        p := d.low()
+        s := d.line(p.line)
+        n := blanks(s)
+        space := part(s, 0, if n < p.col then n else p.col)
+        mut k := p.col
+        for k > 0 && (unit(s, k - 1) == 32 || unit(s, k - 1) == 9) { k -= 1 }
+        opens := k > 0 && (unit(s, k - 1) == 123 || unit(s, k - 1) == 91 || unit(s, k - 1) == 40)           // { [ (
+        h := d.high()
+        rest := d.line(h.line)
+        closes := opens && h.col < rest.len && (unit(rest, h.col) == 125 || unit(rest, h.col) == 93 || unit(rest, h.col) == 41)
+        if opens && unit(s, k - 1) == 123 && !d.marked() && d.kind != Lang::plain && p.col >= s.len && !d.is_closed(p.line, n) {       // the } comes by itself
+            d.type_text("\n" + space + d.one_indent() + "\n" + space + "}")
+            line := p.line + 1
+            d.caret = at(line, d.line(line).len)
+            d.mark = d.caret
+            d.blocks.push_back(d.lines.len() - line - 1)
+            return
+        }
+        if closes {                                                    // {|}: the bracket goes below, and the caret between them
+            d.type_text("\n" + space + d.one_indent() + "\n" + space)
+            line := p.line + 1
+            d.caret = at(line, d.line(line).len)
+            d.mark = d.caret
+            return
+        }
+        d.type_text("\n" + space + (if opens then d.one_indent() else ""))
+    }
+    // is there a } for the { that the line ends with: the next one that is left over, as far in as the line
+    func is_closed(line: usize, indent: usize) -> bool {
+        mut deep := 0
+        mut inside := false
+        for i in line + 1..d.lines.len() {
+            if i > line + 20000 { return true }
+            s := d.line(i)
+            colors := color_line(s, d.kind, inside)
+            inside = colors.goes_on
+            mut k: usize = 0
+            for q in colors.pieces.as_slice() {
+                if q.ink != Ink::comment && q.ink != Ink::string { for j in k..k + q.len { c := unit(s, j); if c == 123 { deep += 1 } else if c == 125 { if deep == 0 { return blanks(s) == indent }; deep -= 1 } } }
+                k += q.len
+            }
+        }
+        return false
+    }
+    // } in an empty line right above a } that came by itself: that is the one
+    func over_block() -> bool {
+        p := d.caret
+        if p.line + 1 >= d.lines.len() || d.line(p.line + 1).trim() != "}" { return false }
+        left := d.lines.len() - p.line - 1
+        mut v: Vector[usize]
+        mut found := false
+        for x in d.blocks.as_slice() { if x == left { found = true; break }; v.push_back(x) }
+        if !found { return false }
+        d.blocks = v
+        d.change(at(p.line, 0), at(p.line + 1, 0), "")
+        d.caret = at(p.line, d.line(p.line).len)
+        d.mark = d.caret
+        return true
+    }
+    // a letter that was typed; a closing bracket at the beginning of a line goes back one step
+    func letter(s: str) {
+        p := d.low()
+        l := d.line(p.line)
+        if (s == "}" || s == "]" || s == ")") && !d.marked() && p.col > 0 && blanks(l) == l.len && p.col == l.len {
+            if s == "}" && d.over_block() { return }
+            open_at := d.opening(p, if s == "}" then 123 else if s == "]" then 91 else 40, unit(s, 0))
+            if open_at {
+                o := d.line(open_at.line)
+                d.change(at(p.line, 0), p, part(o, 0, blanks(o)) + s)
+                return
+            }
+        }
+        if s.len == 1 && d.kind != Lang::plain && d.other_half(unit(s, 0), s) { return }
+        d.type_text(s, true)
+    }
+    // ( [ and " bring their other half; true: done
+    func other_half(c: u32, s: str) -> bool {
+        if d.marked() { return false }
+        p := d.caret
+        l := d.line(p.line)
+        next := if p.col < l.len then unit(l, p.col) else 0
+        if c == 41 || c == 93 || c == 34 {
+            n := d.closers.len()
+            if n > 0 && next == c {
+                k := d.closers.at(n - 1)
+                if k.line == p.line && k.what == c && k.left == l.len - p.col { d.drop_closer(); d.caret = at(p.line, p.col + 1); d.mark = d.caret; d.moved(); return true }
+            }
+            if c != 34 { return false }
+        }
+        if c != 40 && c != 91 && c != 34 { return false }
+        if next != 0 && next != 32 && next != 41 && next != 93 && next != 125 && next != 44 && next != 59 && next != 34 { return false }
+        // inside of a text only $( has another half, in a comment nothing
+        before := if p.col > 0 then unit(l, p.col - 1) else 0
+        colors := color_line(part(l, 0, p.col), d.kind, p.line < d.states.len() && d.states.at(p.line) == 1)
+        if colors.pieces.len() > 0 {
+            last := colors.pieces.at(colors.pieces.len() - 1)
+            if last.ink == Ink::comment { return false }
+            if last.ink == Ink::string && (last.len == 1 || before != 34) && !(c == 40 && before == 36) { return false }
+        }
+        if c == 34 && (next == 34 || before == 34 || is_word(before)) { return false }
+        d.type_text(s, true)
+        q := d.caret
+        d.change(q, q, if c == 40 then ")" else if c == 91 then "]" else s, false, true)
+        d.caret = q
+        d.mark = q
+        d.expect_closer(if c == 40 then 41 else if c == 91 then 93 else 34)
+        return true
+    }
+    func expect_closer(what: u32) {
+        if d.closers.len() > 0 && d.closers.at(0).line != d.caret.line { mut none_left: Vector[Closer]; d.closers = none_left }
+        d.closers.push_back(Closer { line: d.caret.line, left: d.line(d.caret.line).len - d.caret.col, what: what })
+    }
+    func drop_closer() {
+        mut v: Vector[Closer]
+        for i in 0..d.closers.len() - 1 { v.push_back(d.closers.at(i)) }
+        d.closers = v
+    }
+    // Backspace between two halves takes both
+    func empty_pair() -> bool {
+        n := d.closers.len()
+        p := d.caret
+        l := d.line(p.line)
+        if n == 0 || d.marked() || p.col == 0 || p.col >= l.len { return false }
+        k := d.closers.at(n - 1)
+        a := unit(l, p.col - 1)
+        if k.line != p.line || k.left != l.len - p.col || unit(l, p.col) != k.what || !((a == 40 && k.what == 41) || (a == 91 && k.what == 93) || (a == 34 && k.what == 34)) { return false }
+        d.drop_closer()
+        d.change(at(p.line, p.col - 1), at(p.line, p.col + 1), "")
+        return true
+    }
+    // the open bracket for a closing one at p (only text, comments count too)
+    func opening(p: Pos, opens: u32, closes: u32) -> ?Pos {
+        mut deep := 0
+        mut line := p.line
+        mut col := p.col
+        mut seen := 0
+        for seen < 4000 {
+            s := d.line(line)
+            for col > 0 {
+                col -= 1
+                c := unit(s, col)
+                if c == closes { deep += 1 }
+                if c == opens { if deep == 0 { return at(line, col) }; deep -= 1 }
+            }
+            if line == 0 { return none }
+            line -= 1
+            col = d.line(line).len
+            seen += 1
+        }
+        return none
+    }
+    func closing(p: Pos, opens: u32, closes: u32) -> ?Pos {
+        mut deep := 0
+        mut line := p.line
+        mut col := p.col
+        mut seen := 0
+        for seen < 4000 {
+            s := d.line(line)
+            for col < s.len {
+                c := unit(s, col)
+                if c == opens { deep += 1 }
+                if c == closes { if deep == 0 { return at(line, col) }; deep -= 1 }
+                col += 1
+            }
+            if line + 1 >= d.lines.len() { return none }
+            line += 1
+            col = 0
+            seen += 1
+        }
+        return none
+    }
+
+    // the lines that are marked: first and last. A mark that ends at the beginning of a line does not count that line
+    func rows() -> Rows {
+        a := d.low()
+        b := d.high()
+        return Rows { first: a.line, last: if b.line > a.line && b.col == 0 then b.line - 1 else b.line }
+    }
+    // puts other lines in the place of these, and keeps them marked
+    func put_rows(a: usize, b: usize, new: str, keep: bool) {
+        caret := d.caret
+        mark := d.mark
+        d.change(at(a, 0), at(b, d.line(b).len), new)
+        if keep {
+            n := d.after(at(a, 0), new).line
+            d.mark = at(a, 0)
+            d.caret = at(n, d.line(n).len)
+        } else { d.caret = d.ending_of(caret); d.mark = d.ending_of(mark) }
+        d.moved()
+    }
+    func indent(back: bool) {
+        rows := d.rows()
+        a := rows.first
+        b := rows.last
+        was := d.marked()
+        caret := d.caret
+        if !was && !back { d.type_text(d.one_indent()); return }
+        mut all: String
+        mut first: usize = 0
+        for i in a..b + 1 {
+            s := d.line(i)
+            if i > a { all.push_str("\n") }
+            if back {
+                mut n: usize = 0
+                if s.len > 0 && unit(s, 0) == 9 { n = 1 } else { for n < 4 && n < s.len && unit(s, n) == 32 { n += 1 } }
+                if i == a { first = n }
+                all.push_str(part(s, n, s.len))
+            } else { if s.len > 0 { all.push_str(d.one_indent()) }; all.push_str(s) }
+        }
+        new := all.as_str().to_own()
+        if new == d.text(at(a, 0), at(b, d.line(b).len)) { return }
+        d.put_rows(a, b, new, was)
+        if !was { d.caret = at(a, if caret.col > first then caret.col - first else 0); d.mark = d.caret }
+    }
+    // writes // before the marked lines, or takes it away when all of them have it
+    func comment(sign: str) {
+        rows := d.rows()
+        a := rows.first
+        b := rows.last
+        was := d.marked()
+        mut all_have := true
+        mut edge: usize = 100000
+        for i in a..b + 1 {
+            s := d.line(i)
+            n := blanks(s)
+            if n == s.len { continue }
+            if n < edge { edge = n }
+            if !part(s, n, s.len).starts_with(sign) { all_have = false }
+        }
+        if edge == 100000 { return }
+        mut all: String
+        for i in a..b + 1 {
+            s := d.line(i)
+            n := blanks(s)
+            if i > a { all.push_str("\n") }
+            if n == s.len { all.push_str(s); continue }
+            if all_have {
+                mut from := n + sign.len
+                if from < s.len && unit(s, from) == 32 { from += 1 }
+                all.push_str(part(s, 0, n))
+                all.push_str(part(s, from, s.len))
+            } else { all.push_str(part(s, 0, edge)); all.push_str(sign); all.push_str(" "); all.push_str(part(s, edge, s.len)) }
+        }
+        d.put_rows(a, b, all.as_str().to_own(), was)
+    }
+    // moves the marked lines up or down
+    func move_rows(down: bool) {
+        rows := d.rows()
+        a := rows.first
+        b := rows.last
+        if (down && b + 1 >= d.lines.len()) || (!down && a == 0) { return }
+        mine := d.text(at(a, 0), at(b, d.line(b).len))
+        caret := d.caret
+        mark := d.mark
+        if down { d.change(at(a, 0), at(b + 1, d.line(b + 1).len), d.line(b + 1) + "\n" + mine) }
+        else { d.change(at(a - 1, 0), at(b, d.line(b).len), mine + "\n" + d.line(a - 1)) }
+        d.caret = at(if down then caret.line + 1 else caret.line - 1, caret.col)
+        d.mark = at(if down then mark.line + 1 else mark.line - 1, mark.col)
+        d.moved()
+    }
+    func double_rows() {
+        rows := d.rows()
+        a := rows.first
+        b := rows.last
+        caret := d.caret
+        end := at(b, d.line(b).len)
+        d.change(end, end, "\n" + d.text(at(a, 0), end))
+        d.caret = at(caret.line + b + 1 - a, caret.col)
+        d.mark = d.caret
+        d.moved()
+    }
+
+    // several changes of the text as it is now, as one step; they do not overlap
+    func change_all(list: &Vector[Edit]) {
+        v := list.clone()
+        core::sort::sort_with(v.as_slice(), later_first)
+        caret := d.caret
+        mut first := true
+        for e in v.as_slice() {
+            a := d.ending_of(e.from)
+            b := d.ending_of(e.to)
+            if e.to.line >= d.lines.len() && e.from.line == 0 && e.from.col == 0 { d.change(a, d.end(), e.new, same_step = !first) }
+            else { d.change(a, b, e.new, same_step = !first) }
+            first = false
+        }
+        d.caret = d.ending_of(caret)
+        d.mark = d.caret
+        d.moved()
+    }
+
+    // ------------------------------------------------------------ finding
+    // the next one after p, or before it; begins again at the other end
+    func find_next(p: Pos, what: str, exact: bool, whole: bool, back: bool) -> ?Pos {
+        if what.len == 0 { return none }
+        n := d.lines.len()
+        for step in 0..n + 1 {
+            i := if back then (p.line + n * 2 - step) % n else (p.line + step) % n
+            s := d.line(i)
+            if !back {
+                k := find_in(s, what, if step == 0 then p.col else 0, exact, whole)
+                if k { return at(i, k) }
+            } else {
+                mut best: ?usize = none
+                mut from: usize = 0
+                for {
+                    k := find_in(s, what, from, exact, whole) else { break }
+                    if step == 0 && k >= p.col { break }
+                    best = k
+                    from = k + 1
+                }
+                if best != none { return at(i, best.unwrap()) }
+            }
+        }
+        return none
+    }
+    func replace_all(what: str, new: str, exact: bool, whole: bool) -> usize {
+        mut count: usize = 0
+        mut pieces := Vector[str]::new(d.lines.len()) else { panic(err) }
+        for i in 0..d.lines.len() {
+            s := d.line(i)
+            mut from: usize = 0
+            mut r: String
+            for {
+                k := find_in(s, what, from, exact, whole) else { break }
+                r.push_str(part(s, from, k))
+                r.push_str(new)
+                from = k + what.len
+                count += 1
+            }
+            if from == 0 { pieces.push_back(s) } else { r.push_str(part(s, from, s.len)); pieces.push_back(r.as_str().to_own()) }
+        }
+        if count == 0 { return 0 }
+        // only the lines from the first to the last that is another one now: one step for undo
+        mut a: usize = 0
+        for pieces.at(a) == d.line(a) && a + 1 < d.lines.len() { a += 1 }
+        mut b := d.lines.len() - 1
+        for b > a && pieces.at(b) == d.line(b) { b -= 1 }
+        mut all: String
+        for i in a..b + 1 { if i > a { all.push_str("\n") }; all.push_str(pieces.at(i)) }
+        caret := d.caret
+        d.change(at(a, 0), at(b, d.line(b).len), all.as_str().to_own())
+        d.caret = d.ending_of(caret)
+        d.mark = d.caret
+        return count
+    }
+
+    // ------------------------------------------------------------ the file
+    func load(path: str) -> !!str {
+        data := os::read_file(path) else { return !!Error(err) }
+        for i in 0..data.len { if data[i] == 0 { return !!Error("it is no text") } }
+        info := os::file_info(path) else { return !!Error(err) }
+        raw := os::read_text(path) else { return !!Error(err) }
+        if !is_utf8(data) { return !!Error("it is not written in UTF-8, and saving it would damage it") }
+        bom := data.len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
+        mut s := if bom then part(raw, letter_after(raw, 0), raw.len) else raw
+        mut lf := 0
+        mut cr := 0
+        for i in 0..data.len { if data[i] == 10 { lf += 1; if i > 0 && data[i - 1] == 13 { cr += 1 } } }
+        if cr > 0 { s = s.replace("\r\n", "\n") }
+        mut with_tab := 0
+        mut with_space := 0
+        mut v: Vector[str]
+        for l in s.split('\n').as_slice() {
+            v.push_back(l.to_own())
+            if l.starts_with("\t") { with_tab += 1 }
+            if l.starts_with("  ") { with_space += 1 }
+        }
+        mut a: Vector[Change]
+        d.lines = v
+        d.steps = a
+        d.done = 0
+        d.known = 0
+        d.used = true
+        d.path = path.to_own()
+        d.crlf = cr * 2 > lf
+        d.bom = bom
+        d.tabs = with_tab > with_space
+        d.typing = false
+        d.saved_at = 0
+        d.version += 1
+        d.known_there = false
+        d.states_ok = 0
+        d.time = info.mtime_ns
+        d.asked_time = 0
+        d.kind = lang_of(path)
+        d.caret = d.ending_of(d.caret)
+        d.mark = d.caret
+    }
+    func save(path: str) -> !!str {
+        mut s := d.all_text()
+        if d.crlf { s = s.replace("\n", "\r\n") }
+        if d.bom { s = "\uFEFF" + s }
+        os::write_text(path, s) else { return !!Error(err) }
+        d.path = path.to_own()
+        d.saved_at = d.done as isize
+        d.typing = false
+        d.kind = lang_of(path)
+        d.states_ok = 0
+        info := os::file_info(path) else { return }
+        d.time = info.mtime_ns
+        d.asked_time = 0
+    }
+    // did another program change the file?
+    func changed_outside() -> bool {
+        if d.path.len == 0 { return false }
+        info := os::file_info(d.path) else { return false }
+        return info.mtime_ns != d.time
+    }
+}

@@ -1,0 +1,566 @@
+module std::window, window
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Windows on Windows: user32, gdi32 and the system's own dialogs.
+//
+// While the user drags or resizes a window, Windows keeps the program inside of its own loop. So the messages are read in a fiber:
+// it can stop in the middle of that loop and let the program go on, which is why windows here are redrawn while they change size.
+
+import core::vector
+import canvas
+import os
+
+type HWND = ptr[void]
+struct WNDCLASSEXW { size: u32  style: u32  proc: stdcall func(ptr[void], u32, usize, isize) -> isize  cls_extra: i32  wnd_extra: i32  instance: ptr[void]  icon: ptr[void]  cursor: ptr[void]  brush: ptr[void]  menu: ptr[u16]  name: ptr[u16]  small: ptr[void] }
+struct MSG { hwnd: ptr[void]  message: u32  wparam: usize  lparam: isize  time: u32  x: i32  y: i32  private: u32 }
+struct RECT { left: i32  top: i32  right: i32  bottom: i32 }
+struct PAINTSTRUCT { hdc: ptr[void]  erase: i32  rect: RECT  restore: i32  update: i32  reserved: [32]u8 }
+struct BITMAPINFO { size: u32  width: i32  height: i32  planes: u16  bits: u16  compression: u32  image: u32  xppm: i32  yppm: i32  used: u32  important: u32  colors: [4]u32 }
+struct TRACKMOUSEEVENT { size: u32  flags: u32  hwnd: ptr[void]  hover: u32 }
+struct ICONINFO { icon: i32  x: u32  y: u32  mask: ptr[void]  color: ptr[void] }
+struct OPENFILENAMEW { size: u32  owner: ptr[void]  instance: ptr[void]  filter: ptr[u16]  custom: ptr[u16]  max_custom: u32  index: u32  file: ptr[u16]  max_file: u32  title: ptr[u16]  max_title: u32
+    dir: ptr[u16]  caption: ptr[u16]  flags: u32  offset: u16  extension: u16  def_ext: ptr[u16]  data: isize  hook: ptr[void]  template: ptr[u16]  reserved: ptr[void]  dw_reserved: u32  flags_ex: u32 }
+struct BROWSEINFOW { owner: ptr[void]  root: ptr[void]  name: ptr[u16]  title: ptr[u16]  flags: u32  callback: ptr[void]  param: isize  image: i32 }
+
+extern "kernel32" stdcall func GetModuleHandleW(name: ptr[u16]) -> ptr[void]
+extern "kernel32" stdcall func GetProcAddress(lib: ptr[void], name: ptr[u8]) -> ptr[void]
+extern "kernel32" stdcall func ConvertThreadToFiberEx(p: ptr[void], flags: u32) -> ptr[void]
+extern "kernel32" stdcall func CreateFiberEx(commit: usize, reserve: usize, flags: u32, start: stdcall func(ptr[void]) -> void, p: ptr[void]) -> ptr[void]
+extern "kernel32" stdcall func SwitchToFiber(f: ptr[void]) -> void
+extern "kernel32" stdcall func GlobalAlloc(flags: u32, n: usize) -> ptr[void]
+extern "kernel32" stdcall func GlobalLock(h: ptr[void]) -> ptr[void]
+extern "kernel32" stdcall func GlobalUnlock(h: ptr[void]) -> i32
+extern "kernel32" stdcall func GlobalFree(h: ptr[void]) -> ptr[void]
+extern "user32" stdcall func PostMessageW(h: ptr[void], m: u32, w: usize, l: isize) -> i32
+extern "user32" stdcall func RegisterClassExW(c: ptr[WNDCLASSEXW]) -> u16
+extern "user32" stdcall func CreateWindowExW(ex: u32, cls: ptr[u16], title: ptr[u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: ptr[void], menu: ptr[void], instance: ptr[void], p: ptr[void]) -> ptr[void]
+extern "user32" stdcall func DefWindowProcW(h: ptr[void], m: u32, w: usize, l: isize) -> isize
+extern "user32" stdcall func DestroyWindow(h: ptr[void]) -> i32
+extern "user32" stdcall func ShowWindow(h: ptr[void], how: i32) -> i32
+extern "user32" stdcall func PeekMessageW(m: ptr[MSG], h: ptr[void], lo: u32, hi: u32, remove: u32) -> i32
+extern "user32" stdcall func TranslateMessage(m: ptr[MSG]) -> i32
+extern "user32" stdcall func DispatchMessageW(m: ptr[MSG]) -> isize
+extern "user32" stdcall func MsgWaitForMultipleObjectsEx(n: u32, handles: ptr[void], ms: u32, mask: u32, flags: u32) -> u32
+extern "user32" stdcall func SetWindowTextW(h: ptr[void], text: ptr[u16]) -> i32
+extern "user32" stdcall func SetWindowPos(h: ptr[void], after: ptr[void], x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32
+extern "user32" stdcall func AdjustWindowRectEx(r: ptr[RECT], style: u32, menu: i32, ex: u32) -> i32
+extern "user32" stdcall func GetClientRect(h: ptr[void], r: ptr[RECT]) -> i32
+extern "user32" stdcall func GetDC(h: ptr[void]) -> ptr[void]
+extern "user32" stdcall func ReleaseDC(h: ptr[void], dc: ptr[void]) -> i32
+extern "user32" stdcall func BeginPaint(h: ptr[void], p: ptr[PAINTSTRUCT]) -> ptr[void]
+extern "user32" stdcall func EndPaint(h: ptr[void], p: ptr[PAINTSTRUCT]) -> i32
+extern "user32" stdcall func LoadCursorW(i: ptr[void], name: ptr[u16]) -> ptr[void]
+extern "user32" stdcall func LoadIconW(i: ptr[void], name: ptr[u16]) -> ptr[void]
+extern "user32" stdcall func SetCursor(c: ptr[void]) -> ptr[void]
+extern "user32" stdcall func SetCapture(h: ptr[void]) -> ptr[void]
+extern "user32" stdcall func ReleaseCapture() -> i32
+extern "user32" stdcall func GetKeyState(vk: i32) -> i16
+extern "user32" stdcall func ScreenToClient(h: ptr[void], p: ptr[i32]) -> i32
+extern "user32" stdcall func TrackMouseEvent(t: ptr[TRACKMOUSEEVENT]) -> i32
+extern "user32" stdcall func SetTimer(h: ptr[void], id: usize, ms: u32, f: ptr[void]) -> usize
+extern "user32" stdcall func KillTimer(h: ptr[void], id: usize) -> i32
+extern "user32" stdcall func OpenClipboard(h: ptr[void]) -> i32
+extern "user32" stdcall func CloseClipboard() -> i32
+extern "user32" stdcall func EmptyClipboard() -> i32
+extern "user32" stdcall func GetClipboardData(f: u32) -> ptr[void]
+extern "user32" stdcall func SetClipboardData(f: u32, h: ptr[void]) -> ptr[void]
+extern "user32" stdcall func SendMessageW(h: ptr[void], m: u32, w: usize, l: isize) -> isize
+extern "user32" stdcall func CreateIconIndirect(i: ptr[ICONINFO]) -> ptr[void]
+extern "user32" stdcall func DestroyIcon(i: ptr[void]) -> i32
+extern "user32" stdcall func MessageBoxW(h: ptr[void], text: ptr[u16], title: ptr[u16], kind: u32) -> i32
+extern "user32" stdcall func GetActiveWindow() -> ptr[void]
+extern "gdi32" stdcall func GetDeviceCaps(dc: ptr[void], what: i32) -> i32
+extern "gdi32" stdcall func SetDIBitsToDevice(dc: ptr[void], x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: ptr[void], info: ptr[BITMAPINFO], usage: u32) -> i32
+extern "gdi32" stdcall func CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: ptr[void]) -> ptr[void]
+extern "gdi32" stdcall func DeleteObject(o: ptr[void]) -> i32
+extern "advapi32" stdcall func RegGetValueW(key: ptr[void], sub: ptr[u16], name: ptr[u16], flags: u32, kind: ptr[u32], data: ptr[void], size: ptr[u32]) -> i32
+extern "imm32" stdcall func ImmGetContext(h: ptr[void]) -> ptr[void]
+extern "imm32" stdcall func ImmReleaseContext(h: ptr[void], c: ptr[void]) -> i32
+extern "imm32" stdcall func ImmSetCompositionWindow(c: ptr[void], f: ptr[i32]) -> i32
+extern "imm32" stdcall func ImmSetCandidateWindow(c: ptr[void], f: ptr[i32]) -> i32
+extern "shell32" stdcall func DragAcceptFiles(h: ptr[void], on: i32) -> void
+extern "shell32" stdcall func DragQueryFileW(drop: ptr[void], i: u32, buf: ptr[u16], n: u32) -> u32
+extern "shell32" stdcall func DragFinish(drop: ptr[void]) -> void
+extern "shell32" stdcall func SHBrowseForFolderW(b: ptr[BROWSEINFOW]) -> ptr[void]
+extern "shell32" stdcall func SHGetPathFromIDListW(id: ptr[void], path: ptr[u16]) -> i32
+extern "ole32" stdcall func CoInitializeEx(p: ptr[void], how: u32) -> i32
+extern "ole32" stdcall func CoTaskMemFree(p: ptr[void]) -> void
+extern "comdlg32" stdcall func GetOpenFileNameW(o: ptr[OPENFILENAMEW]) -> i32
+extern "comdlg32" stdcall func GetSaveFileNameW(o: ptr[OPENFILENAMEW]) -> i32
+
+struct Sys {
+    hwnd: ptr[void]
+    shown: Vector[u32]          // what show() showed last, for WM_PAINT
+    shown_w: i32
+    shown_h: i32
+    high: u32                   // the first half of a character that comes in two messages
+    inside: bool                // the mouse is in the window
+    buttons: i32
+    icon: ptr[void]
+    cursor: ptr[void]
+}
+
+const STYLE: u32 = 0x00CF0000           // WS_OVERLAPPEDWINDOW
+const TICK: usize = 0x4757
+
+mut #ready: bool                        // the window class is there
+mut #main: ptr[void]                    // the program
+mut #pump: ptr[void]                    // the fiber that reads the messages
+mut #pumping: bool                      // it runs now
+mut #wait: u32                          // how long it may wait for a message
+mut #looping: i32                       // Windows is in a loop of its own (moving, resizing, a menu)
+
+func #nul() -> ptr[void] { return unsafe { 0 as ptr[void] } }
+// NUL-terminated; free() it
+func #wide(s: str) -> ptr[u16] {
+    unsafe {
+        p := grt::alloc((s.len + 1) * 2) as ptr[u16]
+        grt::memcpy(p as ptr[u8], s.units().ptr as ptr[u8], s.len * 2)
+        p[s.len] = 0
+        return p
+    }
+}
+func #from_wide(p: ptr[u16]) -> str {
+    unsafe {
+        mut n: usize = 0
+        for p[n] != 0 { n += 1 }
+        return (([]u16 { data: p, len: n }) as str).to_own()
+    }
+}
+func #number(n: usize) -> ptr[u16] { return unsafe { n as ptr[u16] } }       // MAKEINTRESOURCE
+
+unsafe {
+    // back to the program, if the messages are read in the fiber (a dialog reads them itself)
+    func #yield() { if #pumping { #pumping = false; SwitchToFiber(#main) } }
+
+    stdcall func #pump_loop(_p: ptr[void]) -> void {
+        for {
+            mut m := MSG { .. }
+            mut any := false
+            for PeekMessageW(&m as ptr[MSG], #nul(), 0, 0, 1) != 0 {
+                any = true
+                TranslateMessage(&m as ptr[MSG])
+                DispatchMessageW(&m as ptr[MSG])
+            }
+            if !any && #wait != 0 {
+                ms := #wait
+                #wait = 0
+                MsgWaitForMultipleObjectsEx(0, #nul(), ms, 0x1CFF, 4)
+                continue
+            }
+            #yield()
+        }
+    }
+
+    func sys_waker(s: ptr[State]) -> isize { return s.sys.hwnd as isize }
+    func sys_wake(h: isize) { PostMessageW(h as ptr[void], 0x8057, 0, 0) }
+    func sys_pump(_s: ptr[State], ms: i32) {
+        #wait = if ms < 0 then 0xFFFFFFFF else ms as u32
+        #pumping = true
+        SwitchToFiber(#pump)
+    }
+
+    func #mods(mut e: Event) -> Event {
+        e.shift = GetKeyState(0x10) < 0
+        e.ctrl = GetKeyState(0x11) < 0 && GetKeyState(0xA5) >= 0          // (AltGr also says Ctrl)
+        e.alt = GetKeyState(0x12) < 0 && GetKeyState(0xA5) >= 0
+        return e
+    }
+    func #at(e: Event, l: isize) -> Event {
+        mut r := #mods(e)
+        r.x = #signed(l as usize & 0xFFFF)
+        r.y = #signed((l as usize >> 16) & 0xFFFF)
+        return r
+    }
+    func #paint(s: ptr[State], dc: ptr[void]) {
+        w := s.sys.shown_w
+        h := s.sys.shown_h
+        if w <= 0 || h <= 0 { return }
+        mut i := BITMAPINFO { size: 40, width: w, height: -h, planes: 1, bits: 32, .. }
+        SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, s.sys.shown.as_slice().ptr as ptr[void], &i as ptr[BITMAPINFO], 0)
+    }
+
+    stdcall func #proc(h: ptr[void], m: u32, w: usize, l: isize) -> isize {
+        s := #state_of(h)
+        if s as usize == 0 { return DefWindowProcW(h, m, w, l) }
+        match m {
+            0x0010 then { s.closed = true; add_event(s, plain_event(Kind::close)); return 0 }                 // WM_CLOSE
+            0x0005 then {                                                                                      // WM_SIZE
+                ww := (l as usize & 0xFFFF) as i32
+                hh := ((l as usize >> 16) & 0xFFFF) as i32
+                if w != 1 && ww > 0 && hh > 0 && (ww != s.width || hh != s.height) {
+                    s.width = ww
+                    s.height = hh
+                    add_event(s, plain_event(Kind::resized))
+                    if #looping > 0 { #yield() }
+                }
+                return 0
+            }
+            0x000F then {                                                                                      // WM_PAINT
+                mut p := PAINTSTRUCT { .. }
+                #paint(s, BeginPaint(h, &p as ptr[PAINTSTRUCT]))
+                EndPaint(h, &p as ptr[PAINTSTRUCT])
+                return 0
+            }
+            0x0014 then { return 1 }                                                                           // WM_ERASEBKGND: show() paints everything
+            0x0231, 0x0211 then { #looping += 1; SetTimer(h, TICK, 10, #nul()); return 0 }                      // moving, resizing or a menu begins ...
+            0x0232, 0x0212 then { #looping = if #looping > 0 then #looping - 1 else 0; if #looping == 0 { KillTimer(h, TICK) }; return 0 }      // ... and ends
+            0x0113 then { if w == TICK { #yield(); return 0 } }                                                 // WM_TIMER
+            0x02E0 then {                                                                                      // WM_DPICHANGED: on a screen with another scale
+                s.scale = (w & 0xFFFF) as f32 / 96.0
+                r := l as ptr[RECT]
+                SetWindowPos(h, #nul(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
+                add_event(s, plain_event(Kind::resized))
+                return 0
+            }
+            0x0007 then { add_event(s, plain_event(Kind::focus)); return 0 }
+            0x0008 then { add_event(s, plain_event(Kind::blur)); return 0 }
+            0x0200 then {                                                                                      // WM_MOUSEMOVE
+                if !s.sys.inside {
+                    s.sys.inside = true
+                    mut t := TRACKMOUSEEVENT { size: sizeof(TRACKMOUSEEVENT) as u32, flags: 2, hwnd: h, hover: 0 }
+                    TrackMouseEvent(&t as ptr[TRACKMOUSEEVENT])
+                }
+                add_event(s, #at(plain_event(Kind::mouse_move), l))
+                return 0
+            }
+            0x02A3 then { s.sys.inside = false; add_event(s, plain_event(Kind::mouse_leave)); return 0 }
+            0x0201, 0x0203, 0x0204, 0x0206, 0x0207, 0x0209, 0x0202, 0x0205, 0x0208 then {                      // buttons (0203, 0206, 0209: the second press of a double click)
+                mut e := #at(plain_event(if m == 0x0202 || m == 0x0205 || m == 0x0208 then Kind::mouse_up else Kind::mouse_down), l)
+                e.button = if m <= 0x0203 then 0 else if m <= 0x0206 then 1 else 2
+                if e.kind == Kind::mouse_down { s.sys.buttons += 1; SetCapture(h) }
+                else { s.sys.buttons = if s.sys.buttons > 0 then s.sys.buttons - 1 else 0; if s.sys.buttons == 0 { ReleaseCapture() } }
+                add_event(s, e)
+                return 0
+            }
+            0x0215 then { s.sys.buttons = 0; return 0 }                                                        // WM_CAPTURECHANGED
+            0x020A then {                                                                                      // WM_MOUSEWHEEL: in places on the screen
+                mut p: [2]i32
+                p[0] = #signed(l as usize & 0xFFFF) as i32
+                p[1] = #signed((l as usize >> 16) & 0xFFFF) as i32
+                ScreenToClient(h, &p as ptr[i32])
+                mut e := #mods(plain_event(Kind::wheel))
+                e.x = p[0] as f32
+                e.y = p[1] as f32
+                e.wheel = #signed((w >> 16) & 0xFFFF) / 120.0
+                add_event(s, e)
+                return 0
+            }
+            0x0100, 0x0104, 0x0101, 0x0105 then {                                                              // keys (0104, 0105: together with Alt)
+                down := m == 0x0100 || m == 0x0104
+                mut e := #mods(plain_event(if down then Kind::key_down else Kind::key_up))
+                e.key = #key_of(w as u32)
+                e.repeated = down && (l as usize >> 30) & 1 == 1
+                add_event(s, e)
+                if m == 0x0104 || m == 0x0105 { if w == 0x12 || w == 0x79 { return 0 }; return DefWindowProcW(h, m, w, l) }      // Alt+F4 stays; Alt and F10 alone do not open the menu of the window
+                return 0
+            }
+            0x0102 then {                                                                                      // WM_CHAR: UTF-16
+                c := w as u32 & 0xFFFF
+                if c >= 0xD800 && c < 0xDC00 { s.sys.high = c; return 0 }
+                code := if c >= 0xDC00 && c < 0xE000 && s.sys.high != 0 then 0x10000 + ((s.sys.high - 0xD800) << 10) + (c - 0xDC00) else c
+                s.sys.high = 0
+                if code < 32 || code == 127 || (code >= 0xD800 && code < 0xE000) { return 0 }
+                mut e := plain_event(Kind::text)
+                e.text = (code as core::chars::Char).to_str()
+                add_event(s, e)
+                return 0
+            }
+            0x0106 then { return 0 }                                                                           // WM_SYSCHAR: no beep for Alt+letter
+            0x0020 then { if l as usize & 0xFFFF == 1 { SetCursor(s.sys.cursor); return 1 } }                   // WM_SETCURSOR, inside
+            0x0233 then {                                                                                      // WM_DROPFILES
+                drop := w as ptr[void]
+                for i in 0..DragQueryFileW(drop, 0xFFFFFFFF, #number(0), 0) {
+                    n := DragQueryFileW(drop, i, #number(0), 0)
+                    buf := grt::alloc((n as usize + 1) * 2) as ptr[u16]
+                    DragQueryFileW(drop, i, buf, n + 1)
+                    mut e := plain_event(Kind::dropped)
+                    e.text = #from_wide(buf)
+                    grt::free(buf as ptr[u8])
+                    add_event(s, e)
+                }
+                DragFinish(drop)
+                return 0
+            }
+            0x8057 then { s.woken = true; #yield(); return 0 }                                                // a Waker
+            default then { }
+        }
+        return DefWindowProcW(h, m, w, l)
+    }
+
+    // the windows of this program, to find the State of a handle
+    func #state_of(h: ptr[void]) -> ptr[State] {
+        for s in #all.as_slice() { if s.sys.hwnd as usize == h as usize { return s } }
+        return 0 as ptr[State]
+    }
+
+    // a function that older versions of Windows do not have
+    func #maybe(lib: str, name: str[u8]) -> ptr[void] {
+        l := #wide(lib)
+        m := GetModuleHandleW(l)
+        grt::free(l as ptr[u8])
+        if m as usize == 0 { return m }
+        mut n: [64]u8
+        for i in 0..name.len { n[i] = name.units()[i] }
+        return GetProcAddress(m, &n as ptr[u8])
+    }
+
+    func sys_open(s: ptr[State], title: str, w: i32, h: i32) -> !!str {
+        name := #wide("GawinWindow")
+        me := GetModuleHandleW(#number(0))
+        if !#ready {
+            // sizes in real pixels: per screen (Windows 10), else one for all screens
+            per := #maybe("user32.dll", "SetProcessDpiAwarenessContext")
+            if per as usize != 0 { (per as stdcall func(isize) -> i32)(-4) }
+            else { old := #maybe("user32.dll", "SetProcessDPIAware"); if old as usize != 0 { (old as stdcall func() -> i32)() } }
+            // the icon of the program (gawinc --icon), if it has one
+            mut own := LoadIconW(me, #number(1))
+            if own as usize == 0 { own = LoadIconW(#nul(), #number(32512)) }
+            mut c := WNDCLASSEXW { size: sizeof(WNDCLASSEXW) as u32, style: 3, proc: #proc, instance: me, icon: own, cursor: LoadCursorW(#nul(), #number(32512)), name: name, .. }
+            if RegisterClassExW(&c as ptr[WNDCLASSEXW]) == 0 { grt::free(name as ptr[u8]); return !!Error("Windows refused the window class") }
+            #main = ConvertThreadToFiberEx(#nul(), 1)
+            #pump = CreateFiberEx(0, 1048576, 1, #pump_loop, #nul())
+            if #main as usize == 0 || #pump as usize == 0 { grt::free(name as ptr[u8]); return !!Error("Windows refused the fiber for messages") }
+            #ready = true
+        }
+        screen := GetDC(#nul())
+        s.scale = GetDeviceCaps(screen, 88) as f32 / 96.0
+        ReleaseDC(#nul(), screen)
+        mut r := RECT { left: 0, top: 0, right: (w as f32 * s.scale) as i32, bottom: (h as f32 * s.scale) as i32 }
+        AdjustWindowRectEx(&r as ptr[RECT], STYLE, 0, 0)
+        t := #wide(title)
+        s.sys.hwnd = CreateWindowExW(0, name, t, STYLE, 0x80000000 as i32, 0x80000000 as i32, r.right - r.left, r.bottom - r.top, #nul(), #nul(), me, #nul())
+        grt::free(t as ptr[u8])
+        grt::free(name as ptr[u8])
+        if s.sys.hwnd as usize == 0 { return !!Error("Windows refused the window (error $(GetLastError()))") }
+        #all.push_back(s)
+        // on another screen than the main one the scale may differ
+        dpi := #maybe("user32.dll", "GetDpiForWindow")
+        if dpi as usize != 0 {
+            now := (dpi as stdcall func(ptr[void]) -> u32)(s.sys.hwnd) as f32 / 96.0
+            if now > 0.0 && now != s.scale { s.scale = now; sys_resize(s, w, h) }
+        }
+        s.sys.cursor = LoadCursorW(#nul(), #number(32512))
+        if sys_dark() {                                                    // a dark title bar for dark windows
+            d := #wide("dwmapi.dll")
+            lib := LoadLibraryW(d)
+            grt::free(d as ptr[u8])
+            if lib as usize != 0 {
+                attr := #maybe("dwmapi.dll", "DwmSetWindowAttribute")
+                mut on: i32 = 1
+                if attr as usize != 0 { (attr as stdcall func(ptr[void], u32, ptr[i32], u32) -> i32)(s.sys.hwnd, 20, &on as ptr[i32], 4) }
+            }
+        }
+        DragAcceptFiles(s.sys.hwnd, 1)
+        mut c := RECT { .. }
+        GetClientRect(s.sys.hwnd, &c as ptr[RECT])
+        s.width = c.right
+        s.height = c.bottom
+        ShowWindow(s.sys.hwnd, 1)
+    }
+    func sys_close(s: ptr[State]) {
+        h := s.sys.hwnd
+        mut rest: Vector[ptr[State]]
+        for x in #all.as_slice() { if x as usize != s as usize { rest.push_back(x) } }
+        #all = rest
+        s.sys.hwnd = #nul()
+        DestroyWindow(h)
+        if s.sys.icon as usize != 0 { DestroyIcon(s.sys.icon) }
+        __DROP_IN_PLACE(s.sys.shown)
+    }
+    func sys_show(s: ptr[State], c: &Canvas) {
+        n := c.data().len
+        if s.sys.shown.len() != n {
+            mut v := Vector[u32]::new(n + 1) else { return }
+            for i in 0..n { v.push_back(0) }
+            put(&s.sys.shown, v)
+        }
+        grt::memcpy(s.sys.shown.as_slice().ptr as ptr[u8], c.data().ptr as ptr[u8], n * 4)
+        s.sys.shown_w = c.width
+        s.sys.shown_h = c.height
+        dc := GetDC(s.sys.hwnd)
+        #paint(s, dc)
+        ReleaseDC(s.sys.hwnd, dc)
+    }
+    func sys_title(s: ptr[State], title: str) { t := #wide(title); SetWindowTextW(s.sys.hwnd, t); grt::free(t as ptr[u8]) }
+    func sys_resize(s: ptr[State], w: i32, h: i32) {
+        mut r := RECT { left: 0, top: 0, right: (w as f32 * s.scale) as i32, bottom: (h as f32 * s.scale) as i32 }
+        AdjustWindowRectEx(&r as ptr[RECT], STYLE, 0, 0)
+        SetWindowPos(s.sys.hwnd, #nul(), 0, 0, r.right - r.left, r.bottom - r.top, 0x16)
+    }
+    // the list of an input method (Japanese, Chinese, Korean) opens below the caret
+    func sys_typing(s: ptr[State], on: bool, x: f32, y: f32, h: f32) {
+        if !on { return }
+        c := ImmGetContext(s.sys.hwnd)
+        if c as usize == 0 { return }
+        mut f: [7]i32                                                      // COMPOSITIONFORM { style, point, rect }
+        f[0] = 2
+        f[1] = x as i32
+        f[2] = y as i32
+        ImmSetCompositionWindow(c, &f as ptr[i32])
+        mut g: [8]i32                                                      // CANDIDATEFORM { index, style, point, rect }: not over the line
+        g[1] = 0x80
+        g[2] = x as i32
+        g[3] = (y + h) as i32
+        g[4] = x as i32
+        g[5] = y as i32
+        g[6] = x as i32 + 2
+        g[7] = (y + h) as i32
+        ImmSetCandidateWindow(c, &g as ptr[i32])
+        ImmReleaseContext(s.sys.hwnd, c)
+    }
+    func sys_cursor(s: ptr[State], c: Cursor) {
+        id: usize = match c {
+            .arrow then 32512
+            .hand then 32649
+            .text then 32513
+            .cross then 32515
+            .resize_h then 32644
+            .resize_v then 32645
+            .wait then 32514
+        }
+        s.sys.cursor = LoadCursorW(#nul(), #number(id))
+        if s.sys.inside { SetCursor(s.sys.cursor) }
+    }
+    func sys_icon(s: ptr[State], img: &Canvas) {
+        color := CreateBitmap(img.width, img.height, 1, 32, img.data().ptr as ptr[void])
+        empty := grt::alloc((img.width as usize / 8 + 2) * img.height as usize)
+        grt::memset(empty, 0, (img.width as usize / 8 + 2) * img.height as usize)
+        mask := CreateBitmap(img.width, img.height, 1, 1, empty as ptr[void])
+        mut i := ICONINFO { icon: 1, x: 0, y: 0, mask: mask, color: color }
+        icon := CreateIconIndirect(&i as ptr[ICONINFO])
+        DeleteObject(color)
+        DeleteObject(mask)
+        grt::free(empty)
+        if icon as usize == 0 { return }
+        SendMessageW(s.sys.hwnd, 0x80, 0, icon as isize)
+        SendMessageW(s.sys.hwnd, 0x80, 1, icon as isize)
+        if s.sys.icon as usize != 0 { DestroyIcon(s.sys.icon) }
+        s.sys.icon = icon
+    }
+
+    func sys_clip_get(s: ptr[State]) -> str {
+        if OpenClipboard(s.sys.hwnd) == 0 { return "" }
+        mut r: str = ""
+        h := GetClipboardData(13)                                          // CF_UNICODETEXT
+        if h as usize != 0 {
+            p := GlobalLock(h) as ptr[u16]
+            if p as usize != 0 { r = #from_wide(p).replace("\r\n", "\n"); GlobalUnlock(h) }
+        }
+        CloseClipboard()
+        return r
+    }
+    func sys_clip_set(s: ptr[State], text: str) {
+        t := text.replace("\r\n", "\n").replace("\n", "\r\n")
+        if OpenClipboard(s.sys.hwnd) == 0 { return }
+        EmptyClipboard()
+        h := GlobalAlloc(2, (t.len + 1) * 2)
+        p := GlobalLock(h) as ptr[u16]
+        if p as usize != 0 {
+            grt::memcpy(p as ptr[u8], t.units().ptr as ptr[u8], t.len * 2)
+            p[t.len] = 0
+            GlobalUnlock(h)
+            if SetClipboardData(13, h) as usize == 0 { GlobalFree(h) }
+        }
+        CloseClipboard()
+    }
+
+    func sys_dark() -> bool {
+        key := #wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        name := #wide("AppsUseLightTheme")
+        mut light: u32 = 1
+        mut n: u32 = 4
+        r := RegGetValueW(#number(if __PTR_SIZE == 64 then 0xFFFFFFFF80000001 as usize else 0x80000001 as usize) as ptr[void], key, name, 0x10, 0 as ptr[u32], &light as ptr[void], &n as ptr[u32])
+        grt::free(key as ptr[u8])
+        grt::free(name as ptr[u8])
+        return r == 0 && light == 0
+    }
+
+    // ---------------------------------------------------------------- dialogs
+    func #box(title: str, text: str, kind: u32) -> i32 {
+        a := #wide(text)
+        b := #wide(title)
+        r := MessageBoxW(GetActiveWindow(), a, b, kind)
+        grt::free(a as ptr[u8])
+        grt::free(b as ptr[u8])
+        return r
+    }
+    func sys_message(title: str, text: str) { #box(title, text, 0x40) }
+    func sys_ask(title: str, text: str) -> Answer {
+        r := #box(title, text, 0x23)
+        return if r == 6 then Answer::yes else if r == 7 then Answer::no else Answer::cancel
+    }
+    func sys_file(title: str, name: str, kinds: str, save: bool) -> ?str {
+        buf := grt::alloc(65536) as ptr[u16]
+        grt::memset(buf as ptr[u8], 0, 65536)
+        if name.len < 1000 { grt::memcpy(buf as ptr[u8], name.units().ptr as ptr[u8], name.len * 2) }
+        t := #wide(title)
+        // "Text|*.txt|Everything|*.*": every part ends with 0, the last one with two
+        k := #wide("$(kinds)||")
+        mut i: usize = 0
+        for k[i] != 0 { if k[i] == 124 { k[i] = 0 }; i += 1 }
+        // the ending of the first kind is added to a name without one
+        parts := kinds.split('|')
+        first := if parts.len() > 1 then parts.at(1).split(';').at(0).replace("*.", "") else ""
+        ext := #wide(if first == "*" then "" else first)
+        mut o := OPENFILENAMEW { size: sizeof(OPENFILENAMEW) as u32, owner: GetActiveWindow(), filter: if kinds.len > 0 then k else #number(0), index: 1, file: buf, max_file: 32768, caption: t,
+                                 flags: if save then 0x8080E else 0x8180C, def_ext: if ext[0] != 0 then ext else #number(0), .. }
+        ok := if save then GetSaveFileNameW(&o as ptr[OPENFILENAMEW]) else GetOpenFileNameW(&o as ptr[OPENFILENAMEW])
+        r := if ok != 0 then #from_wide(buf) else ""
+        grt::free(buf as ptr[u8])
+        grt::free(t as ptr[u8])
+        grt::free(k as ptr[u8])
+        grt::free(ext as ptr[u8])
+        if r.len == 0 { return none }
+        return r
+    }
+    func sys_folder(title: str) -> ?str {
+        CoInitializeEx(#nul(), 2)
+        t := #wide(title)
+        mut buf: [1024]u16
+        mut b := BROWSEINFOW { owner: GetActiveWindow(), name: &buf as ptr[u16], title: t, flags: 0x51, .. }
+        id := SHBrowseForFolderW(&b as ptr[BROWSEINFOW])
+        grt::free(t as ptr[u8])
+        if id as usize == 0 { return none }
+        ok := SHGetPathFromIDListW(id, &buf as ptr[u16])
+        CoTaskMemFree(id)
+        if ok == 0 { return none }
+        return #from_wide(&buf as ptr[u16])
+    }
+}
+extern "kernel32" stdcall func LoadLibraryW(name: ptr[u16]) -> ptr[void]
+extern "kernel32" stdcall func GetLastError() -> u32
+mut #all: Vector[ptr[State]]
+
+func #signed(v: usize) -> f32 { return (if v >= 32768 then v as i32 - 65536 else v as i32) as f32 }
+func #key_of(vk: u32) -> Key {
+    if vk >= 65 && vk <= 90 { return (Key::a as u32 + vk - 65) as Key }
+    if vk >= 48 && vk <= 57 { return (Key::n0 as u32 + vk - 48) as Key }
+    if vk >= 0x60 && vk <= 0x69 { return (Key::n0 as u32 + vk - 0x60) as Key }
+    if vk >= 0x70 && vk <= 0x7B { return (Key::f1 as u32 + vk - 0x70) as Key }
+    return match vk {
+        0x0D then Key::enter
+        0x1B then Key::escape
+        0x08 then Key::backspace
+        0x09 then Key::tab
+        0x20 then Key::space
+        0x25 then Key::left
+        0x26 then Key::up
+        0x27 then Key::right
+        0x28 then Key::down
+        0x24 then Key::home
+        0x23 then Key::end
+        0x21 then Key::page_up
+        0x22 then Key::page_down
+        0x2D then Key::insert
+        0x2E then Key::delete
+        0x10 then Key::shift
+        0x11 then Key::ctrl
+        0x12 then Key::alt
+        0x5B, 0x5C then Key::system
+        0xBB, 0x6B then Key::plus
+        0xBD, 0x6D then Key::minus
+        0xBC then Key::comma
+        0xBE then Key::period
+        default then Key::unknown
+    }
+}

@@ -9,11 +9,25 @@ for *mut c: Compiler => {
     // the declaration a name means, 0 for none; several that fit equally well are an error
     func find(t: &DeclTable, path: Text, module_name: Text, file: str) -> usize, !!Diag {
         mut clash: Vector[Text]
+        if c.meant_elsewhere(t, path, module_name, file) { return 0 }
         id := t.resolve(path, module_name, file, &clash)
         if clash.len() == 0 { return id }
         mut list := ""
         for i, n in clash { list = "$(list)$(if i == 0 then "" else if i + 1 == clash.len() then " or " else ", ")`$(n)`" }
         return !!Error(diag(c.cur_file, c.line_hint, "'$(last_name(path))' is ambiguous: several modules declare it", "write $(list)"))
+    }
+
+    // Is `Key` rather the enum of this module than the struct of another one? What a module declares itself goes before everything else, of
+    // whatever kind it is, and what others let it use goes before what they keep to themselves.
+    func meant_elsewhere(t: &DeclTable, name: Text, module_name: Text, file: str) -> bool {
+        if name.contains("::") { return false }
+        mine := t.fit(name, module_name, file)
+        if mine == 0 || mine == 3 { return false }
+        for_tables: [4]&DeclTable = [&c.structs, &c.enums, &c.variants, &c.aliases]
+        mut best: i32 = 0
+        mut one_of_them := false
+        for o in for_tables { k := o.fit(name, module_name, file); if k > best { best = k }; if unsafe { o as ptr[DeclTable] as usize == t as ptr[DeclTable] as usize } { one_of_them = true } }
+        return one_of_them && best > mine
     }
 
     // ---- visibility

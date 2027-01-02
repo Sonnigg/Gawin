@@ -386,6 +386,7 @@ for *mut c: Compiler => {
                 d := c.expr_as(args.as_slice()[0], el, pos)
                 r := c.new_tmp()
                 c.emit("$(r) = select i1 $(h), $(c.ll(el)) $(x.v), $(c.ll(el)) $(d.v)")
+                if c.is_counted(el) && c.fresh(args.as_slice()[0]) { c.temp_drops.push_back(TempDrop { t: el, addr: c.spill(d) }) }
                 return val(r, el)
             }
             if name == "unpack" && args.len() == 0 {            // T, !!str

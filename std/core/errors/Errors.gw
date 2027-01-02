@@ -3,6 +3,9 @@ module std::core::errors, core::errors, errors
 // The above comment makes this file auto included by the compiler; necessary.
 
 pub unsafe { // not necessary, just done to signal to readers that the code below is not user-land
+    // Returns the errored type `T` with its data being the input.
+    //
+    // As this is an error-inducing / pure-error-returning function, it has to be declared `struct !!func`.
     pub struct !!func Error[type T = default](val: T) -> !!T {
         return !!T { .__data: val }
     } // constructor of an error type defined as a struct func to bypass the naming convention of func

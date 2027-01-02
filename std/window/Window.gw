@@ -1,0 +1,293 @@
+module std::window, window
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Windows on the screen, with a picture to draw into, the keyboard and the mouse:  import window
+//
+//     import window
+//     import canvas
+//
+//     func main() {
+//         mut w := window::open("Dots", 640, 480) else { println(err); return }
+//         w.canvas.clear(canvas::WHITE)
+//         w.show()
+//         for w.is_open() {
+//             e := w.wait() else { continue }
+//             if e.kind == window::Kind::mouse_down { w.canvas.fill_circle(e.x, e.y, 8.0, canvas::BLUE); w.show() }
+//             if e.kind == window::Kind::resized { w.canvas.clear(canvas::WHITE); w.show() }
+//             if e.key == window::Key::escape { w.close() }
+//         }
+//     }
+//
+// This is for games, plots and drawings. Buttons, text boxes and menus are in `gui`, which is built on this.
+//
+// Windows: user32 and gdi32. Linux: the X11 protocol itself, no library (also under Wayland, through XWayland). macOS: AppKit. Android and
+// the browser: one window, which fills the screen or the page. The part of each system is in the folder of its name.
+// All windows belong to the thread that opens them (use thread::Channel to tell it something).
+//
+// Fingers are a mouse: a tap is a click, a finger that wipes up or down turns the wheel, one that rests first (or goes sideways) drags,
+// and one that rests and leaves is the right button. On a Mac the Command key is `ctrl`, so "ctrl+s" is what people expect there.
+// Build with `gawinc build --windowed` so that Windows does not open a console beside it.
+
+import core::vector
+import canvas
+import os
+
+pub enum Kind {
+    key_down            // key, shift, ctrl, alt; again and again while it is held (repeated)
+    key_up
+    text                // text: what was typed, also from dead keys and input methods
+    mouse_move          // x, y in pixels of the canvas
+    mouse_down          // button: 0 left, 1 right, 2 middle
+    mouse_up
+    mouse_leave         // the mouse went out of the window
+    wheel               // wheel: 1.0 for one notch, away from the user
+    resized             // the canvas has another size and is empty: draw it again
+    focus               // the keyboard belongs to this window now
+    blur                // ... no longer
+    close               // the user wants to close it; is_open() is false now (keep_open() says no)
+    dropped             // text: the path of a file that was dropped here (Windows, macOS, the browser)
+}
+
+pub enum Key {
+    unknown
+    a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z
+    n0, n1, n2, n3, n4, n5, n6, n7, n8, n9
+    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+    enter, escape, backspace, tab, space
+    left, right, up, down
+    home, end, page_up, page_down, insert, delete
+    shift, ctrl, alt, system
+    plus, minus, comma, period
+}
+
+pub enum Cursor { arrow, hand, text, cross, resize_h, resize_v, wait }
+
+pub struct Event {
+    pub:
+    kind: Kind
+    key: Key
+    repeated: bool
+    text: str
+    x: f32
+    y: f32
+    button: i32
+    wheel: f32
+    shift: bool
+    ctrl: bool
+    alt: bool
+}
+
+// what the system's part of a window and the program share; it stays at one place in memory
+struct State {
+    events: Vector[Event]
+    first: usize
+    width: i32
+    height: i32
+    scale: f32
+    closed: bool
+    woken: bool                 // by a Waker
+    lost: bool                  // the screen itself is gone: nobody can keep this window open
+    cursor: Cursor
+    sys: Sys
+    finger: i32                 // 0: none, 1: down, not clear yet what it wants, 2: wipes, 3: holds the button
+    finger_x: f32
+    finger_y: f32
+    finger_at: u64              // ms
+}
+
+pub struct Window {
+    pub canvas: Canvas          // what show() puts on the screen
+    s: ptr[State]
+}
+
+pub struct Waker { handle: isize }
+for w: Waker => { pub func wake() { unsafe { sys_wake(w.handle) } } }
+
+pub func open(title: str, width: i32, height: i32) -> Window, !!str {
+    if width <= 0 || height <= 0 { return !!Error("a window needs a size") }
+    unsafe {
+        s := grt::alloc(sizeof(State)) as ptr[State]
+        grt::memset(s as ptr[u8], 0, sizeof(State))
+        s.scale = 1.0
+        sys_open(s, title, width, height) else { grt::free(s as ptr[u8]); return !!Error(err) }
+        return Window { canvas: canvas::Canvas::new(s.width, s.height), s: s }
+    }
+}
+
+for static Window => {
+    unsafe {
+        func drop(mut w: Window) {
+            if w.s as usize == 0 { return }
+            sys_close(w.s)
+            __DROP_IN_PLACE(w.s.events)
+            grt::free(w.s as ptr[u8])
+            w.s = 0 as ptr[State]
+        }
+    }
+}
+
+for w: Window => {
+    pub func is_open() -> bool { return !(unsafe { w.s.closed }) }
+    // pixels for one unit of size: 1.0 on an ordinary screen, 1.5 or 2.0 where Windows is set to 150% or 200%
+    pub func scale() -> f32 { return unsafe { w.s.scale } }
+    // is something waiting?
+    pub func has_events() -> bool { return unsafe { w.s.first < w.s.events.len() } }
+}
+
+for *mut w: Window => {
+    // the next event, if there is one already
+    pub func poll() -> ?Event {
+        unsafe { if w.s.first >= w.s.events.len() { sys_pump(w.s, 0) } }
+        return w.take()
+    }
+    // waits for the next event, at most `ms` milliseconds (-1: as long as it takes); none: the time is over
+    pub func wait(ms: i32 = -1) -> ?Event {
+        until := os::monotonic_ns() / 1000000 + (if ms > 0 then ms as u64 else 0)
+        for {
+            unsafe {
+                if w.s.first < w.s.events.len() { return w.take() }
+                if w.s.closed { return none }
+                if w.s.woken { w.s.woken = false; return none }
+                grt::flush()                                               // println shows up while the program waits
+                now := os::monotonic_ns() / 1000000
+                sys_pump(w.s, if ms < 0 then -1 else if until > now then (until - now) as i32 else 0)
+                if w.s.first >= w.s.events.len() && w.s.woken { w.s.woken = false; return none }
+                if w.s.first >= w.s.events.len() && ms >= 0 && os::monotonic_ns() / 1000000 >= until { return none }
+            }
+        }
+    }
+    func take() -> ?Event {
+        unsafe {
+            if w.s.first >= w.s.events.len() { return none }
+            e := w.s.events.at(w.s.first)
+            w.s.first += 1
+            if w.s.first == w.s.events.len() { mut fresh: Vector[Event]; put(&w.s.events, fresh); w.s.first = 0 }
+            if e.kind == Kind::resized {
+                if w.canvas.width == w.s.width && w.canvas.height == w.s.height { w.canvas.clear(0xFF000000) }
+                else { w.canvas.resize(w.s.width, w.s.height) }
+            }
+            return e
+        }
+    }
+    // Lets another thread end a wait(), which gives none then: waker().wake() after something was put into a Channel, say.
+    pub func waker() -> Waker { return Waker { handle: unsafe { sys_waker(w.s) } } }
+    // puts the canvas on the screen
+    pub func show() { unsafe { sys_show(w.s, &w.canvas) } }
+    pub func close() { unsafe { w.s.closed = true } }
+    // after an event of Kind::close: the window stays (there may be something to save)
+    pub func keep_open() { unsafe { if !w.s.lost { w.s.closed = false } } }
+    pub func set_title(title: str) { unsafe { sys_title(w.s, title) } }
+    pub func set_size(width: i32, height: i32) { unsafe { sys_resize(w.s, width, height) } }
+    // Is something being typed, and where (in pixels)?  Phones show their keyboard then, and input methods their list of choices there.
+    pub func set_typing(on: bool, x: f32 = 0.0, y: f32 = 0.0, h: f32 = 0.0) { unsafe { sys_typing(w.s, on, x, y, h) } }
+    pub func set_cursor(c: Cursor) {
+        unsafe { if w.s.cursor != c { w.s.cursor = c; sys_cursor(w.s, c) } }
+    }
+    // the picture in the title bar and the task bar (32 x 32 or 48 x 48, say)
+    pub func set_icon(img: &Canvas) { if img.width > 0 && img.height > 0 && img.width <= 256 && img.height <= 256 { unsafe { sys_icon(w.s, img) } } }
+    // the text that was copied last, "" if it is something else
+    pub func clipboard() -> str { return unsafe { sys_clip_get(w.s) } }
+    pub func set_clipboard(text: str) { unsafe { sys_clip_set(w.s, text) } }
+}
+
+// does the user want dark windows?
+pub func dark() -> bool { return sys_dark() }
+
+// ================================================================ the system's own dialogs; they come back when the user is done
+pub enum Answer { yes, no, cancel }
+pub func message(title: str, text: str) { sys_message(title, text) }
+// yes / no / cancel
+pub func ask(title: str, text: str) -> Answer { return sys_ask(title, text) }
+// The path that the user picked, none: cancelled. kinds: "Pictures|*.png;*.bmp|Everything|*.*"
+pub func open_file(title: str = "Open", kinds: str = "") -> ?str { return sys_file(title, "", kinds, false) }
+pub func save_file(title: str = "Save as", name: str = "", kinds: str = "") -> ?str { return sys_file(title, name, kinds, true) }
+pub func pick_folder(title: str = "Folder") -> ?str { return sys_folder(title) }
+
+// ---------------------------------------------------------------- for the system's part
+func add_event(s: ptr[State], e: Event) {
+    unsafe {
+        n := s.events.len()
+        // only the last of several moves (or sizes) in a row counts
+        if n > s.first && (e.kind == Kind::mouse_move || e.kind == Kind::resized) && s.events.as_slice()[n - 1].kind == e.kind { s.events.as_slice()[n - 1] = e; return }
+        s.events.push_back(e)
+    }
+}
+// the old value is dropped, also when the place is behind a raw pointer
+func put(place: &type T, value: T) { *mut place = value }
+func plain_event(kind: Kind) -> Event { return Event { kind: kind, text: "", .. } }
+
+// a finger: what 0 comes down, 1 moves, 2 leaves, 3 was taken away by the system
+func touch_event(s: ptr[State], what: i32, x: f32, y: f32) {
+    unsafe {
+        now := os::monotonic_ns() / 1000000
+        mut e := plain_event(Kind::mouse_move)
+        e.x = x
+        e.y = y
+        dx := x - s.finger_x
+        dy := y - s.finger_y
+        far := 9.0 * s.scale
+        if what == 0 { s.finger = 1; s.finger_x = x; s.finger_y = y; s.finger_at = now; add_event(s, e); return }
+        if what == 1 && s.finger == 1 && (dx > far || dx < -far || dy > far || dy < -far) {
+            up := if dy < 0.0 then -dy else dy
+            side := if dx < 0.0 then -dx else dx
+            if up > side && now - s.finger_at < 300 { s.finger = 2 }
+            else {
+                s.finger = 3
+                mut d := e
+                d.x = s.finger_x
+                d.y = s.finger_y
+                add_event(s, d)
+                d.kind = Kind::mouse_down
+                add_event(s, d)
+            }
+        }
+        if what == 1 && s.finger == 2 {
+            e.x = s.finger_x                                                // the wheel belongs to what was under the finger at first
+            e.kind = Kind::wheel
+            e.wheel = dy / (57.0 * s.scale)
+            s.finger_y = y
+            add_event(s, e)
+            return
+        }
+        if what == 1 && s.finger == 3 { add_event(s, e) }
+        if what >= 2 {
+            f := s.finger
+            s.finger = 0
+            if f == 1 && what == 2 {                                        // a tap, or a long one: the right button
+                e.x = s.finger_x
+                e.y = s.finger_y
+                e.button = if now - s.finger_at > 550 then 1 else 0
+                e.kind = Kind::mouse_down
+                add_event(s, e)
+                e.kind = Kind::mouse_up
+                add_event(s, e)
+            } else if f == 3 { e.kind = Kind::mouse_up; add_event(s, e) }
+            add_event(s, plain_event(Kind::mouse_leave))
+        }
+    }
+}
+// the packets of Android and the browser
+func key_of_number(n: i32) -> Key { return if n > 0 && n <= Key::period as i32 then n as Key else Key::unknown }
+
+// ================================================================ systems without windows
+const if __MYOS == "None" {
+    struct Sys { nothing: i32 }
+    func #sorry() -> str { return "there are no windows on this system" }
+    func sys_open(_s: ptr[State], _title: str, _w: i32, _h: i32) -> !!str { return !!Error(#sorry()) }
+    func sys_pump(_s: ptr[State], _ms: i32) { }
+    func sys_waker(_s: ptr[State]) -> isize { return 0 }
+    func sys_wake(_h: isize) { }
+    func sys_show(_s: ptr[State], _c: &Canvas) { }
+    func sys_close(_s: ptr[State]) { }
+    func sys_title(_s: ptr[State], _t: str) { }
+    func sys_resize(_s: ptr[State], _w: i32, _h: i32) { }
+    func sys_cursor(_s: ptr[State], _c: Cursor) { }
+    func sys_icon(_s: ptr[State], _c: &Canvas) { }
+    func sys_typing(_s: ptr[State], _on: bool, _x: f32, _y: f32, _h: f32) { }
+    func sys_clip_get(_s: ptr[State]) -> str { return "" }
+    func sys_clip_set(_s: ptr[State], _t: str) { }
+    func sys_dark() -> bool { return false }
+    func sys_message(title: str, text: str) { eprintln(title, ": ", text) }
+    func sys_ask(title: str, text: str) -> Answer { eprintln(title, ": ", text); return Answer::cancel }
+    func sys_file(_title: str, _name: str, _kinds: str, _save: bool) -> ?str { return none }
+    func sys_folder(_title: str) -> ?str { return none }
+}

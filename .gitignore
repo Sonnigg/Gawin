@@ -10,6 +10,8 @@
 /gawinls/gawinls.exe
 /gawinls/gw/gawinls
 /gawinls/gw/gawinls.exe
+/gawinpad/gawinpad
+/gawinpad/gawinpad.exe
 node_modules/
 target/
 # leftovers of older gawinc versions, which wrote their intermediate files next to the output

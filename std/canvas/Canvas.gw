@@ -1,0 +1,512 @@
+module std::canvas, canvas
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Drawing into a picture in memory:  import canvas      (needs no window and no operating system, works on every target)
+//
+//     mut c := canvas::Canvas::new(400, 300)
+//     c.clear(canvas::WHITE)
+//     c.fill_round(20.0, 20.0, 200.0, 80.0, 12.0, canvas::rgb(45, 127, 249))
+//     c.line(0.0, 0.0, 400.0, 300.0, 3.0, canvas::RED)
+//     mut font := canvas::Font::system() else { println(err); return }
+//     c.text(&font, 24.0, 40.0, 40.0, "Hello", canvas::WHITE)
+//     c.save_png("picture.png") else { println(err) }
+//
+// Positions are in pixels, from the top left corner, with fractions: edges are smooth (antialiased).
+// A colour is a u32, 0xAARRGGBB: AA is how much covers what is there (FF: all of it, 80: half, 00: nothing).
+// `window::Window` has a Canvas that is shown on the screen, `gui::Gui` draws its widgets into one.
+
+import core::vector
+import "Font.gw"
+import "Image.gw"
+
+pub type Color = u32
+
+pub const BLACK: u32 = 0xFF000000
+pub const WHITE: u32 = 0xFFFFFFFF
+pub const GRAY: u32 = 0xFF808080
+pub const RED: u32 = 0xFFE5484D
+pub const GREEN: u32 = 0xFF30A46C
+pub const BLUE: u32 = 0xFF2D7FF9
+pub const YELLOW: u32 = 0xFFF5C542
+pub const TRANSPARENT: u32 = 0
+
+pub func rgb(r: u8, g: u8, b: u8) -> u32 { return 0xFF000000 | (r as u32 << 16) | (g as u32 << 8) | b as u32 }
+pub func rgba(r: u8, g: u8, b: u8, a: u8) -> u32 { return (a as u32 << 24) | (r as u32 << 16) | (g as u32 << 8) | b as u32 }
+// the same colour, covering only `a` (0.0 to 1.0) of what it covered
+pub func fade(color: u32, a: f32) -> u32 {
+    k := if a <= 0.0 then 0.0 else if a >= 1.0 then 1.0 else a
+    return (color & 0x00FFFFFF) | (((color >> 24) as f32 * k + 0.5) as u32 << 24)
+}
+// between two colours: t = 0.0 is a, t = 1.0 is b
+pub func mix(a: u32, b: u32, t: f32) -> u32 {
+    k := ((if t <= 0.0 then 0.0 else if t >= 1.0 then 1.0 else t) * 255.0 + 0.5) as u32
+    mut out: u32 = 0
+    for i in 0..4 as u32 {
+        s := i * 8
+        out = out | ((((a >> s) & 255) * (255 - k) + ((b >> s) & 255) * k + 127) / 255) << s
+    }
+    return out
+}
+
+pub struct Rect {
+    pub:
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+pub func rect(x: f32, y: f32, w: f32, h: f32) -> Rect { return Rect { x: x, y: y, w: w, h: h } }
+for r: Rect => {
+    pub func contains(x: f32, y: f32) -> bool { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+    pub func right() -> f32 { return r.x + r.w }
+    pub func bottom() -> f32 { return r.y + r.h }
+    // smaller by `by` on every side
+    pub func inset(by: f32) -> Rect { return Rect { x: r.x + by, y: r.y + by, w: r.w - by * 2.0, h: r.h - by * 2.0 } }
+    // the part that is in both
+    pub func common(o: Rect) -> Rect {
+        x0 := if r.x > o.x then r.x else o.x
+        y0 := if r.y > o.y then r.y else o.y
+        x1 := if r.right() < o.right() then r.right() else o.right()
+        y1 := if r.bottom() < o.bottom() then r.bottom() else o.bottom()
+        return Rect { x: x0, y: y0, w: if x1 > x0 then x1 - x0 else 0.0, h: if y1 > y0 then y1 - y0 else 0.0 }
+    }
+}
+
+// ---------------------------------------------------------------- small mathematics (std's math works in f128)
+__LLVM func sqrt32(x: f32) -> f32 { "LLVM" => { r'call float @llvm.sqrt.f32(float $0)'(x) } }
+func floor_i(x: f32) -> i32 {
+    if x != x || x <= -2000000000.0 { return -2000000000 }
+    if x >= 2000000000.0 { return 2000000000 }
+    n := x as i32
+    return if n as f32 > x then n - 1 else n
+}
+func ceil_i(x: f32) -> i32 { return -floor_i(-x) }
+func min_i(a: i32, b: i32) -> i32 { return if a < b then a else b }
+func max_i(a: i32, b: i32) -> i32 { return if a > b then a else b }
+
+// `color` over `under`, with a more of 0..255 on top of the colour's own alpha
+func over(under: u32, color: u32, cover: u32) -> u32 {
+    unsafe {
+        a := ((color >> 24) * cover + 127) / 255
+        if a == 255 { return color }
+        if a == 0 { return under }
+        na := 255 - a
+        rb := (color & 0x00FF00FF) * a + (under & 0x00FF00FF) * na + 0x00800080
+        g := ((color >> 8) & 255) * a + ((under >> 8) & 255) * na + 128
+        ua := under >> 24
+        oa := a + (ua * na + 127) / 255
+        if ua != 255 && oa != 0 {                              // the picture itself is see-through here
+            un := (ua * na + 127) / 255
+            r1 := (((color >> 16) & 255) * a + ((under >> 16) & 255) * un) / oa
+            g1 := (((color >> 8) & 255) * a + ((under >> 8) & 255) * un) / oa
+            b1 := ((color & 255) * a + (under & 255) * un) / oa
+            return (oa << 24) | (r1 << 16) | (g1 << 8) | b1
+        }
+        rb2 := ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+        g2 := ((g + (g >> 8)) >> 8) & 255
+        return 0xFF000000 | rb2 | (g2 << 8)
+    }
+}
+
+// ================================================================ the picture
+pub struct Canvas {
+    pub:
+    width: i32
+    height: i32
+    exposed:
+    pixels: Vector[u32]
+    x0: i32             // where drawing is allowed (set_clip)
+    y0: i32
+    x1: i32
+    y1: i32
+    acc: Vector[f32]    // work space of fill_path
+}
+
+for static Canvas => {
+    // a picture without anything in it: every pixel is see-through
+    pub func new(width: i32, height: i32) -> Canvas {
+        mut c := Canvas { width: 0, height: 0, .. }
+        c.resize(width, height)
+        return c
+    }
+}
+
+for c: Canvas => {
+    pub func pixel(x: i32, y: i32) -> u32 {
+        if x < 0 || y < 0 || x >= c.width || y >= c.height { return 0 }
+        return c.pixels.as_slice()[y as usize * c.width as usize + x as usize]
+    }
+    // all pixels, row after row
+    pub func data() -> []u32 { return c.pixels.as_slice() }
+    pub func clip() -> Rect { return Rect { x: c.x0 as f32, y: c.y0 as f32, w: (c.x1 - c.x0) as f32, h: (c.y1 - c.y0) as f32 } }
+}
+
+for *mut c: Canvas => {
+    // another size; what was drawn is gone
+    pub func resize(width: i32, height: i32) {
+        c.width = if width > 0 then width else 0
+        c.height = if height > 0 then height else 0
+        n := c.width as usize * c.height as usize
+        if n > c.pixels.len() || n * 4 < c.pixels.len() || c.pixels.len() % (if c.width > 0 then c.width as usize else 1) != 0 || n != c.pixels.len() {
+            mut v := Vector[u32]::new(n + 1) else { panic("no memory for a picture of $(width) x $(height)") }
+            for i in 0..n { v.push_back(0) }
+            c.pixels = v
+        }
+        c.no_clip()
+    }
+    // from now on only what is inside of r is drawn
+    pub func set_clip(r: Rect) {
+        c.x0 = max_i(0, floor_i(r.x + 0.5))
+        c.y0 = max_i(0, floor_i(r.y + 0.5))
+        c.x1 = max_i(c.x0, min_i(c.width, floor_i(r.right() + 0.5)))
+        c.y1 = max_i(c.y0, min_i(c.height, floor_i(r.bottom() + 0.5)))
+    }
+    pub func no_clip() { c.x0 = 0; c.y0 = 0; c.x1 = c.width; c.y1 = c.height }
+
+    pub func clear(color: u32) {
+        p := c.pixels.as_slice().ptr
+        n := c.pixels.len()
+        unsafe { for i: usize := 0; i < n; i += 1 { p[i] = color } }
+    }
+    pub func set_pixel(x: i32, y: i32, color: u32) { c.span(x, x + 1, y, color, 255) }
+
+    // pixels x0..x1 of row y
+    func span(from: i32, to: i32, y: i32, color: u32, cover: u32) {
+        a := max_i(from, c.x0)
+        b := min_i(to, c.x1)
+        if y < c.y0 || y >= c.y1 || a >= b { return }
+        row := y as usize * c.width as usize
+        p := c.pixels.as_slice().ptr
+        unsafe {
+            if (color >> 24) == 255 && cover >= 255 { for i := row + a as usize; i < row + b as usize; i += 1 { p[i] = color } }
+            else { for i := row + a as usize; i < row + b as usize; i += 1 { p[i] = over(p[i], color, cover) } }
+        }
+    }
+
+    // ---- areas
+    pub func fill_rect(x: f32, y: f32, w: f32, h: f32, color: u32) {
+        if w <= 0.0 || h <= 0.0 { return }
+        xa := floor_i(x); xb := ceil_i(x + w); ya := floor_i(y); yb := ceil_i(y + h)
+        whole := xa as f32 == x && xb as f32 == x + w && ya as f32 == y && yb as f32 == y + h
+        for yy in max_i(ya, c.y0)..min_i(yb, c.y1) {
+            if whole { c.span(xa, xb, yy, color, 255); continue }
+            top := if yy as f32 > y then yy as f32 else y
+            bot := if (yy + 1) as f32 < y + h then (yy + 1) as f32 else y + h
+            v := bot - top
+            left := (if (xa + 1) as f32 < x + w then (xa + 1) as f32 else x + w) - x
+            c.span(xa, xa + 1, yy, color, (left * v * 255.0 + 0.5) as u32)
+            if xb - xa > 1 {
+                c.span(xa + 1, xb - 1, yy, color, (v * 255.0 + 0.5) as u32)
+                c.span(xb - 1, xb, yy, color, ((x + w - (xb - 1) as f32) * v * 255.0 + 0.5) as u32)
+            }
+        }
+    }
+    // the edge of a rectangle, `t` wide, inside of it
+    pub func stroke_rect(x: f32, y: f32, w: f32, h: f32, t: f32, color: u32) {
+        c.fill_rect(x, y, w, t, color)
+        c.fill_rect(x, y + h - t, w, t, color)
+        c.fill_rect(x, y + t, t, h - t * 2.0, color)
+        c.fill_rect(x + w - t, y + t, t, h - t * 2.0, color)
+    }
+    // a rectangle with round corners of radius r
+    pub func fill_round(x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) { c.round(x, y, w, h, r, 0.0, color) }
+    pub func stroke_round(x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, color: u32) { if t > 0.0 { c.round(x, y, w, h, r, t, color) } }
+    pub func fill_circle(x: f32, y: f32, r: f32, color: u32) { c.round(x - r, y - r, r * 2.0, r * 2.0, r, 0.0, color) }
+    pub func stroke_circle(x: f32, y: f32, r: f32, t: f32, color: u32) { if t > 0.0 { c.round(x - r, y - r, r * 2.0, r * 2.0, r, t, color) } }
+
+    // every pixel by its distance from the edge; t = 0: filled, else only the outer t pixels
+    func round(x: f32, y: f32, w: f32, h: f32, radius: f32, t: f32, color: u32) {
+        if w <= 0.0 || h <= 0.0 { return }
+        half := (if w < h then w else h) / 2.0
+        r := if radius > half then half else if radius < 0.0 then 0.0 else radius
+        hx := w / 2.0
+        hy := h / 2.0
+        cx := x + hx
+        cy := y + hy
+        // columns between which nothing but the distance to the upper and lower edge counts
+        band := (if r > t then r else t) + 1.0
+        in0 := ceil_i(x + band)
+        in1 := floor_i(x + w - band)
+        for yy in max_i(floor_i(y), c.y0)..min_i(ceil_i(y + h), c.y1) {
+            dy := (yy as f32 + 0.5) - cy
+            qy := (if dy < 0.0 then -dy else dy) - (hy - r)
+            mut xx := max_i(floor_i(x), c.x0)
+            end := min_i(ceil_i(x + w), c.x1)
+            for xx < end {
+                if xx >= in0 && xx < in1 {
+                    cov := #cover_of(qy - r, t)
+                    if cov > 0 { c.span(xx, in1, yy, color, cov) }
+                    xx = in1
+                    continue
+                }
+                dx := (xx as f32 + 0.5) - cx
+                qx := (if dx < 0.0 then -dx else dx) - (hx - r)
+                d := if qx > 0.0 && qy > 0.0 then sqrt32(qx * qx + qy * qy) - r else (if qx > qy then qx else qy) - r
+                cov := #cover_of(d, t)
+                if cov > 0 { c.span(xx, xx + 1, yy, color, cov) }
+                xx += 1
+            }
+        }
+    }
+    // a soft shadow around a rectangle with round corners
+    pub func shadow(x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, color: u32) {
+        if blur <= 0.0 { return }
+        hx := w / 2.0
+        hy := h / 2.0
+        for yy in max_i(floor_i(y - blur), c.y0)..min_i(ceil_i(y + h + blur), c.y1) {
+            dy := (yy as f32 + 0.5) - (y + hy)
+            qy := (if dy < 0.0 then -dy else dy) - (hy - r)
+            for xx in max_i(floor_i(x - blur), c.x0)..min_i(ceil_i(x + w + blur), c.x1) {
+                dx := (xx as f32 + 0.5) - (x + hx)
+                qx := (if dx < 0.0 then -dx else dx) - (hx - r)
+                d := if qx > 0.0 && qy > 0.0 then sqrt32(qx * qx + qy * qy) - r else (if qx > qy then qx else qy) - r
+                k := 1.0 - (d + blur * 0.25) / (blur * 1.25)
+                if k <= 0.0 { continue }
+                kk := if k > 1.0 then 1.0 else k
+                c.span(xx, xx + 1, yy, color, (kk * kk * 255.0) as u32)
+            }
+        }
+    }
+
+    // ---- lines and shapes
+    // a line of width t with round ends
+    pub func line(xa: f32, ya: f32, xb: f32, yb: f32, t: f32, color: u32) {
+        r := t / 2.0
+        dx := xb - xa
+        dy := yb - ya
+        len2 := dx * dx + dy * dy
+        for yy in max_i(floor_i((if ya < yb then ya else yb) - r - 1.0), c.y0)..min_i(ceil_i((if ya > yb then ya else yb) + r + 1.0), c.y1) {
+            // the columns where the line can be in this row
+            mut lo := (if xa < xb then xa else xb) - r - 1.0
+            mut hi := (if xa > xb then xa else xb) + r + 1.0
+            if (if dy < 0.0 then -dy else dy) > 0.5 {
+                slope := dx / dy
+                m := xa + (yy as f32 + 0.5 - ya) * slope
+                pad := (r + 1.5) * sqrt32(1.0 + slope * slope) + 1.0
+                if m - pad > lo { lo = m - pad }
+                if m + pad < hi { hi = m + pad }
+            }
+            for xx in max_i(floor_i(lo), c.x0)..min_i(ceil_i(hi), c.x1) {
+                px := xx as f32 + 0.5 - xa
+                py := yy as f32 + 0.5 - ya
+                mut k: f32 = if len2 > 0.0 then (px * dx + py * dy) / len2 else 0.0
+                k = if k < 0.0 then 0.0 else if k > 1.0 then 1.0 else k
+                ex := px - dx * k
+                ey := py - dy * k
+                cov := #cover_of(sqrt32(ex * ex + ey * ey) - r, 0.0)
+                if cov > 0 { c.span(xx, xx + 1, yy, color, cov) }
+            }
+        }
+    }
+    // everything inside of a closed path (Path::new(), move_to, line_to, curve_to)
+    pub func fill_path(p: &Path, color: u32) {
+        if p.lines.len() == 0 { return }
+        ox := max_i(floor_i(p.min_x), c.x0)
+        oy := max_i(floor_i(p.min_y), c.y0)
+        w := min_i(ceil_i(p.max_x), c.x1) - ox
+        h := min_i(ceil_i(p.max_y), c.y1) - oy
+        if w <= 0 || h <= 0 { return }
+        cover_lines(p.lines.as_slice(), ox as f32, oy as f32, w, h, &c.acc)
+        stride := w as usize + 2
+        for yy in 0..h {
+            mut sum: f32 = 0.0
+            for xx in 0..w {
+                sum += c.acc.as_slice()[yy as usize * stride + xx as usize]
+                a := if sum < 0.0 then -sum else sum
+                k := if a >= 1.0 then 255 as u32 else (a * 255.0 + 0.5) as u32
+                if k > 0 { c.span(ox + xx, ox + xx + 1, oy + yy, color, k) }
+            }
+        }
+    }
+
+    // ---- pictures
+    // another picture with its top left corner at x, y
+    pub func image(img: &Canvas, x: i32, y: i32) {
+        src := img.pixels.as_slice()
+        for yy in max_i(y, c.y0)..min_i(y + img.height, c.y1) {
+            for xx in max_i(x, c.x0)..min_i(x + img.width, c.x1) {
+                c.span(xx, xx + 1, yy, src[(yy - y) as usize * img.width as usize + (xx - x) as usize], 255)
+            }
+        }
+    }
+    // another picture, made as big as the rectangle
+    pub func image_scaled(img: &Canvas, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 || img.width == 0 || img.height == 0 { return }
+        sx := img.width as f32 / w
+        sy := img.height as f32 / h
+        for yy in max_i(floor_i(y + 0.5), c.y0)..min_i(floor_i(y + h + 0.5), c.y1) {
+            for xx in max_i(floor_i(x + 0.5), c.x0)..min_i(floor_i(x + w + 0.5), c.x1) {
+                u0 := (xx as f32 - x) * sx
+                v0 := (yy as f32 - y) * sy
+                c.span(xx, xx + 1, yy, #sample(img, u0, v0, sx, sy), 255)
+            }
+        }
+    }
+}
+
+// how much of a pixel is covered when its middle is d away from the edge (negative: inside)
+func #cover_of(d: f32, t: f32) -> u32 {
+    a := 0.5 - d
+    if a <= 0.0 { return 0 }
+    mut k: f32 = if a > 1.0 then 1.0 else a
+    if t > 0.0 {
+        inner := 0.5 - (d + t)
+        if inner >= 1.0 { return 0 }
+        if inner > 0.0 { k = k - inner }
+        if k < 0.0 { return 0 }
+    }
+    return (k * 255.0 + 0.5) as u32
+}
+// the average of the pixels that u..u+du, v..v+dv covers (smaller), or between the neighbours (bigger)
+func #sample(img: &Canvas, u: f32, v: f32, du: f32, dv: f32) -> u32 {
+    if du > 1.0 || dv > 1.0 {
+        xa := max_i(0, floor_i(u)); xb := max_i(xa + 1, min_i(img.width, floor_i(u + du + 0.5)))
+        ya := max_i(0, floor_i(v)); yb := max_i(ya + 1, min_i(img.height, floor_i(v + dv + 0.5)))
+        mut a: u64 = 0; mut r: u64 = 0; mut g: u64 = 0; mut b: u64 = 0; mut n: u64 = 0
+        for y in ya..yb { for x in xa..xb {
+            p := img.pixel(x, y)
+            pa := (p >> 24) as u64
+            a += pa; r += ((p >> 16) & 255) as u64 * pa; g += ((p >> 8) & 255) as u64 * pa; b += (p & 255) as u64 * pa; n += 1
+        } }
+        if a == 0 { return 0 }
+        return ((a / n) as u32 << 24) | ((r / a) as u32 << 16) | ((g / a) as u32 << 8) | (b / a) as u32
+    }
+    x := u + du / 2.0 - 0.5
+    y := v + dv / 2.0 - 0.5
+    xi := floor_i(x)
+    yi := floor_i(y)
+    xa := max_i(0, xi); xb := min_i(img.width - 1, xi + 1); ya := max_i(0, yi); yb := min_i(img.height - 1, yi + 1)
+    top := mix(img.pixel(xa, ya), img.pixel(xb, ya), x - xi as f32)
+    bottom := mix(img.pixel(xa, yb), img.pixel(xb, yb), x - xi as f32)
+    return mix(top, bottom, y - yi as f32)
+}
+
+// ================================================================ paths
+pub struct Line { pub: xa: f32  ya: f32  xb: f32  yb: f32 }
+
+// The outline of a shape: move_to starts a part, line_to / curve_to go on, and every part is closed by itself.
+pub struct Path {
+    lines: Vector[Line]
+    sx: f32
+    sy: f32
+    x: f32
+    y: f32
+    min_x: f32
+    min_y: f32
+    max_x: f32
+    max_y: f32
+}
+for static Path => {
+    pub func new() -> Path { return Path { min_x: 1.0e9, min_y: 1.0e9, max_x: -1.0e9, max_y: -1.0e9, .. } }
+}
+for *mut p: Path => {
+    pub func move_to(x: f32, y: f32) { p.close(); p.sx = x; p.sy = y; p.x = x; p.y = y }
+    pub func close() { if p.x != p.sx || p.y != p.sy { p.line_to(p.sx, p.sy) } }
+    pub func line_to(x: f32, y: f32) {
+        p.lines.push_back(Line { xa: p.x, ya: p.y, xb: x, yb: y })
+        p.grow(p.x, p.y)
+        p.grow(x, y)
+        p.x = x
+        p.y = y
+    }
+    // a curve to x, y that is pulled towards cx, cy (quadratic)
+    pub func curve_to(cx: f32, cy: f32, x: f32, y: f32) {
+        ax := p.x
+        ay := p.y
+        // the more it bends, the more pieces
+        bx := ax - 2.0 * cx + x
+        by := ay - 2.0 * cy + y
+        n := 1 + min_i(40, floor_i(sqrt32(sqrt32(bx * bx + by * by)) * 1.5))
+        for i in 1..n + 1 {
+            t := i as f32 / n as f32
+            u := 1.0 - t
+            p.line_to(u * u * ax + 2.0 * u * t * cx + t * t * x, u * u * ay + 2.0 * u * t * cy + t * t * y)
+        }
+    }
+    func grow(x: f32, y: f32) {
+        if x < p.min_x { p.min_x = x }
+        if y < p.min_y { p.min_y = y }
+        if x > p.max_x { p.max_x = x }
+        if y > p.max_y { p.max_y = y }
+    }
+}
+
+// How much of every pixel of a w x h area (its corner at ox, oy) the lines enclose. `acc` gets rows of w + 2 numbers; the sum of a row up to
+// a pixel is what is covered there. (The area under every line is added where it begins: no sorting, no scanlines.)
+func cover_lines(lines: []Line, ox: f32, oy: f32, w: i32, h: i32, acc: &Vector[f32]) {
+    need := (w as usize + 2) * h as usize
+    for acc.len() < need { acc.push_back(0.0) }
+    a := acc.as_slice().ptr
+    unsafe { for i: usize := 0; i < need; i += 1 { a[i] = 0.0 } }
+    right := w as f32
+    for l in lines {
+        xa := l.xa - ox; ya := l.ya - oy; xb := l.xb - ox; yb := l.yb - oy
+        if ya == yb { continue }
+        // what is left of the area counts as if it were at its left edge, what is right of it does not matter
+        #cut_line(a, w, h, xa, ya, xb, yb, 0.0, right)
+    }
+}
+func #cut_line(a: ptr[f32], w: i32, h: i32, xa: f32, ya: f32, xb: f32, yb: f32, left: f32, right: f32) {
+    if xa <= left && xb <= left { #add_line(a, w, h, left, ya, left, yb); return }
+    if xa >= right && xb >= right { #add_line(a, w, h, right, ya, right, yb); return }
+    for side in 0..2 {
+        at := if side == 0 then left else right
+        if (xa < at && xb > at) || (xa > at && xb < at) {
+            my := ya + (yb - ya) * (at - xa) / (xb - xa)
+            #cut_line(a, w, h, xa, ya, at, my, left, right)
+            #cut_line(a, w, h, at, my, xb, yb, left, right)
+            return
+        }
+    }
+    #add_line(a, w, h, xa, ya, xb, yb)
+}
+func #add_line(a: ptr[f32], w: i32, h: i32, xa: f32, ya: f32, xb: f32, yb: f32) {
+    if ya == yb { return }
+    down := ya < yb
+    dir: f32 = if down then 1.0 else -1.0
+    x0 := if down then xa else xb
+    y0 := if down then ya else yb
+    x1 := if down then xb else xa
+    y1 := if down then yb else ya
+    slope := (x1 - x0) / (y1 - y0)
+    mut x := x0
+    if y0 < 0.0 { x -= y0 * slope }
+    unsafe {
+        for y := max_i(0, floor_i(y0)); y < min_i(h, ceil_i(y1)); y += 1 {
+            row := a + (y as usize * (w as usize + 2))
+            top := if y as f32 > y0 then y as f32 else y0
+            bot := if (y + 1) as f32 < y1 then (y + 1) as f32 else y1
+            dy := bot - top
+            next := x + slope * dy
+            d := dy * dir
+            mut l := if x < next then x else next
+            mut r := if x < next then next else x
+            if l < 0.0 { l = 0.0 }                               // (rounding)
+            if r > w as f32 { r = w as f32 }
+            if r < l { r = l }
+            li := floor_i(l)
+            ri := ceil_i(r)
+            if ri <= li + 1 {
+                m := 0.5 * (l + r) - li as f32
+                row[li as usize] += d - d * m
+                row[li as usize + 1] += d * m
+            } else {
+                s := 1.0 / (r - l)
+                lf := l - li as f32
+                a0 := 0.5 * s * (1.0 - lf) * (1.0 - lf)
+                rf := r - ri as f32 + 1.0
+                am := 0.5 * s * rf * rf
+                row[li as usize] += d * a0
+                if ri == li + 2 { row[li as usize + 1] += d * (1.0 - a0 - am) }
+                else {
+                    a1 := s * (1.5 - lf)
+                    row[li as usize + 1] += d * (a1 - a0)
+                    for i := li + 2; i < ri - 1; i += 1 { row[i as usize] += d * s }
+                    a2 := a1 + (ri - li - 3) as f32 * s
+                    row[ri as usize - 1] += d * (1.0 - a2 - am)
+                }
+                row[ri as usize] += d * am
+            }
+            x = next
+        }
+    }
+}

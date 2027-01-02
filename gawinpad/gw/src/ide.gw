@@ -1,0 +1,838 @@
+// What the language server knows, in the editor: problems, completion, hover, going to definitions, usages, renaming, quick fixes.
+module pad
+import core::vector
+import canvas
+import gui
+import json
+import window
+import os
+
+struct Item { label: str  kind: i32  detail: str  insert: str  snippet: bool }
+struct Fix { title: str  edit: str }
+struct Hit { path: str  at: Pos  len: usize  text: str }
+struct Symbol { name: str  detail: str  kind: i32  at: Pos  depth: i32 }
+struct Spot { path: str  at: Pos }
+
+struct Lists {                          // what is shown in front of the text
+    items: Vector[Item]
+    shown: Vector[usize]                // which of them fit to what is typed
+    pick: usize
+    top: usize
+    from: Pos                           // where the word begins
+    open: bool
+    asked: bool                         // with Ctrl+Space
+    box: canvas::Rect                   // where it was drawn
+    // ---- quick fixes
+    fixes: Vector[Fix]
+    fix_pick: usize
+    fix_box: canvas::Rect
+    // ---- the card beside the mouse
+    card: str
+    card_at: Pos
+    card_box: canvas::Rect
+    rest: Pos                           // where the mouse rests, since when
+    rest_since: u64
+    rest_asked: bool
+    quiet_x: f32                        // no card while the mouse is still where it was when something else was done
+    quiet_y: f32
+    // ---- the parameters of a call
+    call: str
+    call_from: usize                    // the parameter that is written now
+    call_to: usize
+    call_line: usize
+}
+
+// "name(${1:x})" -> the text, and what is marked in it
+struct Snippet { text: str  from: usize  to: usize }
+func open_snippet(s: str) -> Snippet {
+    mut out: String
+    mut from: usize = 0
+    mut to: usize = 0
+    mut found := false
+    mut n: usize = 0
+    mut i: usize = 0
+    for i < s.len {
+        c := unit(s, i)
+        if c == 92 && i + 1 < s.len { out.push_str(part(s, i + 1, i + 2)); i += 2; n += 1; continue }
+        if c == 36 && i + 1 < s.len && unit(s, i + 1) >= 48 && unit(s, i + 1) <= 57 {
+            i += 2
+            if !found { found = true; from = n; to = n }
+            continue
+        }
+        if c == 36 && i + 1 < s.len && unit(s, i + 1) == 123 {
+            mut k := i + 2
+            for k < s.len && unit(s, k) != 58 && unit(s, k) != 125 { k += 1 }
+            mut e := k
+            for e < s.len && unit(s, e) != 125 { e += 1 }
+            word := if e > k then part(s, k + 1, e) else ""
+            if !found { found = true; from = n; to = n + word.len }
+            out.push_str(word)
+            n += word.len
+            i = e + 1
+            continue
+        }
+        out.push_str(part(s, i, i + 1))
+        i += 1
+        n += 1
+    }
+    return Snippet { text: out.as_str().to_own(), from: if found then from else n, to: if found then to else n }
+}
+
+for *mut a: App => {
+    // ------------------------------------------------------------ keeping it up to date
+    func start_server() {
+        if os::getenv("GAWINPAD_NO_SERVER") != none { return }
+        a.server.start(a.folder, a.waker.at(0))
+        for i in 0..a.docs.len() { d := &a.docs.as_slice()[i]; *mut d.known_there = false; *mut d.number_there = 0 }
+        mut none_left: Vector[Problem]
+        a.problems = none_left
+    }
+    func speaks(d: &Doc) -> bool { return d.used && d.path.len > 0 && d.kind == Lang::gawin }
+    func sync_docs() {
+        if !a.server.is_there() { return }
+        if a.server.died() {
+            if a.server.starts < 6 { a.say("The language server gave up and was started again"); a.start_server() } else { a.server.stop(); a.say("The language server gives up again and again: no help while you type") }
+            return
+        }
+        for i in 0..a.tabs.len() {
+            d := &a.docs.as_slice()[a.tabs.at(i)]
+            if !a.speaks(d) { continue }
+            uri := to_uri(d.path)
+            if !d.known_there {
+                if d.number_there > 0 { a.server.tell("textDocument/didClose", "{\"textDocument\":{\"uri\":\"$(uri)\"}}") }
+                *mut d.known_there = true
+                *mut d.number_there = d.number_there + 1
+                mut v: Vector[Edit]
+                *mut d.edits = v
+                a.server.tell("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"$(uri)\",\"languageId\":\"gawin\",\"version\":$(d.number_there),\"text\":$(quoted(d.all_text()))}}")
+            } else if d.edits.len() > 0 {
+                *mut d.number_there = d.number_there + 1
+                mut s: String
+                for k in 0..d.edits.len() {
+                    e := d.edits.at(k)
+                    if k > 0 { s.push_str(",") }
+                    s.push_str("{\"range\":$(range_json(e.from, e.to)),\"text\":$(quoted(e.new))}")
+                    a.shift_problems(d.path, &e)
+                }
+                mut v: Vector[Edit]
+                *mut d.edits = v
+                a.server.tell("textDocument/didChange", "{\"textDocument\":{\"uri\":\"$(uri)\",\"version\":$(d.number_there)},\"contentChanges\":[$(s.as_str())]}")
+            }
+        }
+    }
+    // until the server has looked again, problems stay at their text
+    func shift_problems(path: str, e: &Edit) {
+        mut more: isize = 0
+        for u in e.new.units() { if u as u32 == 10 { more += 1 } }
+        more -= (e.to.line - e.from.line) as isize
+        mut v: Vector[Problem]
+        for p in a.problems.as_slice() {
+            mut q := p
+            if p.path == path && !less(p.to, e.from) {
+                if !less(p.from, e.to) {
+                    if p.from.line == e.to.line && more == 0 && e.new.find("\n") == none { k := e.new.len as isize - (e.to.col as isize - e.from.col as isize); q.from.col = (q.from.col as isize + k) as usize; if p.to.line == e.to.line { q.to.col = (q.to.col as isize + k) as usize } }
+                    q.from.line = (q.from.line as isize + more) as usize
+                    q.to.line = (q.to.line as isize + more) as usize
+                } else { continue }                                     // in the middle of it
+            }
+            v.push_back(q)
+        }
+        a.problems = v
+    }
+    func forget_doc(d: &Doc) { if d.number_there > 0 && a.server.is_there() { a.server.tell("textDocument/didClose", "{\"textDocument\":{\"uri\":\"$(to_uri(d.path))\"}}") } }
+    func tell_saved(path: str) { a.server.tell("textDocument/didSave", "{\"textDocument\":{\"uri\":\"$(to_uri(path))\"}}") }
+    func disk_changed() { a.server.tell("workspace/didChangeWatchedFiles", "{\"changes\":[]}") }
+
+    // ------------------------------------------------------------ questions
+    func place_json(d: &Doc, p: Pos) -> str { return "{\"textDocument\":{\"uri\":\"$(to_uri(d.path))\"},\"position\":$(pos_json(p))" }
+    func ask_at(want: Want, method: str, p: Pos, more: str = "") {
+        if !a.any() { return }
+        d := a.doc()
+        if !a.speaks(d) || !a.server.is_there() { if want != Want::hover && want != Want::completion { a.say(if d.path.len == 0 then "Save the file first" else "Only for .gw files") }; return }
+        a.sync_docs()
+        a.server.ask(want, method, "$(a.place_json(d, p))$(more)}", d.path, d.version, p)
+    }
+    func complete(asked: bool) {
+        if !a.any() { return }
+        d := a.doc()
+        w := d.word_at(d.caret)
+        a.lists.from = w.from
+        a.lists.asked = asked
+        a.ask_at(Want::completion, "textDocument/completion", d.caret)
+    }
+    func to_definition(p: Pos) { a.ask_at(Want::definition, "textDocument/definition", p) }
+    func usages() { a.ask_at(Want::references, "textDocument/references", a.doc().caret, ",\"context\":{\"includeDeclaration\":true}") }
+    func reformat() { d := a.doc(); a.ask_at(Want::format, "textDocument/formatting", d.caret, ",\"options\":{\"tabSize\":4,\"insertSpaces\":$(!d.tabs)}") }
+    func symbols() { a.ask_at(Want::symbols, "textDocument/documentSymbol", a.doc().caret) }
+    func begin_rename() {
+        d := a.doc()
+        if !a.speaks(d) { a.say("Only for .gw files"); return }
+        w := d.word_at(d.caret)
+        if same(w.from, w.to) { a.say("Put the caret into a name first"); return }
+        a.name = d.text(w.from, w.to)
+        a.rename_at = d.caret
+        a.begin_ask(Ask::symbol_name)
+    }
+    func rename_to(name: str) { a.ask_at(Want::rename, "textDocument/rename", a.rename_at, ",\"newName\":$(quoted(name))") }
+    func quick_fix() {
+        d := a.doc()
+        mut list: String
+        mut n := 0
+        for p in a.problems.as_slice() { if p.path == d.path && d.caret.line >= p.from.line && d.caret.line <= p.to.line { if n > 0 { list.push_str(",") }; list.push_str(p.raw); n += 1 } }
+        if n == 0 { a.say("There is no problem in this line"); return }
+        a.ask_at(Want::fixes, "textDocument/codeAction", d.caret, ",\"range\":$(range_json(d.caret, d.caret)),\"context\":{\"diagnostics\":[$(list.as_str())]}")
+    }
+    // ------------------------------------------------------------ the menu of the right button
+    // what it was opened on; it stays like that while it is open
+    func look_under_mouse() {
+        d := a.doc()
+        a.menu_name = false
+        a.menu_fix = false
+        if !a.speaks(d) { return }
+        a.menu_at = if d.mouse_on then d.mouse else d.caret
+        for p in a.problems.as_slice() { if p.path == d.path && a.menu_at.line >= p.from.line && a.menu_at.line <= p.to.line { a.menu_fix = true } }
+        if d.mouse_on { a.menu_name = d.is_name(d.mouse) }
+    }
+    func text_menu(ui: &gui::Gui, h: &gui::Hands) {
+        mut items: Vector[str]
+        mut codes: Vector[i32]                                       // below 100: of the Code menu, else of the Edit menu
+        if a.menu_name {
+            items.push_back("Go to definition\tF12"); codes.push_back(3)
+            items.push_back("Find usages\tShift+F12"); codes.push_back(4)
+            items.push_back("Rename...\tShift+F6"); codes.push_back(8)
+        }
+        if a.menu_fix { items.push_back("Quick fix\tAlt+Enter"); codes.push_back(1) }
+        if items.len() > 0 { items.push_back("-"); codes.push_back(-1) }
+        items.push_back("Cut\tCtrl+X"); codes.push_back(103)
+        items.push_back("Copy\tCtrl+C"); codes.push_back(104)
+        items.push_back("Paste\tCtrl+V"); codes.push_back(105)
+        items.push_back("-"); codes.push_back(-1)
+        items.push_back("Select all\tCtrl+A"); codes.push_back(106)
+        n := ui.context_menu(items.as_slice())
+        if n < 0 || n as usize >= codes.len() { return }
+        code := codes.at(n as usize)
+        a.to_editor = true
+        a.lists.quiet_x = h.x                                        // no card where the menu was
+        a.lists.quiet_y = h.y
+        if code >= 100 { a.edit_command(ui, code - 100); return }
+        // it is about the word that was clicked, not about where the caret is
+        d := a.doc()
+        d.go(d.ending_of(a.menu_at), false)
+        a.code_command(code)
+    }
+    func next_problem(back: bool) {
+        if !a.any() { return }
+        d := a.doc()
+        mut best: ?Pos = none
+        mut edge: ?Pos = none
+        for p in a.problems.as_slice() {
+            if p.path != d.path { continue }
+            after := if back then less(p.from, d.caret) else less(d.caret, p.from)
+            if after && (best == none || (if back then less(best.unwrap(), p.from) else less(p.from, best.unwrap()))) { best = p.from }
+            if edge == none || (if back then less(edge.unwrap(), p.from) else less(p.from, edge.unwrap())) { edge = p.from }
+        }
+        to := if best != none then best.unwrap() else if edge != none then edge.unwrap() else { a.say("No problems in this file"); return }
+        d.go(d.ending_of(to), false)
+        *mut d.middle = true
+        for p in a.problems.as_slice() { if p.path == d.path && same(p.from, to) { a.say(first_line(p.text)); break } }
+    }
+
+    // ------------------------------------------------------------ answers
+    func listen_to_server() {
+        mut n := 0
+        for n < 200 {
+            s := a.server.message() else { return }
+            n += 1
+            mut v := json::parse(s) else { continue }
+            method := text_in(&v, "method")
+            if method == "textDocument/publishDiagnostics" { p := v.get("params") else { continue }; a.new_problems(p); continue }
+            if method.len > 0 { continue }
+            id := v.get("id") else { continue }
+            w := a.server.question_of(id.int() else 0)
+            if w.want == Want::start { a.server.began(); continue }
+            bad := text_in(&v, "error.message")
+            if bad.len > 0 { if w.want == Want::rename || w.want == Want::definition { a.say(bad) }; continue }
+            r := v.get("result") else { continue }
+            a.answer(&w, r)
+        }
+    }
+    func new_problems(p: &json::Value) {
+        path := from_uri(text_in(p, "uri"))
+        mut v: Vector[Problem]
+        for x in a.problems.as_slice() { if !same_path(x.path, path) { v.push_back(x) } }
+        mine := a.own_path(path)
+        list := p.get("diagnostics") else { return }
+        for x_at in 0..list.len() { x := &list.items()[x_at]
+            r := x.get("range") else { continue }
+            level := x.path("severity") else { continue }
+            v.push_back(Problem { path: mine, from: pos_of(r, "start"), to: pos_of(r, "end"), warning: (level.int() else 1) != 1, text: text_in(x, "message"), raw: json::encode(x) })
+        }
+        a.problems = v
+    }
+    // the way this program writes it
+    func own_path(path: str) -> str { for i in 0..a.tabs.len() { d := &a.docs.as_slice()[a.tabs.at(i)]; if same_path(d.path, path) { return d.path } }; return path }
+
+    func answer(w: &Wait, r: &json::Value) {
+        if !a.any() { return }
+        d := a.doc()
+        here := d.path == w.path
+        match w.want {
+            .completion then { if here { a.take_items(r) } }
+            .hover then {
+                if !here || a.lists.card_at.line != w.at.line || a.lists.card_at.col != w.at.col { return }
+                s := text_in(r, "contents.value")
+                if s.len > 0 { a.lists.card = if a.lists.card.len > 0 then "$(a.lists.card)\n---\n$(s)" else s }
+            }
+            .signature then { if here { a.take_call(r) } }
+            .definition then {
+                if r.is_null() { a.say("Nothing to go to"); return }
+                if r.kind == json::Kind::array { one := r.at(0) else { a.say("Nothing to go to"); return }; a.answer(w, one); return }
+                path := from_uri(text_in(r, "uri"))
+                range := r.get("range") else { return }
+                p := pos_of(range, "start")
+                // it is the definition already: then who uses it?
+                if same_path(path, w.path) && p.line == w.at.line && w.at.col >= p.col && w.at.col <= pos_of(range, "end").col { a.usages(); return }
+                a.go_to(path, p)
+            }
+            .references then {
+                mut v: Vector[Hit]
+                for x_at in 0..r.len() { x := &r.items()[x_at]
+                    range := x.get("range") else { continue }
+                    p := pos_of(range, "start")
+                    e := pos_of(range, "end")
+                    v.push_back(Hit { path: a.own_path(from_uri(text_in(x, "uri"))), at: p, len: if e.col > p.col then e.col - p.col else 0, text: "" })
+                }
+                a.found_title = "$(v.len()) usage$(if v.len() == 1 then "" else "s")"
+                count := v.len()
+                a.found = v
+                a.fill_hits()
+                if count == 0 { a.say("No usages"); return }
+                a.found_scroll = 0.0
+                a.open_bottom(1)
+            }
+            .rename then { a.change_files(r) }
+            .format then {
+                if !here || d.version != w.version { return }
+                mut v: Vector[Edit]
+                for x_at in 0..r.len() { x := &r.items()[x_at]; v.push_back(edit_of(x)) }
+                if v.len() == 0 { a.say("Looks fine already"); return }
+                line := d.caret
+                d.change_all(&v)
+                *mut d.caret = d.ending_of(line)
+                *mut d.mark = d.caret
+                a.say("Formatted")
+            }
+            .symbols then {
+                mut v: Vector[Symbol]
+                add_symbols(r.items(), 0, &v)
+                a.outline = v
+                a.name = ""
+                a.hits_for = "?"
+                a.begin_ask(Ask::symbol)
+            }
+            .fixes then {
+                mut v: Vector[Fix]
+                for x_at in 0..r.len() { x := &r.items()[x_at]; e := x.get("edit") else { continue }; v.push_back(Fix { title: text_in(x, "title"), edit: json::encode(e) }) }
+                if v.len() == 0 { a.say("No quick fix for this one") }
+                a.lists.fixes = v
+                a.lists.fix_pick = 0
+                a.lists.open = false
+            }
+            default then { }
+        }
+    }
+    func fill_hits() {
+        mut last := ""
+        mut doc := empty_doc()
+        for i in 0..a.found.len() {
+            h := &a.found.as_slice()[i]
+            if h.path != last {
+                last = h.path
+                mut found := false
+                for k in 0..a.tabs.len() { t := &a.docs.as_slice()[a.tabs.at(k)]; if t.path == last { doc.lines = t.lines.clone(); found = true } }
+                if !found { doc.load(last) else { continue } }
+            }
+            if h.at.line < doc.lines.len() { *mut h.text = doc.line(h.at.line) }
+        }
+    }
+    // {"changes": {"file://...": [edits]}}: open texts are changed here, the others in their files
+    func change_files(edit: &json::Value) {
+        changes := edit.get("changes") else { a.say("Nothing changed"); return }
+        mut count: usize = 0
+        mut files: usize = 0
+        for uri in changes.keys() {
+            list := changes.get(uri) else { continue }
+            path := from_uri(uri)
+            mut v: Vector[Edit]
+            for x_at in 0..list.len() { x := &list.items()[x_at]; v.push_back(edit_of(x)) }
+            count += v.len()
+            files += 1
+            mut open := false
+            for i in 0..a.tabs.len() {
+                d := &a.docs.as_slice()[a.tabs.at(i)]
+                if same_path(d.path, path) { caret := d.caret; d.change_all(&v); *mut d.caret = d.ending_of(caret); *mut d.mark = d.caret; open = true }
+            }
+            if !open {
+                mut d := empty_doc()
+                d.load(path) else { a.say("$(path): $(err)"); continue }
+                d.change_all(&v)
+                d.save(path) else { a.say("$(path) cannot be written: $(err)"); continue }
+                a.disk_changed()
+            }
+        }
+        a.say("$(count) change$(if count == 1 then "" else "s") in $(files) file$(if files == 1 then "" else "s")")
+    }
+
+    // ------------------------------------------------------------ going somewhere, and back
+    func remember_spot() {
+        if !a.any() { return }
+        d := a.doc()
+        if d.path.len == 0 { return }
+        mut v: Vector[Spot]
+        from := if a.back.len() > 60 then 1 as usize else 0
+        for i in from..a.back.len() { v.push_back(a.back.at(i)) }
+        v.push_back(Spot { path: d.path, at: d.caret })
+        a.back = v
+        mut w: Vector[Spot]
+        a.forward = w
+    }
+    func go_to(path: str, p: Pos) {
+        a.remember_spot()
+        a.show_spot(path, p)
+    }
+    func show_spot(path: str, p: Pos) {
+        if !a.open(path) { return }
+        d := a.doc()
+        d.go(d.ending_of(p), false)
+        *mut d.middle = true
+        a.to_editor = true
+    }
+    func travel(forward: bool) {
+        list := if forward then a.forward.clone() else a.back.clone()
+        if list.len() == 0 { return }
+        to := list.at(list.len() - 1)
+        mut rest: Vector[Spot]
+        for i in 0..list.len() - 1 { rest.push_back(list.at(i)) }
+        if a.any() { d := a.doc(); here := Spot { path: d.path, at: d.caret }; if d.path.len > 0 { if forward { a.back.push_back(here) } else { a.forward.push_back(here) } } }
+        if forward { a.forward = rest } else { a.back = rest }
+        a.show_spot(to.path, to.at)
+    }
+
+    // ------------------------------------------------------------ completion
+    func close_lists() { a.lists.open = false; mut v: Vector[Fix]; a.lists.fixes = v; a.lists.card = ""; a.lists.call = "" }
+    func take_items(r: &json::Value) {
+        d := a.doc()
+        list := if r.kind == json::Kind::array then r else r.get("items") else { return }
+        mut v: Vector[Item]
+        for x_at in 0..list.len() { x := &list.items()[x_at]
+            label := text_in(x, "label")
+            mut insert := text_in(x, "insertText")
+            if insert.len == 0 { insert = text_in(x, "textEdit.newText") }
+            kind := x.path("kind") else { continue }
+            form := x.path("insertTextFormat")
+            mut snippet := false
+            if form { snippet = (form.int() else 1) == 2 }
+            v.push_back(Item { label: label, kind: (kind.int() else 0) as i32, detail: text_in(x, "detail").replace("pub func ", "func "), insert: if insert.len > 0 then insert else label, snippet: snippet })
+        }
+        a.lists.items = v
+        a.lists.open = true
+        a.filter_items(d)
+        if !a.lists.open && a.lists.asked { a.say("Nothing fits here") }
+    }
+    func filter_items(d: &Doc) {
+        from := a.lists.from
+        if d.caret.line != from.line || d.caret.col < from.col || d.marked() { a.lists.open = false; return }
+        typed := d.text(from, d.caret)
+        for i in 0..typed.len { if !is_word(unit(typed, i)) && unit(typed, i) != 64 && unit(typed, i) != 35 { a.lists.open = false; return } }
+        mut best: Vector[usize]
+        mut points: Vector[i32]
+        for i in 0..a.lists.items.len() {
+            it := &a.lists.items.as_slice()[i]
+            n := item_points(it.label, typed)
+            if n == 0 { continue }
+            // (they come in the order that the server likes best: that stays among equals)
+            mut k := best.len()
+            if k == 80 && points.at(79) >= n { continue }
+            if k == 80 { k = 79; best.as_slice()[79] = i; points.as_slice()[79] = n } else { best.push_back(i); points.push_back(n) }
+            for k > 0 && points.at(k - 1) < points.at(k) {
+                x := best.at(k); y := points.at(k)
+                best.as_slice()[k] = best.at(k - 1); points.as_slice()[k] = points.at(k - 1)
+                best.as_slice()[k - 1] = x; points.as_slice()[k - 1] = y
+                k -= 1
+            }
+        }
+        if best.len() == 0 || (best.len() == 1 && !a.lists.asked && a.lists.items.as_slice()[best.at(0)].label == typed) { a.lists.open = false }
+        a.lists.shown = best
+        a.lists.pick = 0
+        a.lists.top = 0
+    }
+    // Enter is a new line and takes nothing: the picked name is typed already, and taking it would add nothing
+    func whole_name() -> bool {
+        if !a.lists.open || a.lists.asked || a.lists.pick >= a.lists.shown.len() { return false }
+        from := a.lists.from
+        d := a.doc()
+        // one letter is not enough to be sure, either (but p.x is); Tab takes it
+        before := if from.col > 0 then unit(d.line(from.line), from.col - 1) else 0
+        if a.lists.pick == 0 && d.caret.col == from.col + 1 && before != 46 && before != 58 { return true }
+        it := &a.lists.items.as_slice()[a.lists.shown.at(a.lists.pick)]
+        return a.lists.pick == 0 && !it.snippet && it.insert == a.doc().text(a.lists.from, a.doc().caret)
+    }
+    func take_item() {
+        d := a.doc()
+        if a.lists.pick >= a.lists.shown.len() { a.lists.open = false; return }
+        it := a.lists.items.at(a.lists.shown.at(a.lists.pick))
+        a.lists.open = false
+        mut s := if it.snippet then open_snippet(it.insert) else Snippet { text: it.insert, from: it.insert.len, to: it.insert.len }
+        end := d.word_at(d.caret).to
+        line := d.line(end.line)
+        if end.col < line.len && unit(line, end.col) == 40 {                 // its ( is there already
+            k := s.text.find("(")
+            if k { s = Snippet { text: part(s.text, 0, k), from: k, to: k } }
+        }
+        from := a.lists.from
+        d.change(from, end, s.text)
+        *mut d.mark = d.after(from, part(s.text, 0, s.from))
+        *mut d.caret = d.after(from, part(s.text, 0, s.to))
+        *mut d.typing = false
+        l := d.line(d.caret.line)
+        if d.caret.col < l.len && unit(l, d.caret.col) == 41 && s.to < s.text.len && !d.marked() { d.expect_closer(41) }
+        if s.text.find("(") != none && s.from < s.text.len { a.ask_call() }
+    }
+    func ask_call() { a.ask_at(Want::signature, "textDocument/signatureHelp", a.doc().caret) }
+    func take_call(r: &json::Value) {
+        one := r.path("signatures.0") else { a.lists.call = ""; return }
+        a.lists.call = text_in(one, "label")
+        a.lists.call_line = a.doc().caret.line
+        a.lists.call_from = 0
+        a.lists.call_to = 0
+        mut n: i64 = 0
+        x := one.path("activeParameter")
+        y := r.path("activeParameter")
+        if x { n = x.int() else 0 } else if y { n = y.int() else 0 }
+        p := one.path("parameters.$(n).label") else { return }
+        if p.kind == json::Kind::array {
+            f := p.at(0) else { return }
+            t := p.at(1) else { return }
+            a.lists.call_from = (f.int() else 0) as usize
+            a.lists.call_to = (t.int() else 0) as usize
+        } else { s := p.text() else ""; k := a.lists.call.find(s); if k { a.lists.call_from = k; a.lists.call_to = k + s.len } }
+    }
+    // after the keys went to the text
+    func after_typing(ui: &gui::Gui, h: &gui::Hands, before: u64, was: Pos) {
+        d := a.doc()
+        if d.version == before {
+            if !same(was, d.caret) { if a.lists.open { a.lists.open = false }; if d.caret.line != a.lists.call_line { a.lists.call = "" }; a.lists.card = ""; mut v: Vector[Fix]; a.lists.fixes = v }
+            return
+        }
+        a.lists.card = ""
+        mut v: Vector[Fix]
+        a.lists.fixes = v
+        if !a.speaks(d) || !h.focused { a.lists.open = false; return }
+        ui.redraw()
+        if h.typed.len == 0 { if a.lists.open { a.filter_items(d) }; return }
+        c := unit(h.typed, h.typed.len - 1)
+        s := d.line(d.caret.line)
+        n := d.caret.col
+        if c == 40 || c == 44 { a.ask_call() } else if c == 41 { a.lists.call = "" }
+        // in a text or a comment nothing is offered
+        colors := color_line(s, d.kind, d.caret.line < d.states.len() && d.states.at(d.caret.line) == 1)
+        mut k: usize = 0
+        mut ink := Ink::text
+        for p in colors.pieces.as_slice() { k += p.len; if k >= n { ink = p.ink; break } }
+        if ink == Ink::comment || ink == Ink::string || ink == Ink::number { a.lists.open = false; return }
+        if a.lists.open && is_word(c) { a.filter_items(d); return }
+        if c == 46 || (c == 58 && n >= 2 && unit(s, n - 2) == 58) { a.lists.open = false; a.complete(false) }
+        else if is_word(c) && !(c >= 48 && c <= 57) { w := d.word_at(d.caret); if d.caret.col - w.from.col == 1 || (!a.lists.open && !a.server.is_waiting(Want::completion)) { a.complete(false) } }
+        else { a.lists.open = false }
+    }
+    // the keys of an open list; before the text gets them
+    func list_keys(ui: &gui::Gui) {
+        if a.lists.fixes.len() > 0 {
+            n := a.lists.fixes.len()
+            if ui.shortcut("escape") { mut v: Vector[Fix]; a.lists.fixes = v }
+            else if ui.shortcut("down") { a.lists.fix_pick = (a.lists.fix_pick + 1) % n }
+            else if ui.shortcut("up") { a.lists.fix_pick = (a.lists.fix_pick + n - 1) % n }
+            else if ui.shortcut("enter") || ui.shortcut("tab") { a.take_fix() }
+            return
+        }
+        if a.lists.open {
+            n := a.lists.shown.len()
+            if n == 0 { a.lists.open = false; return }
+            if ui.shortcut("escape") { a.lists.open = false }
+            else if ui.shortcut("down") { a.lists.pick = (a.lists.pick + 1) % n }
+            else if ui.shortcut("up") { a.lists.pick = (a.lists.pick + n - 1) % n }
+            else if ui.shortcut("page_down") { a.lists.pick = if a.lists.pick + 9 < n then a.lists.pick + 9 else n - 1 }
+            else if ui.shortcut("page_up") { a.lists.pick = if a.lists.pick > 9 then a.lists.pick - 9 else 0 }
+            else if (!a.whole_name() && ui.shortcut("enter")) || ui.shortcut("tab") { a.take_item() }
+        } else if ui.shortcut("escape") { a.lists.call = ""; a.lists.card = "" }
+    }
+    func take_fix() {
+        f := a.lists.fixes.at(a.lists.fix_pick)
+        mut v: Vector[Fix]
+        a.lists.fixes = v
+        mut e := json::parse(f.edit) else { return }
+        a.change_files(&e)
+    }
+
+    // ------------------------------------------------------------ the card beside the mouse
+    func watch_mouse(ui: &gui::Gui, h: &gui::Hands) {
+        d := a.doc()
+        if a.lists.card.len > 0 && a.lists.card_box.w > 0.0 {
+            // it stays while the mouse is on it, or on its way there
+            b := a.lists.card_box
+            wide := canvas::rect(b.x - ui.u(6), b.y - ui.u(10) - d.line_h, b.w + ui.u(12), b.h + ui.u(20) + d.line_h * 2.0)
+            if wide.contains(h.x, h.y) && (!d.mouse_on || b.contains(h.x, h.y) || same(d.mouse, a.lists.card_at)) { return }
+        }
+        if h.pressed || h.right || h.typed.len > 0 || h.keys.len() > 0 { a.lists.quiet_x = h.x; a.lists.quiet_y = h.y; a.lists.card = "" }
+        if (h.x == a.lists.quiet_x && h.y == a.lists.quiet_y) || !d.mouse_on || a.lists.open || a.lists.fixes.len() > 0 { a.lists.card = ""; a.lists.rest_since = 0; return }
+        w := d.word_at(d.mouse)
+        if a.lists.rest_since == 0 || !same(w.from, a.lists.rest) { a.lists.rest = w.from; a.lists.rest_since = now_ms(); a.lists.rest_asked = false; if a.lists.card.len > 0 { a.lists.card = "" } }
+        if a.lists.rest_asked { return }
+        past := now_ms() - a.lists.rest_since
+        if past < 400 { ui.redraw_in((401 - past) as i32); return }
+        a.lists.rest_asked = true
+        mut s: String
+        for p in a.problems.as_slice() {
+            if p.path != d.path || less(d.mouse, p.from) || !less(d.mouse, if same(p.from, p.to) then at(p.to.line, p.to.col + 1) else p.to) { continue }
+            if s.as_str().len > 0 { s.push_str("\n---\n") }
+            s.push_str("$(if p.warning then "!w" else "!e")$(p.text.replace("\n", if p.warning then "\n!w" else "\n!e"))")
+        }
+        a.lists.card = s.as_str().to_own()
+        a.lists.card_at = d.mouse
+        a.lists.card_box = canvas::rect(0.0, 0.0, 0.0, 0.0)
+        if !same(w.from, w.to) { a.ask_at(Want::hover, "textDocument/hover", d.mouse) }
+        ui.redraw()
+    }
+    func draw_card(ui: &gui::Gui, area: canvas::Rect) {
+        if a.lists.card.len == 0 || !a.any() { a.lists.card_box = canvas::rect(0.0, 0.0, 0.0, 0.0); return }
+        d := a.doc()
+        t := &ui.theme
+        c := &ui.window.canvas
+        size := ui.text_px()
+        small := size * 0.94
+        pad := ui.u(10)
+        room := min(ui.u(620), area.w - ui.u(40))
+        // the lines: 0 words, 1 code, 2 a line across, 3 an error, 4 a warning, 5 what it is and where
+        mut lines: Vector[str]
+        mut kinds: Vector[i32]
+        mut code := false
+        for l0 in a.lists.card.split('\n').as_slice() {
+            l := l0.trim()
+            if l.starts_with("```") { code = !code; continue }
+            if code { lines.push_back(l0.to_own()); kinds.push_back(1); continue }
+            if l == "---" { if lines.len() > 0 { lines.push_back(""); kinds.push_back(2) }; continue }
+            if l.len == 0 { continue }
+            kind := if l.starts_with("!e") then 3 else if l.starts_with("!w") then 4 else if l.starts_with("*") && !l.starts_with("**") then 5 else 0
+            plain := (if kind == 3 || kind == 4 then part(l, 2, l.len) else if kind == 5 then l.replace("*", "") else l).replace("**", "").replace("`", "")
+            mut line: str = ""
+            for word in plain.split(' ').as_slice() {
+                next := if line.len == 0 then word else line + " " + word
+                if line.len > 0 && ui.font.width(size, next) > room { lines.push_back(line.to_own()); kinds.push_back(kind); line = word } else { line = next }
+            }
+            lines.push_back(line.to_own())
+            kinds.push_back(kind)
+        }
+        for lines.len() > 0 && kinds.at(lines.len() - 1) == 2 { mut v: Vector[str]; for i in 0..lines.len() - 1 { v.push_back(lines.at(i)) }; lines = v }
+        if lines.len() == 0 { return }
+        most := if lines.len() > 22 then 22 as usize else lines.len()
+        lh := round(ui.font.line_height(size) * 1.15)
+        mut w := ui.u(60)
+        mut h := pad * 2.0
+        for i in 0..most {
+            w = max(w, if kinds.at(i) == 1 then ui.mono.width(small, lines.at(i)) else if kinds.at(i) == 2 then 0.0 else ui.font.width(size, lines.at(i)))
+            h += if kinds.at(i) == 2 then ui.u(9) else lh
+        }
+        w = min(w, area.w - ui.u(40)) + pad * 2.0
+        word := d.word_at(d.ending_of(a.lists.card_at))
+        x0 := d.left - d.scroll_x + ui.mono.width_of(size, d.line(word.from.line), 0, word.from.col)
+        line_y := area.y + ui.u(4) + word.from.line as f32 * d.line_h - d.scroll
+        x := round(max(area.x + ui.u(6), min(x0, area.right() - w - ui.u(16))))
+        y := round(if line_y + d.line_h + h + ui.u(6) < area.bottom() || line_y - h < 0.0 then line_y + d.line_h + ui.u(2) else line_y - h - ui.u(2))
+        a.lists.card_box = canvas::rect(x, y, w, h)
+        box(ui, a.lists.card_box)
+        mut ty := y + pad
+        for i in 0..most {
+            k := kinds.at(i)
+            s := lines.at(i)
+            if k == 2 { c.fill_rect(x + pad, ty + ui.u(4), w - pad * 2.0, 1.0, t.border); ty += ui.u(9); continue }
+            if k == 1 { code_text(ui, small, x + pad, ty, s, w - pad * 2.0) }
+            else { c.text(&ui.font, size, x + pad, ty, s, if k == 3 then t.danger else if k == 4 then 0xFFE0A030 else if k == 5 then t.dim else t.text) }
+            ty += lh
+        }
+    }
+
+    // ------------------------------------------------------------ the lists beside the caret
+    func draw_lists(ui: &gui::Gui, area: canvas::Rect) {
+        t := &ui.theme
+        c := &ui.window.canvas
+        size := ui.text_px()
+        none_box := canvas::rect(0.0, 0.0, 0.0, 0.0)
+        if !a.any() { a.lists.box = none_box; a.lists.fix_box = none_box; return }
+        d := a.doc()
+        lh := round(ui.font.line_height(size) + ui.u(6))
+        if a.lists.fixes.len() > 0 {
+            mut w := ui.u(160)
+            for f in a.lists.fixes.as_slice() { w = max(w, ui.font.width(size, f.title) + ui.u(40)) }
+            r := beside(area, d.caret_x, d.caret_y, d.line_h, w, lh * a.lists.fixes.len() as f32 + ui.u(8))
+            box(ui, r)
+            for i in 0..a.lists.fixes.len() {
+                y := r.y + ui.u(4) + lh * i as f32
+                on := i == a.lists.fix_pick
+                if on { c.fill_round(r.x + ui.u(4), y, r.w - ui.u(8), lh, ui.u(5), t.accent) }
+                c.text(&ui.font, size, r.x + ui.u(14), y + ui.u(3), a.lists.fixes.at(i).title, if on then t.on_accent else t.text)
+            }
+            a.lists.fix_box = r
+        } else { a.lists.fix_box = none_box }
+
+        if a.lists.open && a.lists.shown.len() > 0 {
+            n := a.lists.shown.len()
+            rows := if n > 10 then 10 as usize else n
+            if a.lists.pick < a.lists.top { a.lists.top = a.lists.pick }
+            if a.lists.pick >= a.lists.top + rows { a.lists.top = a.lists.pick + 1 - rows }
+            if a.lists.top + rows > n { a.lists.top = n - rows }
+            mut name_w := ui.u(120)
+            mut detail_w: f32 = 0.0
+            for i in 0..(if n > 40 then 40 as usize else n) { it := &a.lists.items.as_slice()[a.lists.shown.at(i)]; name_w = max(name_w, ui.mono.width(size, it.label)); detail_w = max(detail_w, ui.mono.width(size * 0.88, it.detail)) }
+            name_w = min(name_w, ui.u(320))
+            w := ui.u(34) + name_w + (if detail_w > 0.0 then min(detail_w, ui.u(360)) + ui.u(24) else ui.u(10)) + ui.u(8)
+            x := d.caret_x - ui.mono.width(size, d.text(a.lists.from, d.caret)) - ui.u(30)
+            r := beside(area, x, d.caret_y, d.line_h, min(w, area.w - ui.u(20)), lh * rows as f32 + ui.u(8))
+            box(ui, r)
+            before := c.clip()
+            c.set_clip(r.inset(1.0))
+            for i in 0..rows {
+                k := a.lists.top + i
+                it := a.lists.items.at(a.lists.shown.at(k))
+                y := r.y + ui.u(4) + lh * i as f32
+                on := k == a.lists.pick
+                if on { c.fill_round(r.x + ui.u(4), y, r.w - ui.u(8), lh, ui.u(5), t.accent) }
+                kind_icon(ui, r.x + ui.u(9), y + (lh - ui.u(16)) / 2.0, it.kind)
+                c.text(&ui.mono, size, r.x + ui.u(32), y + ui.u(3), fitting(&ui.mono, size, it.label, name_w), if on then t.on_accent else t.text)
+                if it.detail.len > 0 { s := fitting(&ui.mono, size * 0.88, it.detail.replace("\n", " "), r.w - ui.u(64) - name_w); c.text(&ui.mono, size * 0.88, r.x + ui.u(50) + name_w, y + ui.u(4), s, if on then canvas::fade(t.on_accent, 0.8) else t.dim) }
+            }
+            if n > rows { all := r.h - ui.u(8); c.fill_round(r.right() - ui.u(6), r.y + ui.u(4) + all * a.lists.top as f32 / n as f32, ui.u(4), all * rows as f32 / n as f32, ui.u(2), canvas::fade(t.dim, 0.5)) }
+            c.set_clip(before)
+            a.lists.box = r
+        } else { a.lists.box = none_box }
+
+        if a.lists.call.len > 0 && a.lists.call_line == d.caret.line {
+            s := a.lists.call
+            small := size * 0.94
+            w := min(ui.mono.width(small, s) + ui.u(20), area.w - ui.u(20))
+            h := round(ui.mono.line_height(small)) + ui.u(10)
+            x := max(area.x + ui.u(6), min(d.caret_x - ui.u(20), area.right() - w - ui.u(16)))
+            y := if d.caret_y - h - ui.u(3) > area.y then d.caret_y - h - ui.u(3) else d.caret_y + d.line_h + ui.u(3) + (if a.lists.open then a.lists.box.h else 0.0)
+            r := canvas::rect(round(x), round(y), w, h)
+            box(ui, r)
+            if a.lists.call_to > a.lists.call_from && a.lists.call_to <= s.len {
+                x1 := ui.mono.width_of(small, s, 0, a.lists.call_from)
+                x2 := ui.mono.width_of(small, s, 0, a.lists.call_to)
+                c.fill_round(r.x + ui.u(10) + x1 - 2.0, r.y + ui.u(4), x2 - x1 + 4.0, h - ui.u(8), ui.u(3), canvas::fade(t.accent, 0.3))
+            }
+            code_text(ui, small, r.x + ui.u(10), r.y + ui.u(5), s, w - ui.u(20))
+        }
+    }
+    // a click on a list; before the text gets it, because it lies in front
+    func list_clicks(ui: &gui::Gui) -> bool {
+        b := a.lists.box
+        h := ui.widget_at(b, keyboard = false)
+        lh := round(ui.font.line_height(ui.text_px()) + ui.u(6))
+        if a.lists.open && b.w > 0.0 {
+            if h.hover && h.wheel != 0.0 { k := a.lists.pick as isize - (if h.wheel > 0.0 then 1 else -1); n := a.lists.shown.len() as isize; a.lists.pick = (if k < 0 then 0 as isize else if k >= n then n - 1 else k) as usize }
+            if h.pressed && h.y > b.y { k := a.lists.top + ((h.y - b.y - ui.u(4)) / lh) as usize; if k < a.lists.shown.len() { a.lists.pick = k; a.take_item(); a.to_editor = true } }
+        }
+        f := a.lists.fix_box
+        g := ui.widget_at(f, keyboard = false)
+        if f.w > 0.0 && a.lists.fixes.len() > 0 && g.pressed { k := ((g.y - f.y - ui.u(4)) / lh) as usize; if k < a.lists.fixes.len() { a.lists.fix_pick = k; a.take_fix(); a.to_editor = true } }
+        card := ui.widget_at(a.lists.card_box, keyboard = false)
+        return h.hover || g.hover || card.hover
+    }
+}
+
+func first_line(s: str) -> str { return part(s, 0, s.find("\n") else s.len) }
+func edit_of(x: &json::Value) -> Edit {
+    r := x.get("range") else { return Edit { from: at(0, 0), to: at(0, 0), new: "" } }
+    return Edit { from: pos_of(r, "start"), to: pos_of(r, "end"), new: text_in(x, "newText") }
+}
+func add_symbols(list: []json::Value, depth: i32, out: &Vector[Symbol]) {
+    for i in 0..list.len {
+        x := &list[i]
+        r := x.get("selectionRange") else { continue }
+        k := x.path("kind") else { continue }
+        out.push_back(Symbol { name: text_in(x, "name"), detail: text_in(x, "detail"), kind: (k.int() else 0) as i32, at: pos_of(r, "start"), depth: depth })
+        kids := x.get("children") else { continue }
+        add_symbols(kids.items(), depth + 1, out)
+    }
+}
+// how well a name fits to what is typed; 0: not at all
+func item_points(name: str, typed: str) -> i32 {
+    if typed.len == 0 { return 1 }
+    a := name.units()
+    b := typed.units()
+    if b.len > a.len { return 0 }
+    mut k: usize = 0
+    for k < b.len && a[k] == b[k] { k += 1 }
+    if k == b.len { return if a.len == b.len then 1000 else 900 }
+    k = 0
+    for k < b.len && lower(a[k] as u32) == lower(b[k] as u32) { k += 1 }
+    if k == b.len { return 800 }
+    k = 0
+    mut points := 100
+    mut last: usize = 0
+    for i in 0..a.len {
+        if k == b.len { break }
+        if lower(a[i] as u32) == lower(b[k] as u32) { if k > 0 && last + 1 == i { points += 20 } else if i == 0 || a[i - 1] as u32 == 95 { points += 15 }; last = i; k += 1 }
+    }
+    return if k == b.len && (lower(a[0] as u32) == lower(b[0] as u32) || b.len >= 2) then points else 0
+}
+func beside(area: canvas::Rect, x: f32, y: f32, line: f32, w: f32, h: f32) -> canvas::Rect {
+    px := max(area.x + 4.0, min(x, area.right() - w - 8.0))
+    py := if y + line + h + 4.0 <= area.bottom() || y - h < area.y then y + line + 2.0 else y - h - 2.0
+    return canvas::rect(round(px), round(py), round(w), round(h))
+}
+func box(ui: &gui::Gui, r: canvas::Rect) {
+    c := &ui.window.canvas
+    c.no_clip()
+    c.shadow(r.x, r.y + ui.u(3), r.w, r.h, ui.u(7), ui.u(14), 0x50000000)
+    c.fill_round(r.x, r.y, r.w, r.h, ui.u(7), ui.theme.panel)
+    c.stroke_round(r.x, r.y, r.w, r.h, ui.u(7), max(1.0, ui.scale_of()), ui.theme.border)
+}
+func code_text(ui: &gui::Gui, size: f32, x: f32, y: f32, s: str, room: f32) {
+    line := color_line(s, Lang::gawin, false)
+    mut from: usize = 0
+    for p in line.pieces.as_slice() {
+        dx := ui.mono.width_of(size, s, 0, from)
+        if dx > room { return }
+        ui.window.canvas.text(&ui.mono, size, x + dx, y, part(s, from, from + p.len), ink_color(p.ink, &ui.theme))
+        from += p.len
+    }
+}
+// a small square with a letter: f a function, s a struct...
+func kind_icon(ui: &gui::Gui, x: f32, y: f32, kind: i32) {
+    letter := match kind {
+        2, 6, 3, 12 then if kind == 6 then "v" else "f"
+        5, 8, 10 then if kind == 10 then "e" else "."
+        7, 22, 23 then "s"
+        9 then "m"
+        13 then "v"
+        14 then "k"
+        20 then "e"
+        21 then "c"
+        11 then "t"
+        25, 26 then "t"
+        default then "·"
+    }
+    color := match letter {
+        "f" then 0xFF5B8DEF as u32
+        "v" then 0xFFB07AD8
+        "s", "t", "e" then 0xFF3FA9B8
+        "m" then 0xFFD08A3C
+        "k" then 0xFF8A7BE0
+        "c" then 0xFFC56A5C
+        default then 0xFF7A8290
+    }
+    n := ui.u(16)
+    ui.window.canvas.fill_round(x, y, n, n, ui.u(4), canvas::fade(color, 0.9))
+    size := ui.text_px() * 0.8
+    ui.window.canvas.text(&ui.bold, size, round(x + (n - ui.bold.width(size, letter)) / 2.0), round(y + (n - ui.bold.line_height(size)) / 2.0), letter, 0xFFFFFFFF)
+}

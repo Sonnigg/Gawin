@@ -58,7 +58,7 @@ func basecalc() -> void {
     println("basecalc initiated.")
     for true {
         line := preadln("Input your equation: ").trim()
-        if line.len == 0 || line == "q" { break }
+        if line.len == 0 || line == "q" || line == "quit" || line == "exit" { break }
         // find the operator (skip a leading sign of the first number)
         mut idx_op: usize := 0
         for idx, u in line {

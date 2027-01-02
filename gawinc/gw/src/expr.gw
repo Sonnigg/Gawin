@@ -693,6 +693,7 @@ for *mut c: Compiler => {
         none_b := c.ekind(e.b) == ExprKind::nothing
         if (o == "==" || o == "!=") && (none_a || none_b) {
             if none_a && none_b { return c.bad_val(e.pos, "comparing 'none' with 'none' is always $(o == "==")") }
+            c.borrowing = true                                 // looking whether it is there does not take it
             v := c.expr(if none_a then e.b else e.a)
             if c.failed { return v }
             if c.k(v.t) != Kind::opt { return c.bad_val(e.pos, "cannot compare a value of type '$(c.show(v.t))' with 'none'", "only optional values (?T) can be none; declare it as ?$(c.show(v.t))") }
@@ -705,6 +706,17 @@ for *mut c: Compiler => {
         mut b: Val
         if c.is_literal_like(e.a) && !c.is_literal_like(e.b) { b = c.expr(e.b, h); a = c.expr(e.a, b.t) }
         else { a = c.expr(e.a, h); b = c.expr(e.b, if c.k(a.t) == Kind::pointer && (o == "+" || o == "-") then c.t_usize else a.t) }
+        if o == "+" && !c.failed && c.k(a.t) == Kind::text && a.t == b.t {          // p.name + q.name, a.f() + b[1]: only now it is clear that both are text
+            x := c.str_of(a, e.pos)
+            if c.fresh(e.a) { c.release_value(a) }
+            y := c.str_of(b, e.pos)
+            if c.fresh(e.b) { c.release_value(b) }
+            joined := c.cat8(x, y, e.pos)
+            if a.t != c.t_str16 { return joined }
+            w := c.call_rt("widen", [joined], e.pos)
+            c.release_value(joined)
+            return w
+        }
         r := c.binop(o, a, b, e.pos)
         if cmp && !c.failed {                                  // comparing temporaries: they are done with
             if c.is_counted(a.t) && c.fresh(e.a) { c.release_value(a) }

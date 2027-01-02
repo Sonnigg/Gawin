@@ -1,0 +1,556 @@
+module std::tls, tls
+//@CHECKED
+// Who is on the other side: X.509 certificates, and the signatures on them (RSA with PKCS #1 and PSS, ECDSA with P-256 and P-384).
+// Everything here is public, so it does not have to hide how long it takes.
+
+import core::vector
+import os
+
+// ================================================================ big numbers modulo an odd number, up to 4096 bits
+// parts of 32 bits, the lowest first; multiplied the way of Montgomery
+const #PARTS: usize = 128
+struct #Num { w: [128]u32 }
+struct #Mod { m: #Num  n: usize  inv: u32  rr: #Num }
+
+func #num(d: []u8) -> #Num {                                               // big endian; leading zeros do not matter
+    mut r := #Num { .. }
+    for i in 0..d.len { at := d.len - 1 - i; if i / 4 < #PARTS { r.w[i / 4] = r.w[i / 4] | (d[at] as u32 << ((i % 4) as u32 * 8)) } }
+    return r
+}
+func #less(a: &#Num, b: &#Num, n: usize) -> bool { mut i := n; for i > 0 { i -= 1; if a.w[i] != b.w[i] { return a.w[i] < b.w[i] } }; return false }
+func #same(a: &#Num, b: &#Num, n: usize) -> bool { for i in 0..n { if a.w[i] != b.w[i] { return false } }; return true }
+func #is_zero(a: &#Num, n: usize) -> bool { for i in 0..n { if a.w[i] != 0 { return false } }; return true }
+func #take_off(a: &#Num, b: &#Num, n: usize) {                             // a = a - b
+    mut c: u64 = 0
+    for i in 0..n { v := a.w[i] as u64 +% 0x100000000 -% b.w[i] as u64 -% c; *mut a.w[i] = (v & 0xFFFFFFFF) as u32; c = 1 - (v >> 32) }
+}
+func #modulus(d: []u8) -> ?#Mod {
+    mut from: usize = 0
+    for from < d.len && d[from] == 0 { from += 1 }
+    if d.len - from > 512 || d.len - from < 16 || d[d.len - 1] & 1 == 0 { return none }
+    mut m := #Mod { n: (d.len - from + 3) / 4, .. }
+    m.m = #num(part(d, from, d.len))
+    mut x: u32 = 1
+    for i in 0..5 { x = x *% (2 -% m.m.w[0] *% x) }
+    m.inv = 0 -% x
+    // R^2 mod m, by doubling
+    mut r := #Num { .. }
+    r.w[0] = 1
+    for i in 0..m.n * 64 { r = m.add(&r, &r) }
+    m.rr = r
+    return m
+}
+for m: #Mod => {
+    func add(a: &#Num, b: &#Num) -> #Num {
+        mut r := #Num { .. }
+        mut c: u64 = 0
+        for i in 0..m.n { v := a.w[i] as u64 + b.w[i] as u64 + c; r.w[i] = (v & 0xFFFFFFFF) as u32; c = v >> 32 }
+        if c != 0 || !#less(&r, &m.m, m.n) { #take_off(&r, &m.m, m.n) }
+        return r
+    }
+    func sub(a: &#Num, b: &#Num) -> #Num {
+        mut r := *a
+        if #less(a, b, m.n) {
+            mut c: u64 = 0
+            for i in 0..m.n { v := r.w[i] as u64 + m.m.w[i] as u64 + c; r.w[i] = (v & 0xFFFFFFFF) as u32; c = v >> 32 }
+        }
+        #take_off(&r, b, m.n)
+        return r
+    }
+    func mul(a: &#Num, b: &#Num) -> #Num {                                 // a * b / R
+        mut t: [130]u32
+        n := m.n
+        for i in 0..n {
+            mut c: u64 = 0
+            x := a.w[i] as u64
+            for k in 0..n { v := t[k] as u64 + x * b.w[k] as u64 + c; t[k] = (v & 0xFFFFFFFF) as u32; c = v >> 32 }
+            s := t[n] as u64 + c
+            t[n] = (s & 0xFFFFFFFF) as u32
+            t[n + 1] = (s >> 32) as u32
+            q := (t[0] *% m.inv) as u64
+            c = (t[0] as u64 + q * m.m.w[0] as u64) >> 32
+            for k in 1..n { v := t[k] as u64 + q * m.m.w[k] as u64 + c; t[k - 1] = (v & 0xFFFFFFFF) as u32; c = v >> 32 }
+            e := t[n] as u64 + c
+            t[n - 1] = (e & 0xFFFFFFFF) as u32
+            t[n] = t[n + 1] + (e >> 32) as u32
+        }
+        mut r := #Num { .. }
+        for i in 0..n { r.w[i] = t[i] }
+        if t[n] != 0 || !#less(&r, &m.m, n) { #take_off(&r, &m.m, n) }
+        return r
+    }
+    func into(a: &#Num) -> #Num { return m.mul(a, &m.rr) }
+    func out(a: &#Num) -> #Num { mut one := #Num { .. }; one.w[0] = 1; return m.mul(a, &one) }
+    func power(a: &#Num, e: &#Num, bits: usize) -> #Num {                  // a in the form of Montgomery, the result too
+        mut one := #Num { .. }
+        one.w[0] = 1
+        mut r := m.into(&one)
+        for i := bits; i > 0; i -= 1 {
+            r = m.mul(&r, &r)
+            if (e.w[(i - 1) / 32] >> ((i - 1) % 32) as u32) & 1 == 1 { r = m.mul(&r, a) }
+        }
+        return r
+    }
+}
+func #bytes(a: &#Num, len: usize) -> Vector[u8] {
+    mut v: Vector[u8]
+    for i := len; i > 0; i -= 1 { v.push_back(((a.w[(i - 1) / 4] >> (((i - 1) % 4) as u32 * 8)) & 255) as u8) }
+    return v
+}
+
+// ================================================================ RSA
+struct Key { rsa: bool  n: Vector[u8]  e: Vector[u8]  curve: i32  x: Vector[u8]  y: Vector[u8] }          // curve: 256, 384
+func #rsa(key: &Key, sig: []u8) -> ?Vector[u8] {
+    m := #modulus(key.n.as_slice()) else { return none }
+    mut len := key.n.len()
+    for i in 0..key.n.len() { if key.n.at(i) != 0 { break }; len -= 1 }
+    if len < 256 || sig.len != len || key.e.len() > 8 { return none }      // less than 2048 bits is not safe any more
+    s := #num(sig)
+    if !#less(&s, &m.m, m.n) { return none }
+    e := #num(key.e.as_slice())
+    a := m.into(&s)
+    p := m.power(&a, &e, key.e.len() * 8)
+    r := m.out(&p)
+    return #bytes(&r, len)
+}
+func #pkcs1(key: &Key, bits: i32, hash: []u8, sig: []u8) -> bool {
+    em := #rsa(key, sig) else { return false }
+    mut want: Vector[u8]
+    want.push_back(0)
+    want.push_back(1)
+    size := hash.len
+    for i in 0..em.len() - size - 22 { want.push_back(0xFF) }
+    want.push_back(0)
+    for b in [0x30 as u8, (17 + size) as u8, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, if bits == 256 then 1 else if bits == 384 then 2 else 3, 5, 0, 4, size as u8] { want.push_back(b) }
+    for b in hash { want.push_back(b) }
+    return want.len() == em.len() && want == em
+}
+func #pss(key: &Key, bits: i32, hash: []u8, sig: []u8) -> bool {
+    em := #rsa(key, sig) else { return false }
+    mut top: u8 = key.n.at(0)
+    for i in 0..key.n.len() { if key.n.at(i) != 0 { top = key.n.at(i); break } }
+    if top & 0x80 == 0 { return false }                                    // (keys whose size is a whole number of bytes: all there are)
+    h := hash.len
+    n := em.len()
+    if n < h * 2 + 2 || em.at(n - 1) != 0xBC || em.at(0) & 0x80 != 0 { return false }
+    db_len := n - h - 1
+    seed := part(em.as_slice(), db_len, n - 1)
+    mut db: Vector[u8]
+    mut count: u32 = 0
+    for db.len() < db_len {
+        mut x := bytes_of(seed)
+        for i in 0..4 as u32 { x.push_back(((count >> (24 - i * 8)) & 255) as u8) }
+        block := sha(bits, x.as_slice())
+        for b in block.as_slice() { if db.len() < db_len { db.push_back(b ^ em.at(db.len())) } }
+        count += 1
+    }
+    d := db.as_slice()
+    d[0] = d[0] & 0x7F
+    for i in 0..db_len - h - 1 { if d[i] != 0 { return false } }
+    if d[db_len - h - 1] != 1 { return false }
+    mut m: Vector[u8]
+    for i in 0..8 { m.push_back(0) }
+    for b in hash { m.push_back(b) }
+    for i in db_len - h..db_len { m.push_back(d[i]) }
+    again := sha(bits, m.as_slice())
+    return again == bytes_of(seed)
+}
+
+// ================================================================ ECDSA
+func #hex(s: str) -> Vector[u8] {
+    mut v: Vector[u8]
+    u := s.units()
+    for i := 0 as usize; i + 1 < u.len; i += 2 {
+        a := u[i] as u32
+        b := u[i + 1] as u32
+        v.push_back(((if a > 57 then a - 87 else a - 48) * 16 + (if b > 57 then b - 87 else b - 48)) as u8)
+    }
+    return v
+}
+struct #Point { x: #Num  y: #Num  z: #Num }                                 // z = 0: the point at infinity
+func #twice(p: &#Mod, a: &#Point) -> #Point {                              // both curves have a = -3
+    if #is_zero(&a.z, p.n) { return *a }
+    zz := p.mul(&a.z, &a.z)
+    yy := p.mul(&a.y, &a.y)
+    xy := p.mul(&a.x, &yy)
+    l := p.sub(&a.x, &zz)
+    r := p.add(&a.x, &zz)
+    t := p.mul(&l, &r)
+    t2 := p.add(&t, &t)
+    m := p.add(&t2, &t)
+    xy2 := p.add(&xy, &xy)
+    s := p.add(&xy2, &xy2)
+    s2 := p.add(&s, &s)
+    mm := p.mul(&m, &m)
+    x := p.sub(&mm, &s2)
+    y4 := p.mul(&yy, &yy)
+    y42 := p.add(&y4, &y4)
+    y44 := p.add(&y42, &y42)
+    y48 := p.add(&y44, &y44)
+    d := p.sub(&s, &x)
+    md := p.mul(&m, &d)
+    yz := p.mul(&a.y, &a.z)
+    return #Point { x: x, y: p.sub(&md, &y48), z: p.add(&yz, &yz) }
+}
+func #plus(p: &#Mod, a: &#Point, b: &#Point) -> #Point {
+    if #is_zero(&a.z, p.n) { return *b }
+    if #is_zero(&b.z, p.n) { return *a }
+    z1 := p.mul(&a.z, &a.z)
+    z2 := p.mul(&b.z, &b.z)
+    u1 := p.mul(&a.x, &z2)
+    u2 := p.mul(&b.x, &z1)
+    z13 := p.mul(&z1, &a.z)
+    z23 := p.mul(&z2, &b.z)
+    s1 := p.mul(&a.y, &z23)
+    s2 := p.mul(&b.y, &z13)
+    if #same(&u1, &u2, p.n) { if #same(&s1, &s2, p.n) { return #twice(p, a) }; return #Point { .. } }
+    h := p.sub(&u2, &u1)
+    r := p.sub(&s2, &s1)
+    hh := p.mul(&h, &h)
+    hhh := p.mul(&hh, &h)
+    v := p.mul(&u1, &hh)
+    rr := p.mul(&r, &r)
+    v2 := p.add(&v, &v)
+    t := p.sub(&rr, &hhh)
+    x := p.sub(&t, &v2)
+    d := p.sub(&v, &x)
+    rd := p.mul(&r, &d)
+    sh := p.mul(&s1, &hhh)
+    zz := p.mul(&a.z, &b.z)
+    return #Point { x: x, y: p.sub(&rd, &sh), z: p.mul(&zz, &h) }
+}
+func #ecdsa(key: &Key, hash: []u8, sig: []u8) -> bool {
+    small := key.curve == 256
+    size: usize = if small then 32 else 48
+    if key.curve != 256 && key.curve != 384 { return false }
+    pb := #hex(if small then "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff" else "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+    nb := #hex(if small then "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" else "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+    bb := #hex(if small then "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b" else "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+    gx := #hex(if small then "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" else "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")
+    gy := #hex(if small then "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5" else "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    p := #modulus(pb.as_slice()) else { return false }
+    q := #modulus(nb.as_slice()) else { return false }
+    // SEQUENCE { r INTEGER, s INTEGER }
+    seq := der(sig, 0) else { return false }
+    if seq.tag != 0x30 { return false }
+    rb := der(sig, seq.from) else { return false }
+    sb := der(sig, rb.to) else { return false }
+    if rb.tag != 2 || sb.tag != 2 || sb.to != seq.to || rb.to - rb.from > size + 1 || sb.to - sb.from > size + 1 { return false }
+    r := #num(part(sig, rb.from, rb.to))
+    s := #num(part(sig, sb.from, sb.to))
+    if #is_zero(&r, #PARTS) || #is_zero(&s, #PARTS) || !#less(&r, &q.m, #PARTS) || !#less(&s, &q.m, #PARTS) { return false }
+    // the key must be a point of the curve: y^2 = x^3 - 3x + b
+    one0 := #num([1 as u8])
+    one := p.into(&one0)
+    kx := #num(key.x.as_slice())
+    ky := #num(key.y.as_slice())
+    if !#less(&kx, &p.m, #PARTS) || !#less(&ky, &p.m, #PARTS) { return false }
+    x := p.into(&kx)
+    y := p.into(&ky)
+    b0 := #num(bb.as_slice())
+    b := p.into(&b0)
+    xx := p.mul(&x, &x)
+    three0 := p.add(&one, &one)
+    three := p.add(&three0, &one)
+    f := p.sub(&xx, &three)
+    fx := p.mul(&f, &x)
+    right := p.add(&fx, &b)
+    left := p.mul(&y, &y)
+    if !#same(&left, &right, p.n) { return false }
+    // u1 = hash / s, u2 = r / s
+    mut z := #num(part(hash, 0, if hash.len > size then size else hash.len))
+    if !#less(&z, &q.m, #PARTS) { #take_off(&z, &q.m, #PARTS) }
+    two := #num([2 as u8])
+    mut e := q.m
+    #take_off(&e, &two, #PARTS)
+    sm := q.into(&s)
+    si := q.power(&sm, &e, size * 8)
+    u1 := q.mul(&z, &si)
+    u2 := q.mul(&r, &si)
+    g1 := #num(gx.as_slice())
+    g2 := #num(gy.as_slice())
+    g := #Point { x: p.into(&g1), y: p.into(&g2), z: one }
+    k := #Point { x: x, y: y, z: one }
+    both := #plus(&p, &g, &k)
+    mut sum := #Point { .. }
+    for i := size * 8; i > 0; i -= 1 {
+        sum = #twice(&p, &sum)
+        at := (i - 1) / 32
+        sh := ((i - 1) % 32) as u32
+        w1 := (u1.w[at] >> sh) & 1
+        w2 := (u2.w[at] >> sh) & 1
+        if w1 == 1 && w2 == 1 { sum = #plus(&p, &sum, &both) } else if w1 == 1 { sum = #plus(&p, &sum, &g) } else if w2 == 1 { sum = #plus(&p, &sum, &k) }
+    }
+    if #is_zero(&sum.z, p.n) { return false }
+    // x / z^2 must be r (modulo n)
+    mut pe := p.m
+    #take_off(&pe, &two, #PARTS)
+    zi := p.power(&sum.z, &pe, size * 8)
+    zi2 := p.mul(&zi, &zi)
+    rx := p.mul(&sum.x, &zi2)
+    mut got := p.out(&rx)
+    if !#less(&got, &q.m, #PARTS) { #take_off(&got, &q.m, #PARTS) }
+    return #same(&got, &r, #PARTS)
+}
+
+// ================================================================ DER and X.509
+struct Der { tag: u8  from: usize  to: usize  start: usize }
+func der(d: []u8, at: usize) -> ?Der {
+    if at + 2 > d.len { return none }
+    mut len := d[at + 1] as usize
+    mut from := at + 2
+    if len >= 0x80 {
+        n := len & 0x7F
+        if n == 0 || n > 3 || from + n > d.len { return none }
+        len = 0
+        for i in 0..n { len = (len << 8) | d[from + i] as usize }
+        from += n
+    }
+    if from + len > d.len { return none }
+    return Der { tag: d[at], from: from, to: from + len, start: at }
+}
+func #is(d: []u8, x: &Der, oid: []u8) -> bool {
+    if x.to - x.from != oid.len { return false }
+    for i in 0..oid.len { if d[x.from + i] != oid[i] { return false } }
+    return true
+}
+struct Cert {
+    data: Vector[u8]
+    body: [2]usize              // what is signed
+    issuer: [2]usize
+    subject: [2]usize
+    from: i64                   // valid from .. to, as yyyymmddhhmmss
+    to: i64
+    key: Key
+    how: i32                    // the signature on it: 1 RSA PKCS1, 2 ECDSA
+    bits: i32
+    sig: [2]usize
+    names: Vector[str]
+    ca: bool
+    may_sign: bool
+    odd: bool                   // it demands something that is not known here
+}
+func #when(d: []u8, x: &Der) -> i64 {
+    mut n: i64 = 0
+    for i in x.from..x.to { if d[i] >= 48 && d[i] <= 57 { n = n * 10 + (d[i] - 48) as i64 } }
+    if x.tag == 0x17 { n += if n >= 500000000000 then 19000000000000 else 20000000000000 }
+    return n
+}
+func #algorithm(d: []u8, seq: &Der, how: &i32, bits: &i32) {
+    o := der(d, seq.from) else { return }
+    if #is(d, &o, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]) { *mut how = 1; *mut bits = 256 }
+    else if #is(d, &o, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]) { *mut how = 1; *mut bits = 384 }
+    else if #is(d, &o, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]) { *mut how = 1; *mut bits = 512 }
+    else if #is(d, &o, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]) { *mut how = 2; *mut bits = 256 }
+    else if #is(d, &o, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]) { *mut how = 2; *mut bits = 384 }
+    else if #is(d, &o, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]) { *mut how = 2; *mut bits = 512 }
+}
+func read_cert(data: Vector[u8]) -> ?Cert {
+    mut c := Cert { data: data, may_sign: true, .. }
+    d := c.data.clone()
+    b := d.as_slice()
+    all := der(b, 0) else { return none }
+    tbs := der(b, all.from) else { return none }
+    c.body = [tbs.start, tbs.to]
+    alg := der(b, tbs.to) else { return none }
+    mut how: i32 = 0
+    mut bits: i32 = 0
+    #algorithm(b, &alg, &how, &bits)
+    c.how = how
+    c.bits = bits
+    sig := der(b, alg.to) else { return none }
+    if sig.tag != 3 || sig.to <= sig.from { return none }
+    c.sig = [sig.from + 1, sig.to]
+    mut x := der(b, tbs.from) else { return none }
+    if x.tag == 0xA0 { x = der(b, x.to) else { return none } }              // [0] version; now the serial number
+    inner := der(b, x.to) else { return none }                             // the algorithm once more
+    issuer := der(b, inner.to) else { return none }
+    c.issuer = [issuer.start, issuer.to]
+    time := der(b, issuer.to) else { return none }
+    t1 := der(b, time.from) else { return none }
+    t2 := der(b, t1.to) else { return none }
+    c.from = #when(b, &t1)
+    c.to = #when(b, &t2)
+    subject := der(b, time.to) else { return none }
+    c.subject = [subject.start, subject.to]
+    // the key
+    spki := der(b, subject.to) else { return none }
+    kalg := der(b, spki.from) else { return none }
+    oid := der(b, kalg.from) else { return none }
+    kbits := der(b, kalg.to) else { return none }
+    if kbits.to <= kbits.from { return none }
+    if #is(b, &oid, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]) {
+        seq := der(b, kbits.from + 1) else { return none }
+        n := der(b, seq.from) else { return none }
+        e := der(b, n.to) else { return none }
+        c.key.rsa = true
+        c.key.n = bytes_of(part(b, n.from, n.to))
+        c.key.e = bytes_of(part(b, e.from, e.to))
+    } else if #is(b, &oid, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]) {
+        curve := der(b, oid.to) else { return none }
+        if #is(b, &curve, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]) { c.key.curve = 256 }
+        else if #is(b, &curve, [0x2B, 0x81, 0x04, 0x00, 0x22]) { c.key.curve = 384 }
+        size := c.key.curve as usize / 8
+        if size > 0 && kbits.to - kbits.from == size * 2 + 2 && b[kbits.from + 1] == 4 {
+            c.key.x = bytes_of(part(b, kbits.from + 2, kbits.from + 2 + size))
+            c.key.y = bytes_of(part(b, kbits.from + 2 + size, kbits.to))
+        } else { c.key.curve = 0 }
+    }
+    // the extensions
+    mut at := spki.to
+    for at < tbs.to {
+        o := der(b, at) else { return none }
+        at = o.to
+        if o.tag != 0xA3 { continue }
+        list := der(b, o.from) else { return none }
+        mut i := list.from
+        for i < list.to {
+            ext := der(b, i) else { return none }
+            i = ext.to
+            id := der(b, ext.from) else { return none }
+            mut v := der(b, id.to) else { return none }
+            mut must := false
+            if v.tag == 1 { must = b[v.from] != 0; v = der(b, v.to) else { return none } }
+            if #is(b, &id, [0x55, 0x1D, 0x13]) {                           // basicConstraints
+                s := der(b, v.from) else { return none }
+                if s.to > s.from { f := der(b, s.from) else { return none }; c.ca = f.tag == 1 && b[f.from] != 0 }
+            } else if #is(b, &id, [0x55, 0x1D, 0x0F]) {                    // keyUsage: bit 5 is keyCertSign
+                s := der(b, v.from) else { return none }
+                c.may_sign = s.to - s.from >= 2 && b[s.from + 1] & 4 != 0
+            } else if #is(b, &id, [0x55, 0x1D, 0x11]) {                    // subjectAltName
+                s := der(b, v.from) else { return none }
+                mut k := s.from
+                for k < s.to {
+                    n := der(b, k) else { return none }
+                    k = n.to
+                    if n.tag == 0x82 { mut name: str = ""; for z in n.from..n.to { name = "$(name)$(b[z] as char)" }; c.names.push_back(name.to_lower()) }
+                    if n.tag == 0x87 && n.to - n.from == 4 { c.names.push_back("$(b[n.from]).$(b[n.from + 1]).$(b[n.from + 2]).$(b[n.from + 3])") }
+                }
+            } else if must && !#is(b, &id, [0x55, 0x1D, 0x25]) && !#is(b, &id, [0x55, 0x1D, 0x20]) { c.odd = true }        // (extKeyUsage and policies are fine)
+        }
+    }
+    return c
+}
+func span(d: &Vector[u8], a: &[2]usize) -> []u8 { return part(d.as_slice(), a[0], a[1]) }
+func #same_bytes(a: []u8, b: []u8) -> bool { if a.len != b.len { return false }; for i in 0..a.len { if a[i] != b[i] { return false } }; return true }
+// is the signature on `c` one of `by`?
+func signed_by(c: &Cert, by: &Cert) -> bool {
+    if !#same_bytes(span(&c.data, &c.issuer), span(&by.data, &by.subject)) || c.how == 0 { return false }
+    h := sha(c.bits, span(&c.data, &c.body))
+    s := span(&c.data, &c.sig)
+    if c.how == 1 { return by.key.rsa && #pkcs1(&by.key, c.bits, h.as_slice(), s) }
+    return !by.key.rsa && #ecdsa(&by.key, h.as_slice(), s)
+}
+// the signature of the handshake; scheme: the number of TLS
+func proves(key: &Key, scheme: u32, message: []u8, sig: []u8) -> bool {
+    bits: i32 = match scheme { 0x0804, 0x0403 then 256  0x0805, 0x0503 then 384  0x0806 then 512  default then 0 }
+    if bits == 0 { return false }
+    h := sha(bits, message)
+    if scheme >= 0x0804 { return key.rsa && #pss(key, bits, h.as_slice(), sig) }
+    return !key.rsa && key.curve == bits && #ecdsa(key, h.as_slice(), sig)
+}
+func fits(name: str, host: str) -> bool {                                  // *.example.com is www.example.com, but not a.b.example.com
+    if name == host { return true }
+    if !name.starts_with("*.") { return false }
+    dot := host.find(".") else { return false }
+    rest := name.substr(1, name.len as isize)
+    return dot > 0 && rest.find_from(".", 1) != none && host.substr(dot, host.len as isize) == rest
+}
+func now_number() -> i64 {                                                 // yyyymmddhhmmss, UTC
+    secs := os::unix_time_ns() as i64 / 1000000000
+    days := secs / 86400
+    left := secs % 86400
+    z := days + 719468
+    era := z / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := if mp < 10 then mp + 3 else mp - 9
+    y := yoe + era * 400 + (if m <= 2 then 1 else 0)
+    return ((y * 100 + m) * 100 + d) * 1000000 + (left / 3600) * 10000 + (left % 3600 / 60) * 100 + left % 60
+}
+
+// ================================================================ whom this computer trusts
+func #base64(s: []u8) -> Vector[u8] {
+    mut v: Vector[u8]
+    mut hold: u32 = 0
+    mut n: u32 = 0
+    for c in s {
+        x: u32 = if c >= 65 && c <= 90 then c as u32 - 65 else if c >= 97 && c <= 122 then c as u32 - 71 else if c >= 48 && c <= 57 then c as u32 + 4 else if c == 43 then 62 else if c == 47 then 63 else 99
+        if x == 99 { continue }
+        hold = ((hold << 6) | x) & 0xFFFFFF
+        n += 6
+        if n >= 8 { n -= 8; v.push_back(((hold >> n) & 255) as u8) }
+    }
+    return v
+}
+func #read_pem(path: str, out: &Vector[Cert]) {
+    raw := os::read_file(path) else { return }
+    d := raw.to_own()
+    grt::free(raw.ptr)
+    b := d.as_slice()
+    mark: str[u8] = "-----BEGIN CERTIFICATE-----"
+    m := mark.units()
+    mut i: usize = 0
+    for i + m.len < b.len {
+        mut same := true
+        for k in 0..m.len { if b[i + k] != m[k] { same = false; break } }
+        if !same { i += 1; continue }
+        from := i + m.len
+        mut to := from
+        for to < b.len && b[to] != 45 { to += 1 }
+        c := read_cert(#base64(part(b, from, to)))
+        if c { out.push_back(c) }
+        i = to + 1
+    }
+}
+mut #trusted: Vector[Cert]
+mut #looked: bool
+// the certificates of the system; SSL_CERT_FILE names another file
+func trusted() -> &Vector[Cert] {
+    if !#looked {
+        #looked = true
+        own := os::getenv("SSL_CERT_FILE") else ""
+        if own.len > 0 { #read_pem(own, &#trusted) }
+        for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"] {
+            if #trusted.len() > 0 { break }
+            #read_pem(p, &#trusted)
+        }
+        for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {            // Android: a file for each
+            if #trusted.len() > 0 { break }
+            files := os::list_dir(dir) else { continue }
+            for f in files.as_slice() { #read_pem("$(dir)/$(f.name)", &#trusted) }
+        }
+    }
+    return &#trusted
+}
+// The certificates that the server sent, its own first: do they lead to one that is trusted?
+func check(chain: &Vector[Cert], host: str) -> !!str {
+    if chain.len() == 0 { return !!Error("the server has no certificate") }
+    all := chain.as_slice()
+    h := host.to_lower()
+    mut named := false
+    for n in all[0].names.as_slice() { if fits(n, h) { named = true } }
+    if !named { return !!Error("the certificate of the server is not for '$(host)'") }
+    now := now_number()
+    roots := trusted()
+    if roots.len() == 0 { return !!Error("there are no trusted certificates on this system (SSL_CERT_FILE can name a file with them)") }
+    mut at: usize = 0
+    for step in 0..10 {
+        c := &all[at]
+        if now < c.from || now > c.to { return !!Error(if now < c.from then "the certificate of the server is not valid yet (is the clock right?)" else "the certificate of the server has expired") }
+        if c.odd { return !!Error("the certificate of the server demands something unknown") }
+        if step > 0 && (!c.ca || !c.may_sign) { return !!Error("a certificate was signed by one that may not do that") }
+        for r in roots.as_slice() {
+            if #same_bytes(r.data.as_slice(), c.data.as_slice()) { return }
+            if now <= r.to && now >= r.from && signed_by(c, &r) { return }
+        }
+        mut next: usize = 0
+        for i in 1..all.len { if i != at && signed_by(c, &all[i]) { next = i; break } }
+        if next == 0 { return !!Error("the certificate of the server was not signed by anyone this computer trusts") }
+        at = next
+    }
+    return !!Error("too many certificates")
+}

@@ -55,6 +55,7 @@ python3 tools/test_lsp_programs.py
 python3 tools/test_lsp_std.py
 python3 tools/test_lsp_fuzz.py --edits 10
 for t in windows-x64 windows-arm64 linux-arm64; do gawinc/gawinc --std std --check --target $t gawinls/gw/src/main.gw >/dev/null; done
+for t in windows-x64 windows-arm64 macos-arm64; do gawinc/gawinc --std std --check --target $t gawinpad/gw/src/main.gw >/dev/null; done
 echo "== 9. Win32 bindings"
 python3 tools/gen_win32.py ${WIN32_METADATA:+--metadata "$WIN32_METADATA"} --zip ""
 (sed 's/^/import /' std/oses/windows/win32/MODULES.txt | grep -v '^import #'; echo 'func main() {}') > /tmp/ci-win32-all.gw

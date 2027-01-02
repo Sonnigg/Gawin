@@ -518,10 +518,10 @@ function Invoke-AdvancedCompilationPipeline {
         New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     }
 
-    # --- PHASE 1: Build the Gawin compiler (gawinc), package manager (gwpm), language server (gawinls) and timer into bin/ ---
+    # --- PHASE 1: Build the Gawin compiler (gawinc), package manager (gwpm), language server (gawinls), editor (gawinpad) and timer into bin/ ---
     # All of them are written in Gawin. boot\bin has a ready-made gawinc for every system: it builds recompile\recompile.gw, and that
     # builds the tools into bin\ (gawinc three times, until it reproduces itself).
-    Write-Log INFO "Phase 1: Building the compiler (gawinc.exe), package manager (gwpm.exe), language server (gawinls.exe) and timer.exe..."
+    Write-Log INFO "Phase 1: Building the compiler (gawinc.exe), package manager (gwpm.exe), language server (gawinls.exe), editor (gawinpad.exe) and timer.exe..."
     $phaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $target = Get-GawinTarget
     $bootGawinc = Join-Path $root "boot\bin\gawinc-$target.exe"

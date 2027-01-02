@@ -1,0 +1,25 @@
+// a + b where neither side is a plain variable: fields, elements, results of methods
+struct Person { first: str  last: str  notes: Vector[str] }
+for p: Person => { func shout() -> str { return p.first.to_upper() } }
+func made(n: i32) -> str { return "<$(n)>" }
+
+func main() {
+    before := grt::live_allocations()
+    {
+        mut p := Person { first: "Ada", last: made(1), .. }
+        p.notes.push_back(made(2))
+        p.notes.push_back("x")
+        p.last = p.last + p.first
+        println(p.first + p.last)
+        println(p.shout() + p.shout())
+        println(p.notes.at(0) + p.notes.at(1))
+        r := &p
+        println(r.first + r.last + made(3))
+        println(p.first + p.last == p.first + p.last)
+        for i in 0..3 { p.first = p.first + p.notes.as_slice()[0] }
+        println(p.first)
+        a: str[u8] = "ä"
+        println((a + a).len)
+    }
+    println("left: ", grt::live_allocations() - before)
+}

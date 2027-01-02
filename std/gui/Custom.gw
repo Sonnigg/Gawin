@@ -1,0 +1,90 @@
+module std::gui, gui
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// For widgets that gui does not have, and windows that are laid out by hand (an editor, a drawing program):
+//
+//     h := ui.widget(200)                                 // where it is, and what the user does with it
+//     c := &ui.window.canvas
+//     c.fill_rect(h.rect.x, h.rect.y, h.rect.w, h.rect.h, if h.focused then canvas::RED else canvas::BLUE)
+//     if h.clicked { ... }
+//     for k in h.keys.as_slice() { if k.key == window::Key::left { ... } }
+//
+// All places are in pixels; ui.u(8) is 8 units.
+
+import core::vector
+import canvas
+import window
+import os
+
+pub struct Stroke { pub: key: window::Key  shift: bool  ctrl: bool  alt: bool }
+
+pub struct Hands {
+    pub:
+    rect: canvas::Rect      // its place
+    x: f32                  // the mouse
+    y: f32
+    hover: bool             // the mouse is on it, and nothing is in front
+    pressed: bool           // the left button went down on it in this picture
+    held: bool              // ... and is still down, wherever the mouse is now
+    clicked: bool           // it went up on it again
+    right: bool             // the right button went down on it
+    clicks: i32             // 2: a double click
+    shift: bool             // held during the click or key
+    ctrl: bool              // held during the click
+    wheel: f32              // turned on it; 1.0 for one notch, away from the user
+    focused: bool           // it has the keyboard; only then:
+    typed: str              // what was typed
+    keys: Vector[Stroke]    // the keys that went down
+}
+
+for *mut ui: Gui => {
+    // Room for a widget of your own, where the next widget would be. height: as for begin_scroll; takes_tab: Tab is a key like the others.
+    pub func widget(height: i32 = 0, takes_tab: bool = false, line: i32 = __LINE, file: str = __FILE) -> Hands {
+        id := ui.id(30, line, file)
+        r := ui.place(ui.u(200), ui.tall(height, ui.u(40)))
+        return ui.hands(id, r, true, takes_tab)
+    }
+    // the same at a place of your own; it takes no room from the other widgets. keyboard = false: it only wants the mouse
+    pub func widget_at(r: canvas::Rect, keyboard: bool = true, takes_tab: bool = false, line: i32 = __LINE, file: str = __FILE) -> Hands {
+        return ui.hands(ui.id(31, line, file), r, keyboard, takes_tab)
+    }
+    func hands(id: u64, r: canvas::Rect, keyboard: bool, takes_tab: bool) -> Hands {
+        mut held_tab := 0
+        if takes_tab && ui.focus == id && ui.tab != 0 && ui.now_layer >= ui.top_layer { held_tab = ui.tab; ui.tab = 0 }
+        a := ui.act(id, r, keyboard)
+        mut h := Hands { rect: r, x: ui.mx, y: ui.my, hover: a.hover, pressed: a.hover && ui.pressed, held: a.down && ui.held, clicked: a.clicked, right: a.hover && ui.right_pressed, clicks: ui.clicks,
+                         shift: ui.shift, ctrl: ui.ctrl, wheel: if a.hover then ui.wheel else 0.0, focused: a.focused, typed: "", .. }
+        // an open menu has the keyboard
+        if a.focused && ui.popup.owner == 0 {
+            h.typed = ui.typed
+            for p in ui.presses.as_slice() { h.keys.push_back(Stroke { key: p.key, shift: p.shift, ctrl: p.ctrl, alt: p.alt }) }
+        }
+        return h
+    }
+    // The next widget that can have the keyboard gets it.
+    pub func focus_next() { ui.take_next = true; ui.again = if ui.again > 1 then ui.again else 1 }
+    // Draws a caret that blinks (since: os::monotonic_ns() of the last key) and tells input methods where it is.
+    pub func draw_caret(x: f32, y: f32, height: f32, since: u64) { ui.edit.blink = since; ui.caret(x, y, height) }
+    // The scroll bar at the right of `view` for something that is `inner` pixels high, and the wheel; gives the new position. Call it after
+    // the widget that it belongs to.
+    pub func scroll_bar(view: canvas::Rect, inner: f32, at: f32) -> f32 { return ui.scrollbar(ui.last_id, view, inner, at) }
+    // A column for ordinary widgets at a place of your own, until end()
+    pub func begin_at(r: canvas::Rect, line: i32 = __LINE, file: str = __FILE) {
+        id := ui.id(32, line, file)
+        before := ui.window.canvas.clip()
+        ui.areas.push_back(Area { kind: AreaKind::column, id: id, x: r.x, y: r.y, w: r.w, top: r.y, bottom: r.bottom(), view: r, clip: before, layer: ui.now_layer, .. })
+    }
+    // one more picture without waiting
+    pub func redraw() { ui.again = if ui.again > 1 then ui.again else 1 }
+    // what the mouse looks like on this picture; call it every time
+    pub func set_cursor(c: window::Cursor) { ui.cursor = c }
+}
+for ui: Gui => {
+    // one unit of text, in pixels: canvas.text(&ui.font, ui.text_px(), ...)
+    pub func text_px() -> f32 { return ui.px() }
+    // pixels for one unit: 1.0, 1.5 when Windows is set to 150%...
+    pub func scale_of() -> f32 { return ui.scale }
+    // was Shift held during the last click or key?
+    pub func key_shift() -> bool { return ui.shift }
+    // a dialog or an open menu is in front of the window
+    pub func covered() -> bool { return ui.top_layer > 0 || ui.popup.owner != 0 }
+}

@@ -12,8 +12,13 @@ for *mut c: Compiler => {
         scopes := f.scopes.len()
         loops := f.loops.len()
         tm := c.temp_drops.len()                               // only this statement's temporaries end here, not those of an enclosing `for x in f().items()`
+        // after `return`, `break`...: nobody gets there, but it is checked, and its code needs a block of its own
+        over := f.terminated && !c.failed
+        jumped := f.jumped
+        if over { c.label(c.new_lbl("dead")) }
         c.stmt_inner(i)
         c.flush_temps_from(tm)
+        if over && !c.failed { c.term("unreachable"); *mut f.terminated = true; *mut f.jumped = jumped }
         if !c.caught() { return }
         c.keep_error()
         c.let_go(0)

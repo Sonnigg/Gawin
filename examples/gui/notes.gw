@@ -1,0 +1,129 @@
+// A text editor:  gawinc build --windowed notes.gw        (notes.exe file.gw opens a file; on Windows files can be dropped on it)
+// Menus, keyboard shortcuts, the system's file dialogs, a dialog before unsaved text is lost, and colours for .gw files.
+import gui
+import os
+
+const KINDS := "Text|*.txt;*.md|Gawin|*.gw|Everything|*.*"
+const KEYWORDS: [28]str = ["func", "struct", "enum", "variant", "union", "type", "const", "mut", "pub", "exposed", "import", "module", "return", "if", "else", "then", "for", "in", "match", "break", "continue",
+                           "default", "unsafe", "extern", "as", "none", "true", "false"]
+
+func is_word(c: u32) -> bool { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+// the colours of one line of Gawin
+func gawin_colors(s: str) -> Vector[gui::Span] {
+    mut v: Vector[gui::Span]
+    u := s.units()
+    mut i: usize = 0
+    for i < u.len {
+        from := i
+        c := u[i] as u32
+        mut color: u32 = 0
+        if c == 47 && i + 1 < u.len && u[i + 1] as u32 == 47 { i = u.len; color = 0xFF7D8590 }                      // comment
+        else if c == 34 || c == 39 {                                                                                // "text" and 'c'
+            i += 1
+            for i < u.len && u[i] as u32 != c { i += if u[i] as u32 == 92 then 2 else 1 }
+            i = if i < u.len then i + 1 else u.len
+            color = 0xFF3FA266
+        } else if c >= 48 && c <= 57 { for i < u.len && is_word(u[i] as u32) { i += 1 }; color = 0xFFD9822B }
+        else if is_word(c) {
+            for i < u.len && is_word(u[i] as u32) { i += 1 }
+            w := s.substr(from, i as isize)
+            for k in KEYWORDS { if w == k { color = 0xFFA66BE0 } }
+            if color == 0 && c >= 65 && c <= 90 { color = 0xFF2F9DB5 }                                              // types
+            if color == 0 && i < u.len && u[i] as u32 == 40 { color = 0xFF4A8FE7 }                                  // a call
+        } else { i += 1 }
+        v.push_back(gui::Span { len: i - from, color: color })
+    }
+    return v
+}
+
+struct Notes { path: str  text: str  saved: str  status: str }
+
+func name_of(n: &Notes) -> str { return if n.path.len == 0 then "Untitled" else os::base_name(n.path) }
+
+for *mut n: Notes => {
+    func open(path: str) {
+        t := os::read_text(path) else { gui::message("Notes", "$(path) cannot be opened: $(err)"); return }
+        n.path = path
+        n.text = t.replace("\r\n", "\n")
+        n.saved = n.text
+        n.status = "Opened"
+    }
+    // false: it was not saved
+    func save(elsewhere: bool) -> bool {
+        if n.path.len == 0 || elsewhere { n.path = gui::save_file("Save as", name_of(&n), KINDS) else { return false } }
+        os::write_text(n.path, n.text) else { gui::message("Notes", "$(n.path) cannot be written: $(err)"); return false }
+        n.saved = n.text
+        n.status = "Saved"
+        return true
+    }
+}
+
+enum Then { nothing, fresh, open, quit }          // what comes after "Save the changes?"
+
+func main(args: []str) {
+    mut ui := gui::open("Notes", 900, 620) else { eprintln(err); return }
+    ui.ask_before_close = true
+    mut n := Notes { path: "", text: "", saved: "", status: "" }
+    if args.len > 1 { n.open(args[1]) }
+    mut todo := Then::nothing                     // waits for the dialog
+    mut now := Then::nothing                      // can be done
+    mut title: str = ""
+    for ui.frame() {
+        // ---- the menu
+        mut want := Then::nothing
+        ui.flow()
+        match ui.menu("File", ["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "-", "Quit"]) {
+            0 then { want = Then::fresh }
+            1 then { want = Then::open }
+            2 then { n.save(false) }
+            3 then { n.save(true) }
+            5 then { want = Then::quit }
+            default then { }
+        }
+        match ui.menu("View", ["Light", "Dark", "-", "Bigger text\tCtrl++", "Smaller text\tCtrl+-"]) {
+            0 then { ui.theme = gui::light() }
+            1 then { ui.theme = gui::dark() }
+            3 then { ui.text_size += 1.0 }
+            4 then { ui.text_size -= 1.0 }
+            default then { }
+        }
+        ui.new_line()
+        if ui.shortcut("ctrl+n") { want = Then::fresh }
+        if ui.shortcut("ctrl+o") { want = Then::open }
+        if ui.shortcut("ctrl+s") { n.save(false) }
+        if ui.shortcut("ctrl+plus") { ui.text_size += 1.0 }
+        if ui.shortcut("ctrl+minus") && ui.text_size > 8.0 { ui.text_size -= 1.0 }
+        if ui.closing() { want = Then::quit }
+        for f in ui.dropped() { if n.text == n.saved { n.open(f) } }
+
+        // ---- the text, and a line below it
+        if ui.text_area(&n.text, -22, code = true, numbers = true, colors = if n.path.ends_with(".gw") then gawin_colors else gui::plain_text) { n.status = "" }
+        ui.row([0, 160])
+        ui.hint(if n.status.len > 0 then n.status else if n.text != n.saved then "Not saved" else "")
+        if ui.caret_line(n.text) > 0 { ui.hint("Line $(ui.caret_line(n.text)), column $(ui.caret_column(n.text))") } else { ui.hint("") }
+
+        // ---- nothing is lost without a question
+        if want != Then::nothing { if n.text == n.saved { now = want } else { todo = want } }
+        if todo != Then::nothing {
+            ui.begin_dialog("Save the changes?", 380)
+            ui.label("$(name_of(&n)) has changes that are not saved.")
+            ui.space()
+            ui.row([0, 0, 0])
+            if ui.button("Cancel") || ui.shortcut("escape") { todo = Then::nothing }
+            else if ui.danger_button("Don't save") { now = todo; todo = Then::nothing }
+            else if ui.main_button("Save") { if n.save(false) { now = todo }; todo = Then::nothing }
+            ui.end()
+        }
+        match now {
+            .fresh then { n = Notes { path: "", text: "", saved: "", status: "" } }
+            .open then { p := gui::open_file("Open", KINDS); if p { n.open(p) } }
+            .quit then { ui.close() }
+            .nothing then { }
+        }
+        now = Then::nothing
+
+        t := "$(if n.text != n.saved then "• " else "")$(name_of(&n)) - Notes"
+        if t != title { title = t; ui.window.set_title(t) }
+    }
+}

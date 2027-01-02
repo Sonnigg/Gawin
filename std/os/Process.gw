@@ -1,0 +1,76 @@
+module os
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Programs that run beside this one (run() waits until they are done):
+//
+//     mut p := os::start(["git", "status"]) else { println(err); return }
+//     mut buf: [4096]u8
+//     for { n := p.read(buf); if n == 0 { break }; ... }          // what it writes, as it comes; 0: it is over
+//     println("exit code ", p.wait())
+//
+// write() goes to its standard input, close_input() ends that. With `columns` and `rows` the program gets a terminal of its own, like the
+// one it has when it is started by hand: colours, line editing, full-screen programs. What arrives then are the codes of a terminal.
+//
+// read() waits. To do something else meanwhile, give output() to a thread. A program belongs to its variable: it is stopped, with
+// everything that it has started, when the variable ends. detach() lets it go.
+// Windows (terminals: 10 version 1809 or later), Linux, macOS. In the browser start() is an error.
+
+pub struct Process {
+    exposed:
+    id: isize               // the process: Linux, macOS: its number; Windows: a handle
+    job: isize              // Windows: with it, everything ends that the program has started
+    into: isize             // its input; -1: closed
+    from: isize             // its output; -1: somebody else reads it
+    screen: isize           // the terminal; -1: none
+    over: bool
+    code: i32
+    free: bool              // detach()
+}
+// the output of a program, for another thread
+pub struct ProcessOutput { exposed: from: isize }
+
+// dir: where it works, "" here. columns, rows: the size of its terminal; 0: no terminal. errors: false throws away what it writes to
+// standard error (without a terminal; else both come together)
+pub func start(argv: []str, dir: str = "", columns: i32 = 0, rows: i32 = 0, errors: bool = true) -> Process, !!str {
+    if argv.len == 0 { return !!Error("no program to run") }
+    grt::flush()
+    return os_start(argv, dir, columns, rows, errors) else { return !!Error(err) }
+}
+
+for static Process => {
+    func drop(mut p: Process) {
+        if !p.free && !p.over { p.stop() }
+        p.close_input()
+        if p.from != -1 { os_end_reading(p.from); p.from = -1 }
+        os_forget(&p)
+    }
+}
+for static ProcessOutput => { func drop(mut o: ProcessOutput) { if o.from != -1 { os_end_reading(o.from); o.from = -1 } } }
+
+for o: ProcessOutput => {
+    // waits for something and puts it into buf; gives how many bytes, 0: that was all
+    pub func read(buf: []u8) -> usize { return if o.from == -1 || buf.len == 0 then 0 else os_read_from(o.from, buf) }
+}
+for *mut p: Process => {
+    pub func read(buf: []u8) -> usize { return if p.from == -1 || buf.len == 0 then 0 else os_read_from(p.from, buf) }
+    // what it writes belongs to somebody else from now on; read() gives nothing any more
+    pub func output() -> ProcessOutput { o := ProcessOutput { from: p.from }; p.from = -1; return o }
+    pub func write(data: []u8) -> !!str {
+        if p.into == -1 { return !!Error("its input is closed") }
+        mut done: usize = 0
+        for done < data.len {
+            n := os_write_to(p.into, unsafe { []u8 { data: data.ptr + done, len: data.len - done } })
+            if n == 0 { return !!Error("the program does not read any more") }
+            done += n
+        }
+    }
+    pub func write_text(s: str) -> !!str { t := s.to_utf8(); p.write(t.units()) else { return !!Error(err) } }
+    pub func close_input() { if p.into != -1 { os_end_writing(p.into); p.into = -1 } }
+    // another size for its terminal
+    pub func resize(columns: i32, rows: i32) { if p.screen != -1 && columns > 0 && rows > 0 { os_resize(p.screen, columns, rows) } }
+    pub func is_running() -> bool { if !p.over { os_look(&p, false) }; return !p.over }
+    // waits until it has ended and gives its exit code (Linux, macOS: 128 + the signal that killed it)
+    pub func wait() -> i32 { if !p.over { os_look(&p, true) }; return p.code }
+    pub func stop() { if !p.over { os_stop(&p); os_look(&p, true) } }
+    // it goes on without us
+    pub func detach() { p.free = true; os_let_go(&p) }
+}

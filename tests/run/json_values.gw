@@ -1,0 +1,53 @@
+// json: structs to text and back, values without a struct, and what errors say
+import json
+import core::map
+
+enum Color { red, green }
+struct Pet { name: str  legs: i32 = 4 }
+struct User { name: str, age: u8, tags: Vector[str], mail: ?str, pets: Vector[Pet], score: f64, color: Color, extra: HashMap[str, i32] }
+
+func numbers(t: str) { v := json::parse(t) else { println(t, " -> ", err); return }; println(t, " -> ", v.to_json()) }
+func user(t: str) { u := json::decode[User](t) else { println(err); return }; println(u.name, " ", u.age, " ", u.pets.len()) }
+
+func main() {
+    before := grt::live_allocations()
+    {
+        mut u := User { name: "Ben \"x\"\n ü€😀\\", age: 17, mail: none, score: 1.5, color: Color::green, .. }
+        u.tags.push_back("a")
+        u.tags.push_back("b")
+        u.pets.push_back(Pet { name: "Rex" })
+        u.extra.insert("k", 5)
+        t := json::encode(&u)
+        println(t)
+        println(u.to_json(2))
+        w := json::decode[User](t) else { println(err); return }
+        println(w.name == u.name, " ", w.age, " ", w.tags.len(), " ", w.mail == none, " ", w.pets.at(0).legs, " ", w.score, " ", w.color, " ", w.to_json() == t)
+
+        v := json::parse("{\"users\": [{\"name\": \"Ada\"}, {\"name\": \"Linus\", \"n\": -12}], \"ok\": true}") else { println(err); return }
+        n1 := v.path("users.1.name") else { return }; println(n1)
+        p := v.path("users.1.n") else { return }
+        println(p.int() else 0, " ", p.text() == none, " ", v.path("users.7.name") == none)
+        us := v.get("users") else { return }
+        for x in us.items() { println(x) }
+        mut o := json::object()
+        o.set("ok", true)
+        o.set("count", 3)
+        o.set("count", 4)
+        o.set("pet", Pet { name: "Tom" })
+        mut l := json::array()
+        l.add(1.25)
+        l.add("two")
+        o.set("list", l)
+        println(o.to_json())
+    }
+    println("left: ", grt::live_allocations() - before)
+    for n in ["0", "-0", "1e3", "0.1", "-12.5e-3", "123456789012345678901234567890", "9223372036854775807", "9223372036854775808", "1.7976931348623157e308", "5e-324", "2.2250738585072014e-308", "3.141592653589793", "1e999",
+              "01", "1.", "-", "+1", "tru", "[1,]", "[1 2]", "{\"a\" 1}", "{\"a\":1,}", "\"abc", "\"\\q\"", "\"\\u00e9\\ud83d\\ude00\\ud83d\"", "[1] x", "", "\"a\nb\""] { numbers(n) }
+    user("{\"name\": \"A\", \"unknown\": [1, {}], \"age\": 3}")
+    user("{\"name\": \"A\",\n  \"age\": \"x\"}")
+    user("{\"age\": 300}")
+    user("{\"pets\": [{\"name\": \"a\"}, {\"name\": 5}]}")
+    user("{\"color\": \"blue\"}")
+    user("[]")
+    user("{\"age\": 1.5}")
+}

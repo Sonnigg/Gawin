@@ -1,0 +1,11 @@
+Node { name: low2, below: [] }
+Node { name: top1, below: [Node { name: low2, below: [] }] }
+Node { name: low2, below: [] } Node { name: low2, below: [] }
+Node { name: low2, below: [] }
+Node { name: top1, below: [Node { name: low2, below: [] }] }
+Node { name: low2, below: [] }
+Node { name: top1, below: [Node { name: low2, below: [] }] }
+Node { name: low2, below: [] } Node { name: low2, below: [] }
+Node { name: low2, below: [] }
+Node { name: top1, below: [Node { name: low2, below: [] }] }
+left: 0

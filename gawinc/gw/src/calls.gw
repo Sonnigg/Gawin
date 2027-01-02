@@ -335,6 +335,7 @@ for *mut c: Compiler => {
     func borrow_temp(i: usize, v: Val) {
         k := c.ekind(i)
         if v.t == 0 || !c.has_drop(v.t) || k == ExprKind::ident || k == ExprKind::field || k == ExprKind::index { return }
+        if k == ExprKind::deref { return }  // *r: what a reference looks at stays where it is
         if c.is_counted(v.t) && !c.fresh(i) { return }         // a copy of a place: nothing to release
         c.temp_drops.push_back(TempDrop { t: v.t, addr: c.spill(v) })
     }
@@ -438,9 +439,10 @@ for *mut c: Compiler => {
                 c.borrowing = looks
                 mut v := c.expr(x, h)
                 at_x := c.epos(x)
+                lent := !c.failed && c.k(v.t) == Kind::reference          // what a reference looks at is somebody else's
                 if h == 0 { v = c.plain_value(v, at_x) } else { v = c.conv(v, h, at_x) }
                 if c.failed { return v }
-                if looks { c.borrow_temp(x, v) }
+                if looks && !lent { c.borrow_temp(x, v) }
                 if v.t == c.t_void || v.t == c.t_none { return c.bad_val(at_x, "cannot pass a value of type '$(c.show(v.t))' here") }
                 tys.push_back(v.t)
                 extra_vals.push_back(v)
@@ -458,9 +460,10 @@ for *mut c: Compiler => {
             want := c.try_type(ps[i].ty, &sub, f.module_name, f.file)
             c.borrowing = looks
             mut v := c.expr(ord[i], want)
+            lent := !c.failed && want == 0 && c.k(v.t) == Kind::reference
             if want == 0 { v = c.plain_value(v, c.epos(ord[i])) }
             if c.failed { return v }
-            if looks { c.borrow_temp(ord[i], v) }
+            if looks && !lent { c.borrow_temp(ord[i], v) }
             if want == 0 { c.unify(ps[i].ty, v.t, &sub, &f.generics, f.file) }
             if looking { c.hold(ord[i], v.t) }
             vs[i] = v
@@ -785,12 +788,24 @@ for *mut c: Compiler => {
             if k == Kind::array { return c.mk_int(c.y(t).n, c.t_usize) }
             return val(c.extract(if l.ok then c.load(l) else rv, 1), c.t_usize)
         }
-        if k == Kind::opt || k == Kind::union_of { v := c.ext_method(t, if l.ok then c.load(l) else rv, name, &e.args, e.pos); if v { return v } }
+        if k == Kind::opt || k == Kind::union_of { 
+            lent := l.ok || !c.fresh(x.a)                      // the optional belongs to a variable: what comes out of it gets an owner more
+            o := if l.ok then c.load(l) else rv
+            v := c.ext_method(t, o, name, &e.args, e.pos)
+            if v {
+                if c.is_counted(v.t) && name == "unwrap_or" {
+                    c.retain_value(v)
+                    if !lent { c.release_value(o) }
+                }
+                else if lent && c.is_counted(v.t) { c.retain_value(v) }
+                return v
+            }
+        }
         b := c.builtin_method(t, l, rv, name, &e.args, e.pos)
         if b {
             made := name == "to_str" || name == "to_utf8" || name == "to_utf16"          // these return new strings
             if !made && c.is_counted(b.t) { c.retain_value(b) }                          // the others: a copy (opt.value(), s.at(i))
-            if !l.ok && c.is_counted(t) && c.fresh(x.a) && b.v != rv.v { c.temp_drops.push_back(TempDrop { t: t, addr: c.spill(rv) }) }
+            if !l.ok && c.is_counted(t) && c.fresh(x.a) { c.temp_drops.push_back(TempDrop { t: t, addr: c.spill(rv) }) }
             return b
         }
         if c.failed { return val("undef", c.t_never) }

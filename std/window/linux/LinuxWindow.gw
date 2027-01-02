@@ -1,0 +1,717 @@
+module std::window, window
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Windows on Linux: the X11 protocol over its socket, without libX11. (Wayland desktops run such programs through XWayland.)
+
+const if __TARGET != "android-arm64" && __TARGET != "android-arm32" && __TARGET != "android-x64" {
+
+import core::vector
+import canvas
+import os
+
+struct Sys {
+    fd: i32
+    wake: i32                   // the eventfd of a Waker
+    seq: u32                    // number of the last request
+    in: Vector[u8]              // bytes that came in
+    out: Vector[u8]             // requests that were not sent yet
+    kept: Vector[[32]u8]        // events that arrived while waiting for a reply
+    next_id: u32
+    root: u32
+    win: u32
+    gc: u32
+    depth: u8
+    most: usize                 // the longest request, in bytes
+    min_code: u32               // the keyboard: keysyms of every key
+    per_code: u32
+    syms: Vector[u32]
+    dead: u32                   // a dead key that waits for its letter
+    held: u32                   // the key that is down (to tell repeats)
+    wm_protocols: u32
+    wm_delete: u32
+    clipboard: u32
+    utf8: u32
+    targets: u32
+    data: u32
+    copied: str[u8]             // our text, while the clipboard belongs to this window
+    cursor_font: u32
+}
+
+const if __ARCH == "x86_64" { const #READ: usize = 0  const #WRITE: usize = 1  const #CLOSE: usize = 3  const #SOCKET: usize = 41  const #CONNECT: usize = 42  const #POLL: usize = 7  const #EVENTFD: usize = 290 }
+const if __ARCH == "x86" { const #READ: usize = 3  const #WRITE: usize = 4  const #CLOSE: usize = 6  const #SOCKET: usize = 359  const #CONNECT: usize = 362  const #POLL: usize = 168  const #EVENTFD: usize = 328 }
+const if __ARCH == "aarch64" { const #READ: usize = 63  const #WRITE: usize = 64  const #CLOSE: usize = 57  const #SOCKET: usize = 198  const #CONNECT: usize = 203  const #POLL: usize = 73  const #EVENTFD: usize = 19 }
+const if __ARCH == "arm" { const #READ: usize = 3  const #WRITE: usize = 4  const #CLOSE: usize = 6  const #SOCKET: usize = 281  const #CONNECT: usize = 283  const #POLL: usize = 168  const #EVENTFD: usize = 356 }
+func #sys(nr: usize, a: usize, b: usize, c: usize, d: usize = 0) -> isize { return grt::__gw_sys6(nr, a, b, c, d, 0, 0) as isize }
+
+struct #PollFd { fd: i32  events: i16  got: i16 }
+// waits until the socket has something to read; ms < 0: as long as it takes
+func #ready(fd: i32, ms: i32, s: ptr[State] = 0 as usize as ptr[State]) -> bool {
+    mut p: [2]#PollFd
+    p[0] = #PollFd { fd: fd, events: 1, got: 0 }
+    mut wake: i32 = 0
+    unsafe { if s as usize != 0 { wake = s.sys.wake } }
+    p[1] = #PollFd { fd: wake, events: 1, got: 0 }
+    n := if wake > 0 then 2 as usize else 1
+    const if __ARCH == "aarch64" {                                 // there is only ppoll
+        mut t: [2]i64
+        t[0] = (ms / 1000) as i64
+        t[1] = (ms % 1000) as i64 * 1000000
+        #sys(#POLL, &p as usize, n, if ms < 0 then 0 as usize else &t as usize)
+    } else { #sys(#POLL, &p as usize, n, ms as usize) }
+    if wake > 0 && p[1].got & 1 != 0 { mut x: u64 = 0; #sys(#READ, wake as usize, &x as usize, 8); unsafe { s.woken = true } }
+    return p[0].got != 0
+}
+
+// ---------------------------------------------------------------- requests
+func #u16(v: &Vector[u8], n: u32) { v.push_back((n & 255) as u8); v.push_back(((n >> 8) & 255) as u8) }
+func #u32(v: &Vector[u8], n: u32) { #u16(v, n & 0xFFFF); #u16(v, n >> 16) }
+func #get16(b: []u8, i: usize) -> u32 { return b[i] as u32 | (b[i + 1] as u32 << 8) }
+func #get32(b: []u8, i: usize) -> u32 { return #get16(b, i) | (#get16(b, i + 2) << 16) }
+
+unsafe {
+    // starts a request; `words`: its length in units of 4 bytes, with these first 4
+    func #begin(s: ptr[State], op: u8, arg: u8, words: usize) {
+        s.sys.out.push_back(op)
+        s.sys.out.push_back(arg)
+        #u16(&s.sys.out, words as u32)
+        s.sys.seq += 1
+    }
+    func #flush(s: ptr[State]) {
+        p := s.sys.out.as_slice()
+        mut done: usize = 0
+        for done < p.len && s.sys.fd >= 0 {
+            n := #sys(#WRITE, s.sys.fd as usize, (p.ptr + done) as usize, p.len - done)
+            if n == -4 || n == -11 { continue }
+            if n <= 0 { #lost(s); break }
+            done += n as usize
+        }
+        mut fresh: Vector[u8]
+        put(&s.sys.out, fresh)
+    }
+    func #lost(s: ptr[State]) {                                    // the display is gone: like a click on the x
+        if s.sys.fd >= 0 { #sys(#CLOSE, s.sys.fd as usize, 0, 0); s.sys.fd = -1 }
+        s.closed = true
+        s.lost = true
+        add_event(s, plain_event(Kind::close))
+    }
+    func #pad(s: ptr[State], n: usize) { for i in 0..(4 - n % 4) % 4 { s.sys.out.push_back(0) } }
+
+    // at least n bytes in s.sys.in
+    func #fill(s: ptr[State], n: usize) -> bool {
+        mut buf: [16384]u8
+        for s.sys.in.len() < n {
+            if s.sys.fd < 0 { return false }
+            got := #sys(#READ, s.sys.fd as usize, &buf as usize, 16384)
+            if got == -4 { continue }
+            if got <= 0 { #lost(s); return false }
+            for i in 0..got as usize { s.sys.in.push_back(buf[i]) }
+        }
+        return true
+    }
+    func #skip(s: ptr[State], n: usize) {
+        mut rest: Vector[u8]
+        all := s.sys.in.as_slice()
+        for i in n..all.len { rest.push_back(all[i]) }
+        put(&s.sys.in, rest)
+    }
+    func #next32(s: ptr[State]) -> [32]u8 {
+        mut e: [32]u8
+        b := s.sys.in.as_slice()
+        for i in 0..32 as usize { e[i] = b[i] }
+        #skip(s, 32)
+        return e
+    }
+    // the answer to the last request (events that come before it are kept); empty: there was an error
+    func #reply(s: ptr[State]) -> Vector[u8] {
+        #flush(s)
+        mut r: Vector[u8]
+        for {
+            if !#fill(s, 32) { return r }
+            b := s.sys.in.as_slice()
+            if b[0] == 1 {
+                n := 32 + #get32(b, 4) as usize * 4
+                ours := #get16(b, 2) == (s.sys.seq & 0xFFFF)
+                if !#fill(s, n) { return r }
+                all := s.sys.in.as_slice()
+                if ours { for i in 0..n { r.push_back(all[i]) } }
+                #skip(s, n)
+                if ours { return r }
+                continue
+            }
+            e := #next32(s)
+            if e[0] == 0 { if #get16(e, 2) == (s.sys.seq & 0xFFFF) { return r } } else { s.sys.kept.push_back(e) }
+        }
+    }
+    func #atom(s: ptr[State], name: str[u8]) -> u32 {
+        u := name.units()
+        #begin(s, 16, 0, 2 + (u.len + 3) / 4)
+        #u16(&s.sys.out, u.len as u32)
+        #u16(&s.sys.out, 0)
+        for x in u { s.sys.out.push_back(x) }
+        #pad(s, u.len)
+        r := #reply(s)
+        return if r.len() >= 12 then #get32(r.as_slice(), 8) else 0
+    }
+    func #property(s: ptr[State], win: u32, name: u32, kind: u32, bits: u8, bytes: []u8) {
+        #begin(s, 18, 0, 6 + (bytes.len + 3) / 4)
+        #u32(&s.sys.out, win)
+        #u32(&s.sys.out, name)
+        #u32(&s.sys.out, kind)
+        s.sys.out.push_back(bits)
+        for i in 0..3 { s.sys.out.push_back(0) }
+        #u32(&s.sys.out, bytes.len as u32 / (bits as u32 / 8))
+        for x in bytes { s.sys.out.push_back(x) }
+        #pad(s, bytes.len)
+    }
+    func #read_property(s: ptr[State], win: u32, name: u32, remove: bool) -> Vector[u8] {
+        #begin(s, 20, if remove then 1 else 0, 6)
+        #u32(&s.sys.out, win)
+        #u32(&s.sys.out, name)
+        #u32(&s.sys.out, 0)
+        #u32(&s.sys.out, 0)
+        #u32(&s.sys.out, 0x01000000)
+        r := #reply(s)
+        mut v: Vector[u8]
+        if r.len() < 32 { return v }
+        b := r.as_slice()
+        n := #get32(b, 16) as usize * (b[1] as usize / 8)
+        for i in 32..(if 32 + n < b.len then 32 + n else b.len) { v.push_back(b[i]) }
+        return v
+    }
+
+    func #connect(path: str[u8], abstract: bool) -> i32 {
+        fd := #sys(#SOCKET, 1, 0x80001, 0)                          // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+        if fd < 0 { return -1 }
+        mut a: [110]u8
+        a[0] = 1
+        mut n: usize = 2
+        if abstract { n = 3 }
+        for x in path.units() { if n < 109 { a[n] = x; n += 1 } }
+        if #sys(#CONNECT, fd as usize, &a as usize, if abstract then n else n + 1) < 0 { #sys(#CLOSE, fd as usize, 0, 0); return -1 }
+        return fd as i32
+    }
+    // the secret of this display from ~/.Xauthority
+    func #cookie(number: str) -> Vector[u8] {
+        mut found: Vector[u8]
+        path := os::getenv("XAUTHORITY") else "$(os::getenv("HOME") else "")/.Xauthority"
+        raw := os::read_file(path) else { return found }
+        d := raw.to_own()
+        grt::free(raw.ptr)
+        b := d.as_slice()
+        want := number.units()
+        mut at: usize = 0
+        for at + 2 < b.len {
+            at += 2                                                 // the family; then address, number, name, data
+            mut from: [4]usize
+            mut len: [4]usize
+            for i in 0..4 as usize {
+                if at + 2 > b.len { return found }
+                len[i] = (b[at] as usize << 8) | b[at + 1] as usize
+                from[i] = at + 2
+                at += 2 + len[i]
+                if at > b.len { return found }
+            }
+            mut same := len[1] == 0 || len[1] == want.len
+            if len[1] == want.len { for i in 0..want.len { if b[from[1] + i] != want[i] { same = false } } }
+            if same && len[2] == 18 && len[3] == 16 && found.len() == 0 { for i in 0..len[3] { found.push_back(b[from[3] + i]) } }
+        }
+        return found
+    }
+
+    func sys_open(s: ptr[State], title: str, w: i32, h: i32) -> !!str {
+        display := os::getenv("DISPLAY") else { return !!Error("there is no screen: DISPLAY is not set") }
+        colon := display.rfind(":") else { return !!Error("DISPLAY=$(display) is not a display") }
+        tail := display.substr(colon + 1, display.len as isize)
+        dot := tail.find(".") else tail.len
+        number := tail.substr(0, dot as isize)
+        if colon > 0 && !display.starts_with("unix:") { return !!Error("DISPLAY=$(display): only displays of this computer are supported") }
+        mut fd := #connect("/tmp/.X11-unix/X$(number)", true)
+        if fd < 0 { fd = #connect("/tmp/.X11-unix/X$(number)", false) }
+        if fd < 0 { return !!Error("the display $(display) does not answer") }
+        s.sys.fd = fd
+        // ---- hello
+        key := #cookie(number)
+        for x in [0x6C as u8, 0, 11, 0, 0, 0] { s.sys.out.push_back(x) }      // little endian, version 11.0
+        name: str[u8] = "MIT-MAGIC-COOKIE-1"
+        #u16(&s.sys.out, if key.len() > 0 then 18 else 0)
+        #u16(&s.sys.out, key.len() as u32)
+        #u16(&s.sys.out, 0)
+        if key.len() > 0 {
+            for x in name.units() { s.sys.out.push_back(x) }
+            #pad(s, 18)
+            for x in key.as_slice() { s.sys.out.push_back(x) }
+        }
+        #flush(s)
+        if !#fill(s, 8) { return !!Error("the display $(display) does not answer") }
+        extra := #get16(s.sys.in.as_slice(), 6) as usize * 4
+        if !#fill(s, 8 + extra) { return !!Error("the display $(display) does not answer") }
+        b := s.sys.in.clone()
+        #skip(s, 8 + extra)
+        hello := b.as_slice()
+        if hello[0] != 1 { sys_close(s); return !!Error("the display $(display) refuses the connection") }
+        s.sys.next_id = #get32(hello, 12)
+        s.sys.most = #get16(hello, 26) as usize * 4
+        s.sys.min_code = hello[34] as u32
+        max_code := hello[35] as u32
+        formats := hello[29] as usize
+        mut at := 40 + (#get16(hello, 24) as usize + 3) / 4 * 4
+        mut wide_enough := false
+        s.sys.root = #get32(hello, at + formats * 8)
+        s.sys.depth = hello[at + formats * 8 + 38]
+        for i in 0..formats { if hello[at + i * 8] == s.sys.depth && hello[at + i * 8 + 1] == 32 { wide_enough = true } }
+        if !wide_enough || s.sys.depth < 24 { sys_close(s); return !!Error("the display $(display) has no 24-bit colours") }
+        // ---- the size of things: Xft.dpi of the desktop
+        res := #read_property(s, s.sys.root, 23, false)
+        settings := (grt::str_from(res.as_slice().ptr, res.len())).to_own()
+        dpi := settings.find("Xft.dpi:")
+        if dpi != none {
+            mut n: f32 = 0.0
+            for i in dpi + 8..settings.len { c := settings.units()[i]; if c >= 48 && c < 58 { n = n * 10.0 + (c - 48) as f32 } else if n > 0.0 { break } }
+            if n >= 48.0 && n <= 600.0 { s.scale = n / 96.0 }
+        }
+        s.width = (w as f32 * s.scale) as i32
+        s.height = (h as f32 * s.scale) as i32
+        // ---- the window
+        s.sys.win = #new_id(s)
+        #begin(s, 1, 0, 10)
+        #u32(&s.sys.out, s.sys.win)
+        #u32(&s.sys.out, s.sys.root)
+        #u32(&s.sys.out, 0)                                         // x, y: the window manager decides
+        #u16(&s.sys.out, s.width as u32)
+        #u16(&s.sys.out, s.height as u32)
+        #u16(&s.sys.out, 0)
+        #u16(&s.sys.out, 1)
+        #u32(&s.sys.out, 0)
+        #u32(&s.sys.out, 0x810)                                     // bit gravity (what is there stays while it grows), events
+        #u32(&s.sys.out, 1)
+        #u32(&s.sys.out, 0x62807F)                                  // keys, buttons, enter/leave, moves, exposure, structure, focus, properties
+        s.sys.gc = #new_id(s)
+        #begin(s, 55, 0, 4)
+        #u32(&s.sys.out, s.sys.gc)
+        #u32(&s.sys.out, s.sys.win)
+        #u32(&s.sys.out, 0)
+        s.sys.wm_protocols = #atom(s, "WM_PROTOCOLS")
+        s.sys.wm_delete = #atom(s, "WM_DELETE_WINDOW")
+        s.sys.clipboard = #atom(s, "CLIPBOARD")
+        s.sys.utf8 = #atom(s, "UTF8_STRING")
+        s.sys.targets = #atom(s, "TARGETS")
+        s.sys.data = #atom(s, "GAWIN_CLIPBOARD")
+        mut one: Vector[u8]
+        #u32(&one, s.sys.wm_delete)
+        #property(s, s.sys.win, s.sys.wm_protocols, 4, 32, one.as_slice())
+        class: str[u8] = "gawin\0Gawin\0"
+        #property(s, s.sys.win, 67, 31, 8, class.units())
+        sys_title(s, title)
+        // ---- the keyboard
+        #begin(s, 101, 0, 2)
+        s.sys.out.push_back(s.sys.min_code as u8)
+        s.sys.out.push_back((max_code - s.sys.min_code + 1) as u8)
+        #u16(&s.sys.out, 0)
+        map := #reply(s)
+        if map.len() > 32 {
+            s.sys.per_code = map.at(1) as u32
+            for i := 32 as usize; i + 4 <= map.len(); i += 4 { s.sys.syms.push_back(#get32(map.as_slice(), i)) }
+        }
+        #begin(s, 8, 0, 2)                                          // show it
+        #u32(&s.sys.out, s.sys.win)
+        #flush(s)
+        if s.sys.fd < 0 { return !!Error("the display $(display) does not answer") }
+    }
+    func #new_id(s: ptr[State]) -> u32 { s.sys.next_id += 1; return s.sys.next_id }
+
+    func sys_close(s: ptr[State]) {
+        if s.sys.fd >= 0 { #flush(s); if s.sys.fd >= 0 { #sys(#CLOSE, s.sys.fd as usize, 0, 0) }; s.sys.fd = -1 }
+        __DROP_IN_PLACE(s.sys)
+        grt::memset(&s.sys as ptr[u8], 0, sizeof(Sys))
+        s.sys.fd = -1
+    }
+
+    func sys_title(s: ptr[State], title: str) {
+        #property(s, s.sys.win, 39, 31, 8, title.units())
+        #property(s, s.sys.win, #atom(s, "_NET_WM_NAME"), s.sys.utf8, 8, title.units())
+        #flush(s)
+    }
+    func sys_resize(s: ptr[State], w: i32, h: i32) {
+        #begin(s, 12, 0, 5)
+        #u32(&s.sys.out, s.sys.win)
+        #u32(&s.sys.out, 12)
+        #u32(&s.sys.out, (w as f32 * s.scale) as u32)
+        #u32(&s.sys.out, (h as f32 * s.scale) as u32)
+        #flush(s)
+    }
+    func sys_icon(s: ptr[State], img: &Canvas) {
+        mut v: Vector[u8]
+        #u32(&v, img.width as u32)
+        #u32(&v, img.height as u32)
+        for p in img.data() { #u32(&v, p) }
+        if v.len() + 24 > s.sys.most { return }
+        #property(s, s.sys.win, #atom(s, "_NET_WM_ICON"), 6, 32, v.as_slice())
+        #flush(s)
+    }
+    func sys_typing(_s: ptr[State], _on: bool, _x: f32, _y: f32, _h: f32) { }
+    func sys_cursor(s: ptr[State], c: Cursor) {
+        shape: u32 = match c {
+            .arrow then 68
+            .hand then 60
+            .text then 152
+            .cross then 34
+            .resize_h then 108
+            .resize_v then 116
+            .wait then 150
+        }
+        if s.sys.cursor_font == 0 {
+            s.sys.cursor_font = #new_id(s)
+            #begin(s, 45, 0, 5)
+            #u32(&s.sys.out, s.sys.cursor_font)
+            #u32(&s.sys.out, 6)
+            name: str[u8] = "cursor"
+            for x in name.units() { s.sys.out.push_back(x) }
+            #u16(&s.sys.out, 0)
+        }
+        id := #new_id(s)
+        #begin(s, 94, 0, 8)
+        #u32(&s.sys.out, id)
+        #u32(&s.sys.out, s.sys.cursor_font)
+        #u32(&s.sys.out, s.sys.cursor_font)
+        #u16(&s.sys.out, shape)
+        #u16(&s.sys.out, shape + 1)
+        #u32(&s.sys.out, 0)                                         // black ...
+        #u16(&s.sys.out, 0)
+        #u16(&s.sys.out, 0xFFFF)                                    // ... with a white edge
+        #u32(&s.sys.out, 0xFFFFFFFF)
+        #begin(s, 2, 0, 4)
+        #u32(&s.sys.out, s.sys.win)
+        #u32(&s.sys.out, 0x4000)
+        #u32(&s.sys.out, id)
+        #begin(s, 95, 0, 2)
+        #u32(&s.sys.out, id)
+        #flush(s)
+    }
+
+    func sys_show(s: ptr[State], c: &Canvas) {
+        if c.width <= 0 || c.height <= 0 || s.sys.fd < 0 { return }
+        rows := (s.sys.most - 24) / (c.width as usize * 4)
+        if rows == 0 { return }
+        px := c.data()
+        mut y: usize = 0
+        for y < c.height as usize {
+            n := if y + rows > c.height as usize then c.height as usize - y else rows
+            bytes := c.width as usize * n * 4
+            #begin(s, 72, 2, 6 + bytes / 4)
+            #u32(&s.sys.out, s.sys.win)
+            #u32(&s.sys.out, s.sys.gc)
+            #u16(&s.sys.out, c.width as u32)
+            #u16(&s.sys.out, n as u32)
+            #u16(&s.sys.out, 0)
+            #u16(&s.sys.out, y as u32)
+            s.sys.out.push_back(0)
+            s.sys.out.push_back(s.sys.depth)
+            #u16(&s.sys.out, 0)
+            #flush(s)
+            mut done: usize = 0
+            for done < bytes && s.sys.fd >= 0 {
+                k := #sys(#WRITE, s.sys.fd as usize, (px.ptr + y * c.width as usize) as usize + done, bytes - done)
+                if k == -4 || k == -11 { continue }
+                if k <= 0 { #lost(s); return }
+                done += k as usize
+            }
+            y += n
+        }
+    }
+
+    // ---------------------------------------------------------------- events
+    // ---- a Waker writes to an eventfd, which is waited for together with the connection. (It stays open: a thread may still have it)
+    func sys_waker(s: ptr[State]) -> isize {
+        if s.sys.wake == 0 { s.sys.wake = #sys(#EVENTFD, 0, 0x80800, 0) as i32 }
+        return s.sys.wake as isize
+    }
+    func sys_wake(h: isize) { mut one: u64 = 1; if h > 0 { #sys(#WRITE, h as usize, &one as usize, 8) } }
+    func sys_pump(s: ptr[State], ms: i32) {
+        #flush(s)
+        if s.sys.kept.len() > 0 {
+            old := s.sys.kept.clone()
+            mut fresh: Vector[[32]u8]
+            put(&s.sys.kept, fresh)
+            for e in old.as_slice() { #event(s, e) }
+            #flush(s)
+            return
+        }
+        if s.sys.fd < 0 { return }
+        if s.sys.in.len() < 32 && !#ready(s.sys.fd, ms, s) { return }
+        for {
+            if !#fill(s, 32) { return }
+            if s.sys.in.at(0) == 1 { #skip(s, if #fill(s, 32 + #get32(s.sys.in.as_slice(), 4) as usize * 4) then 32 + #get32(s.sys.in.as_slice(), 4) as usize * 4 else s.sys.in.len()); continue }
+            e := #next32(s)
+            #event(s, e)
+            if s.sys.in.len() < 32 && !#ready(s.sys.fd, 0) { break }
+        }
+        #flush(s)
+    }
+
+    func #event(s: ptr[State], e: [32]u8) {
+        kind := e[0] & 127
+        if kind == 0 { return }                                     // an error about something that does not matter
+        mods := #get16(e, 28)
+        mut ev := plain_event(Kind::mouse_move)
+        ev.shift = mods & 1 != 0
+        ev.ctrl = mods & 4 != 0
+        ev.alt = mods & 8 != 0
+        if kind >= 2 && kind <= 6 { ev.x = #signed(#get16(e, 24)); ev.y = #signed(#get16(e, 26)) }
+        match kind {
+            2, 3 then {
+                sym := #sym_of(s, e[1] as u32, 0)
+                ev.key = #key_of(sym)
+                ev.kind = if kind == 2 then Kind::key_down else Kind::key_up
+                if kind == 3 {
+                    // a held key sends pairs of "up" and "down" at the same time: that "up" is none
+                    if s.sys.in.len() < 32 && #ready(s.sys.fd, 0) { #fill(s, 32) }
+                    b := s.sys.in.as_slice()
+                    if b.len >= 32 && b[0] & 127 == 2 && b[1] == e[1] && #get32(b, 4) == #get32(e, 4) { return }
+                    s.sys.held = 0
+                    add_event(s, ev)
+                    return
+                }
+                ev.repeated = s.sys.held == e[1] as u32
+                s.sys.held = e[1] as u32
+                add_event(s, ev)
+                if !ev.ctrl && !ev.alt { #typed(s, #sym_of(s, e[1] as u32, mods)) }
+            }
+            4, 5 then {
+                b := e[1]
+                if b >= 4 && b <= 5 {
+                    if kind == 4 { ev.kind = Kind::wheel; ev.wheel = if b == 4 then 1.0 else -1.0; add_event(s, ev) }
+                    return
+                }
+                if b > 3 || b == 0 { return }
+                ev.kind = if kind == 4 then Kind::mouse_down else Kind::mouse_up
+                ev.button = if b == 1 then 0 else if b == 3 then 1 else 2
+                add_event(s, ev)
+            }
+            6 then { add_event(s, ev) }
+            8 then { ev.kind = Kind::mouse_leave; add_event(s, ev) }
+            9 then { add_event(s, plain_event(Kind::focus)) }
+            10 then { add_event(s, plain_event(Kind::blur)) }
+            12 then { add_event(s, plain_event(Kind::resized)) }     // something was uncovered: draw it again
+            22 then {
+                w := #get16(e, 20) as i32
+                h := #get16(e, 22) as i32
+                if w == s.width && h == s.height { return }
+                s.width = w
+                s.height = h
+                add_event(s, plain_event(Kind::resized))
+            }
+            33 then { if #get32(e, 8) == s.sys.wm_protocols && #get32(e, 12) == s.sys.wm_delete { s.closed = true; add_event(s, plain_event(Kind::close)) } }
+            29 then { put(&s.sys.copied, "") }                            // somebody else copied something
+            30 then { #give_clipboard(s, e) }
+            default then { }
+        }
+    }
+    func #signed(v: u32) -> f32 { return (if v >= 32768 then v as i32 - 65536 else v as i32) as f32 }
+
+    // the keysym of a key; mods: 1 shift, 2 caps lock, 16 num lock, 128 AltGr
+    func #sym_of(s: ptr[State], code: u32, mods: u32) -> u32 {
+        if code < s.sys.min_code || s.sys.per_code == 0 { return 0 }
+        row := ((code - s.sys.min_code) * s.sys.per_code) as usize
+        all := s.sys.syms.as_slice()
+        if row + s.sys.per_code as usize > all.len { return 0 }
+        shift := mods & 1
+        mut col: usize = shift as usize
+        if mods & 128 != 0 && s.sys.per_code > 5 && all[row + 4] != 0 { col += 4 }
+        sym := if (col as u32) < s.sys.per_code && all[row + col] != 0 then all[row + col] else all[row + (if col >= 4 then 4 else 0)]
+        second := if s.sys.per_code > 1 then all[row + 1] else 0
+        if mods & 16 != 0 && second >= 0xFFAA && second <= 0xFFB9 { return second }          // the number pad
+        if mods & 2 != 0 && shift == 0 && sym >= 97 && sym <= 122 { return sym - 32 }
+        if mods & 2 != 0 && shift == 0 && sym >= 0xE0 && sym <= 0xFE && sym != 0xF7 { return sym - 32 }
+        return sym
+    }
+    func #typed(s: ptr[State], sym: u32) {
+        if sym >= 0xFE50 && sym <= 0xFE57 { s.sys.dead = sym; return }
+        mut c := #char_of(sym)
+        if c < 32 || c == 127 { return }
+        if s.sys.dead != 0 {
+            joined := #join(s.sys.dead, c)
+            if joined == 0 { mark := #mark_of(s.sys.dead); s.sys.dead = 0; #typed(s, mark); if c == 32 { return } } else { c = joined }
+            s.sys.dead = 0
+        }
+        mut ev := plain_event(Kind::text)
+        ev.text = (c as core::chars::Char).to_str()
+        add_event(s, ev)
+    }
+    func #mark_of(dead: u32) -> u32 { return match dead { 0xFE50 then 96  0xFE51 then 180  0xFE52 then 94  0xFE53 then 126  0xFE57 then 168  default then 0 } }
+}
+const #ACCENTS: [5]str = ["ÀÈÌÒÙàèìòùǸǹẀẁ", "ÁÉÍÓÚáéíóúŃńẂẃÝýĆćŚśŹź", "ÂÊÎÔÛâêîôûŴŵŶŷĈĉŜŝĜĝ", "ÃÕÑãõñĨĩŨũ", "ÄËÏÖÜäëïöüÿŸẄẅ"]
+const #LETTERS: [5]str = ["AEIOUaeiouNnWw", "AEIOUaeiouNnWwYyCcSsZz", "AEIOUaeiouWwYyCcSsGg", "AONaonIiUu", "AEIOUaeiouyYWw"]
+func #join(dead: u32, c: u32) -> u32 {
+    k: usize = match dead { 0xFE50 then 0  0xFE51 then 1  0xFE52 then 2  0xFE53 then 3  0xFE57 then 4  default then 9 }
+    if k > 4 { return 0 }
+    letters := #LETTERS[k]
+    accents := #ACCENTS[k]
+    mut at: usize = 0
+    for i in 0..letters.len {
+        one := canvas::char_at(accents, at)
+        if letters.units()[i] as u32 == c { return one.code }
+        at += one.len
+    }
+    return 0
+}
+func #char_of(sym: u32) -> u32 {
+    if sym >= 32 && sym < 256 { return sym }
+    if sym >= 0x01000000 { return sym - 0x01000000 }
+    if sym >= 0xFFAA && sym <= 0xFFB9 { return sym - 0xFF80 }          // the number pad
+    if sym >= 0x6C0 && sym <= 0x6FF {
+        s := "юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ"
+        return canvas::char_at(s, (sym - 0x6C0) as usize * 2).code
+    }
+    return match sym { 0x20AC then 0x20AC  0x6A3 then 0x451  0x6B3 then 0x401  0xAD0 then 0x2018  0xAD1 then 0x2019  0xAD2 then 0x201C  0xAD3 then 0x201D
+                       0xAFE then 0x201E  0xAAA then 0x2013  0xAA9 then 0x2014  0xAAE then 0x2026  0x7AF then 0x2015  default then 0 }
+}
+func #key_of(sym: u32) -> Key {
+    if sym >= 97 && sym <= 122 { return (Key::a as u32 + sym - 97) as Key }
+    if sym >= 65 && sym <= 90 { return (Key::a as u32 + sym - 65) as Key }
+    if sym >= 48 && sym <= 57 { return (Key::n0 as u32 + sym - 48) as Key }
+    if sym >= 0xFFBE && sym <= 0xFFC9 { return (Key::f1 as u32 + sym - 0xFFBE) as Key }
+    return match sym {
+        0xFF0D, 0xFF8D then Key::enter
+        0xFF1B then Key::escape
+        0xFF08 then Key::backspace
+        0xFF09, 0xFE20 then Key::tab
+        32 then Key::space
+        0xFF51, 0xFF96 then Key::left
+        0xFF52, 0xFF97 then Key::up
+        0xFF53, 0xFF98 then Key::right
+        0xFF54, 0xFF99 then Key::down
+        0xFF50, 0xFF95 then Key::home
+        0xFF57, 0xFF9C then Key::end
+        0xFF55, 0xFF9A then Key::page_up
+        0xFF56, 0xFF9B then Key::page_down
+        0xFF63, 0xFF9E then Key::insert
+        0xFFFF, 0xFF9F then Key::delete
+        0xFFE1, 0xFFE2 then Key::shift
+        0xFFE3, 0xFFE4 then Key::ctrl
+        0xFFE9, 0xFFEA then Key::alt
+        0xFFEB, 0xFFEC then Key::system
+        43, 0xFFAB then Key::plus
+        45, 0xFFAD then Key::minus
+        44 then Key::comma
+        46 then Key::period
+        default then Key::unknown
+    }
+}
+
+// ---------------------------------------------------------------- the clipboard: the one who copied keeps the text and gives it to who asks
+unsafe {
+    func sys_clip_set(s: ptr[State], text: str) {
+        put(&s.sys.copied, text.to_own())
+        #begin(s, 22, 0, 4)
+        #u32(&s.sys.out, s.sys.win)
+        #u32(&s.sys.out, s.sys.clipboard)
+        #u32(&s.sys.out, 0)
+        #flush(s)
+    }
+    func #give_clipboard(s: ptr[State], e: [32]u8) {
+        who := #get32(e, 12)
+        target := #get32(e, 20)
+        mut prop := #get32(e, 24)
+        if prop == 0 { prop = target }
+        text := s.sys.copied.units()
+        if target == s.sys.targets {
+            mut v: Vector[u8]
+            #u32(&v, s.sys.targets)
+            #u32(&v, s.sys.utf8)
+            #property(s, who, prop, 4, 32, v.as_slice())
+        } else if (target == s.sys.utf8 || target == 31) && text.len + 24 <= s.sys.most { #property(s, who, prop, target, 8, text) }
+        else { prop = 0 }
+        #begin(s, 25, 0, 11)
+        #u32(&s.sys.out, who)
+        #u32(&s.sys.out, 0)
+        s.sys.out.push_back(31)
+        s.sys.out.push_back(0)
+        #u16(&s.sys.out, 0)
+        #u32(&s.sys.out, #get32(e, 4))
+        #u32(&s.sys.out, who)
+        #u32(&s.sys.out, #get32(e, 16))
+        #u32(&s.sys.out, target)
+        #u32(&s.sys.out, prop)
+        #u32(&s.sys.out, 0)
+        #u32(&s.sys.out, 0)
+        #flush(s)
+    }
+    func sys_clip_get(s: ptr[State]) -> str {
+        if s.sys.copied.len > 0 { return s.sys.copied }
+        #begin(s, 24, 0, 6)
+        #u32(&s.sys.out, s.sys.win)
+        #u32(&s.sys.out, s.sys.clipboard)
+        #u32(&s.sys.out, s.sys.utf8)
+        #u32(&s.sys.out, s.sys.data)
+        #u32(&s.sys.out, 0)
+        #flush(s)
+        until := os::monotonic_ns() + 1000000000
+        for s.sys.fd >= 0 && os::monotonic_ns() < until {
+            if s.sys.in.len() < 32 && !#ready(s.sys.fd, 100) { continue }
+            if !#fill(s, 32) { return "" }
+            e := #next32(s)
+            if e[0] & 127 != 31 { s.sys.kept.push_back(e); continue }
+            if #get32(e, 20) == 0 { return "" }
+            v := #read_property(s, s.sys.win, s.sys.data, true)
+            return (grt::str_from(v.as_slice().ptr, v.len())).to_own()
+        }
+        return ""
+    }
+}
+
+// ---------------------------------------------------------------- dialogs: the desktop's own programs for that
+func #dialog(args: []str) -> ?str {
+    r := os::run(args, os::Output::capture) else { return none }
+    if r.code != 0 { return none }
+    return r.out.trim().to_own()
+}
+func #has(program: str) -> bool {
+    path := os::getenv("PATH") else { return false }
+    for d in path.split(':') { if os::is_file(os::path_join(d, program)) { return true } }
+    return false
+}
+func sys_message(title: str, text: str) {
+    if #has("zenity") { #dialog(["zenity", "--info", "--no-markup", "--title", title, "--text", text]) }
+    else if #has("kdialog") { #dialog(["kdialog", "--title", title, "--msgbox", text]) }
+    else { eprintln(title, ": ", text) }
+}
+func sys_ask(title: str, text: str) -> Answer {
+    if #has("zenity") {
+        r := os::run(["zenity", "--question", "--no-markup", "--title", title, "--text", text, "--extra-button", "Cancel"], os::Output::capture) else { return Answer::cancel }
+        return if r.code == 0 then Answer::yes else if r.out.trim() == "Cancel" then Answer::cancel else Answer::no
+    }
+    if #has("kdialog") {
+        r := os::run(["kdialog", "--title", title, "--yesnocancel", text], os::Output::capture) else { return Answer::cancel }
+        return if r.code == 0 then Answer::yes else if r.code == 1 then Answer::no else Answer::cancel
+    }
+    eprintln(title, ": ", text)
+    return Answer::cancel
+}
+func sys_file(title: str, name: str, kinds: str, save: bool) -> ?str {
+    mut a: Vector[str]
+    k := kinds.split('|')
+    if #has("zenity") {
+        for x in ["zenity", "--file-selection", "--title", title] { a.push_back(x) }
+        if save { a.push_back("--save"); if name.len > 0 { a.push_back("--filename"); a.push_back(name) } }
+        for i := 0 as usize; i + 1 < k.len(); i += 2 { a.push_back("--file-filter"); a.push_back("$(k.at(i)) | $(k.at(i + 1).replace("*.*", "*").replace(";", " "))") }
+        return #dialog(a.as_slice())
+    }
+    if #has("kdialog") {
+        for x in ["kdialog", "--title", title, if save then "--getsavefilename" else "--getopenfilename", if name.len > 0 then name else "."] { a.push_back(x) }
+        return #dialog(a.as_slice())
+    }
+    return none
+}
+func sys_folder(title: str) -> ?str {
+    if #has("zenity") { return #dialog(["zenity", "--file-selection", "--directory", "--title", title]) }
+    if #has("kdialog") { return #dialog(["kdialog", "--title", title, "--getexistingdirectory", "."]) }
+    return none
+}
+func sys_dark() -> bool {
+    theme := os::getenv("GTK_THEME") else ""
+    if theme.to_lower().contains("dark") { return true }
+    if !#has("gsettings") { return false }
+    r := os::run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], os::Output::capture_all) else { return false }
+    return r.out.contains("dark")
+}
+
+}

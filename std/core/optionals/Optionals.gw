@@ -14,12 +14,19 @@ for opt: ?type T => {
     }
 
     // On opt == none, this function returns an error. Use ?T.unwrap() for panicking behaviour.
-    pub func unpack() -> T, !!str {
-        return if opt.not_none() { opt } else { core::errors::!!Error("[ERROR]: Unpacking is impossible! Value is none.") }
+    pub func unpack(lin: i32 = __LINE, fil: str = __FILE) -> T, !!str {
+        return if opt.not_none() { opt } else { !!Error("[ERROR:$(lin):\"$(fil)\"]: Unpacking is impossible! Value is none.") }
     }
 
     // On opt == none, this function panics. Use ?T.unpack() for error-making behaviour instead of panicking.
-    pub func unwrap(lin: i32 = __LINE) -> T {
-        return if opt.not_none() { opt } else { panic("(unwrap):: Unwrapping the value for $(opt.__name) resulted in none. Execution panicked and exited.", lin) }
+    pub func unwrap(lin: i32 = __LINE, fil: str = __FILE) -> T {
+        return if opt.not_none() { opt } else { panic("(unwrap:\"$(fil)\"):: Unwrapping the value for $(opt.__name) resulted in none. Execution panicked and exited.", lin) }
+    }
+
+    // On opt == none, this function returns the fallback parameter. This is the preferred alternative of the trio `unpack`, `unwrap` and `unwrap_or`.
+    //
+    // Works like `unpack`, but with an integrated `else { fallback }`.
+    pub func unwrap_or(fallback: T, lin: i32 = __LINE, fil: str = __FILE) -> T {
+        return if opt.not_none() { opt } else { fallback }
     }
 }

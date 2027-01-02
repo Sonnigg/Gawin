@@ -5,7 +5,7 @@ read []
 slept true time true
 random true
 two -
-there are no files in the browser
+no such file or directory
 there are no other programs in the browser
 false a/b
 to standard error

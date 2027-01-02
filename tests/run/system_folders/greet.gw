@@ -1,0 +1,4 @@
+module greet
+// one module: this file, and the one in the folder of the system that the program is built for
+struct Greeting { text: str  mine: Part }
+pub func hello() -> str { g := Greeting { text: "hello", mine: part() }; return "$(g.text) from $(g.mine.system)" }

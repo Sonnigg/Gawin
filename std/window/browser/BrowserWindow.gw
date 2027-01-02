@@ -1,0 +1,99 @@
+module std::window, window
+//@CHECKED
+// A window in the browser: a canvas that fills the page. The other half is in gawin.js (std/grt/browser).
+// It needs a browser that lets WebAssembly wait (JavaScript Promise Integration: Chrome and Edge 137, and others since).
+
+extern "gawin" func gw_win_open(p: ptr[u16], n: usize) -> i32
+extern "gawin" func gw_win_close() -> void
+extern "gawin" func gw_win_size(out: ptr[i32]) -> void
+extern "gawin" func gw_win_wait(ms: i32) -> void
+extern "gawin" func gw_win_event(out: ptr[i32]) -> i32
+extern "gawin" func gw_win_show(p: ptr[u32], w: i32, h: i32) -> void
+extern "gawin" func gw_win_cursor(i: i32) -> void
+extern "gawin" func gw_win_typing(on: i32, x: f32, y: f32) -> void
+extern "gawin" func gw_win_wake(set: i32) -> i32
+extern "gawin" func gw_win_icon(p: ptr[u32], w: i32, h: i32) -> void
+extern "gawin" func gw_win_copy(p: ptr[u16], n: usize) -> void
+extern "gawin" func gw_win_copied() -> void
+extern "gawin" func gw_title(p: ptr[u16], n: usize) -> void
+extern "gawin" func gw_dark() -> i32
+extern "gawin" func gw_ask(title: ptr[u16], tn: usize, text: ptr[u16], n: usize, kind: i32) -> i32
+extern "gawin" func gw_pick_file(p: ptr[u16], n: usize) -> void
+extern "gawin" func gw_text_len() -> usize
+extern "gawin" func gw_text_take(p: ptr[u16]) -> void
+
+struct Sys { open: bool }
+
+unsafe {
+    func #text() -> str {
+        n := gw_text_len()
+        if n == 0 { return "" }
+        p := grt::alloc(n * 2) as ptr[u16]
+        gw_text_take(p)
+        r := (([]u16 { data: p, len: n }) as str).to_own()
+        grt::free(p as ptr[u8])
+        return r
+    }
+    func #size(s: ptr[State]) { mut v: [3]i32; gw_win_size(&v as ptr[i32]); s.width = v[0]; s.height = v[1]; s.scale = v[2] as f32 / 1000.0 }
+    func sys_open(s: ptr[State], title: str, _w: i32, _h: i32) -> !!str {
+        grt::flush()
+        r := gw_win_open(title.ptr, title.len)
+        if r == 0 { return !!Error("a page has only one window") }
+        if r == 2 { gw_win_close(); return !!Error("this browser is too old for windows: it cannot wait inside of a program (JavaScript Promise Integration)") }
+        s.sys.open = true
+        #size(s)
+    }
+    func sys_waker(_s: ptr[State]) -> isize { return 1 }
+    func sys_wake(_h: isize) { gw_win_wake(1) }
+    func sys_pump(s: ptr[State], ms: i32) {
+        if !s.sys.open { return }
+        gw_win_wait(ms)
+        if gw_win_wake(0) != 0 { s.woken = true }
+        for {
+            mut v: [8]i32
+            if gw_win_event(&v as ptr[i32]) == 0 { return }
+            f := (&v as ptr[u8] + 16) as ptr[f32]
+            if v[0] >= 100 { touch_event(s, v[0] - 100, f[0], f[1]); continue }
+            mut e := plain_event(v[0] as Kind)
+            e.key = key_of_number(v[1])
+            e.shift = v[2] & 1 != 0
+            e.ctrl = v[2] & 2 != 0
+            e.alt = v[2] & 4 != 0
+            e.repeated = v[2] & 8 != 0
+            e.button = v[3]
+            e.x = f[0]
+            e.y = f[1]
+            e.wheel = f[2]
+            e.text = #text()
+            if e.kind == Kind::resized { #size(s) }
+            add_event(s, e)
+        }
+    }
+    func sys_show(s: ptr[State], c: &Canvas) { if s.sys.open && c.width > 0 && c.height > 0 { gw_win_show(c.data().ptr, c.width, c.height) } }
+    func sys_close(s: ptr[State]) { if s.sys.open { s.sys.open = false; gw_win_close() } }
+    func sys_title(_s: ptr[State], t: str) { gw_title(t.ptr, t.len) }
+    func sys_resize(_s: ptr[State], _w: i32, _h: i32) { }                    // the page decides
+    func sys_cursor(s: ptr[State], c: Cursor) { if s.sys.open { gw_win_cursor(c as i32) } }
+    func sys_typing(s: ptr[State], on: bool, x: f32, y: f32, _h: f32) { if s.sys.open { gw_win_typing(if on then 1 else 0, x, y) } }
+    func sys_icon(_s: ptr[State], c: &Canvas) { gw_win_icon(c.data().ptr, c.width, c.height) }
+    func sys_clip_get(_s: ptr[State]) -> str { gw_win_copied(); return #text() }
+    func sys_clip_set(_s: ptr[State], t: str) { gw_win_copy(t.ptr, t.len) }
+    func sys_dark() -> bool { return gw_dark() != 0 }
+    func sys_message(title: str, text: str) { gw_ask(title.ptr, title.len, text.ptr, text.len, 0) }
+    func sys_ask(title: str, text: str) -> Answer { return gw_ask(title.ptr, title.len, text.ptr, text.len, 1) as Answer }
+    // The user picks a file of the computer; the program finds it as /picked/<name>. A file to save becomes a download.
+    func sys_file(_title: str, name: str, kinds: str, save: bool) -> ?str {
+        if save { return "/downloads/$(if name.len > 0 then os::base_name(name) else "file.txt")" }
+        mut ends: str = ""
+        parts := kinds.split('|')
+        for i := 1 as usize; i < parts.len(); i += 2 {
+            for x in parts.at(i).split(';').as_slice() { if x == "*.*" || x == "*" { ends = ""; break }; ends = "$(ends)$(if ends.len > 0 then "," else "")$(x.replace("*", ""))" }
+            if ends.len == 0 { break }
+        }
+        gw_pick_file(ends.ptr, ends.len)
+        r := #text()
+        if r.len == 0 { return none }
+        return r
+    }
+    func sys_folder(_title: str) -> ?str { return none }
+}

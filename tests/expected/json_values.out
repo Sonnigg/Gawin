@@ -1,0 +1,64 @@
+{"name":"Ben \"x\"\n ü€😀\\","age":17,"tags":["a","b"],"mail":null,"pets":[{"name":"Rex","legs":4}],"score":1.5,"color":"green","extra":{"k":5}}
+{
+  "name": "Ben \"x\"\n ü€😀\\",
+  "age": 17,
+  "tags": [
+    "a",
+    "b"
+  ],
+  "mail": null,
+  "pets": [
+    {
+      "name": "Rex",
+      "legs": 4
+    }
+  ],
+  "score": 1.5,
+  "color": "green",
+  "extra": {
+    "k": 5
+  }
+}
+true 17 2 true 4 1.5 green true
+"Linus"
+-12 true true
+{"name":"Ada"}
+{"name":"Linus","n":-12}
+{"ok":true,"count":4,"pet":{"name":"Tom","legs":4},"list":[1.25,"two"]}
+left: 0
+0 -> 0
+-0 -> 0
+1e3 -> 1000
+0.1 -> 0.1
+-12.5e-3 -> -0.0125
+123456789012345678901234567890 -> 1.2345678901234568e29
+9223372036854775807 -> 9223372036854775807
+9223372036854775808 -> 9223372036854776000
+1.7976931348623157e308 -> 1.7976931348623157e308
+5e-324 -> 4.94065645841247e-324
+2.2250738585072014e-308 -> 2.2250738585072014e-308
+3.141592653589793 -> 3.141592653589793
+1e999 -> null
+01 -> line 1, column 1: a number does not begin with 0
+1. -> line 1, column 3: expected a digit after `.`
+- -> line 1, column 2: expected a digit
++1 -> line 1, column 1: expected a value
+tru -> line 1, column 1: expected a value
+[1,] -> line 1, column 4: there is a comma too much before `]`
+[1 2] -> line 1, column 4: expected `,` or `]`
+{"a" 1} -> line 1, column 6: expected `:` after "a"
+{"a":1,} -> line 1, column 8: there is a comma too much before `}`
+"abc -> line 1, column 5: the text ends inside of "..."
+"\q" -> line 1, column 3: unknown character after \
+"\u00e9\ud83d\ude00\ud83d" -> "é😀�"
+[1] x -> line 1, column 5: nothing may follow the value
+ -> line 1, column 1: the text ends too early
+"a
+b" -> line 1, column 3: a line cannot end inside of "...": write \n
+A 3 0
+line 2, column 10: age: expected a whole number, found a text
+line 1, column 9: age: the number 300 does not fit in u8
+line 1, column 35: pets.1.name: expected a text, found a number
+line 1, column 11: color: the text "blue" is no value of Color
+line 1, column 1: expected an object, found a list
+line 1, column 9: age: expected a whole number, found the number 1.5

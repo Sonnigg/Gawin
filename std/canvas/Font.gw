@@ -1,0 +1,561 @@
+module std::canvas, canvas
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Text from TrueType fonts (.ttf, .ttc), read and drawn in Gawin: the same on every system, smooth at every size.
+//
+//     mut font := canvas::Font::system() else { println(err); return }       // Segoe UI on Windows, else what is installed
+//     width := font.width(16.0, "How wide?")
+//     c.text(&font, 16.0, x, y, "Hello", canvas::BLACK)                      // x, y: the top left corner of the text
+//
+// Characters that a font does not have come from the other fonts of the system. Left to right only; no ligatures, no joined
+// scripts (Arabic, Devanagari), and no fonts with PostScript outlines (.otf).
+
+import core::vector
+import core::map
+import os
+//import "Canvas.gw"
+
+struct Face {
+    data: OwnSlice[u8]
+    base: usize                 // where the tables of this font are listed (.ttc files have several fonts)
+    loca: usize
+    glyf: usize
+    hmtx: usize
+    kern: usize                 // pairs of the old 'kern' table, 0: none
+    kern_n: usize
+    cmap: usize
+    cmap_format: u32
+    long_loca: bool
+    glyphs: u32
+    widths: u32
+    units: f32
+    ascent: f32
+    descent: f32
+    web: i32                    // a font of the browser: 1 the usual one, 2 bold, 3 for code; 0: a file
+}
+struct Drawn { x: i32  y: i32  w: i32  h: i32  cover: Vector[u8] }         // a glyph at one size, from the pen position on the base line
+
+pub struct Font {
+    faces: Vector[Face]         // [0] is the font itself, the others stand in for characters that it does not have
+    more: Vector[str]           // fonts that were not looked into yet
+    drawn: HashMap[u64, Drawn]
+    known: HashMap[u32, u64]    // character -> face and glyph
+    acc: Vector[f32]
+    wide: HashMap[u32, f32]     // widths, for the fonts of the browser
+}
+
+// ---------------------------------------------------------------- the character at s[i], and how many units it has
+pub struct At { pub: code: u32  len: usize }
+pub func char_at(s: str, i: usize) -> At {
+    u := s.units()
+    a := u[i] as u32
+    const if __MYOS == "Windows" || __MYOS == "Browser" {
+        if a >= 0xD800 && a < 0xDC00 && i + 1 < u.len {
+            b := u[i + 1] as u32
+            if b >= 0xDC00 && b < 0xE000 { return At { code: 0x10000 + ((a - 0xD800) << 10) + (b - 0xDC00), len: 2 } }
+        }
+        return At { code: a, len: 1 }
+    } else {
+        n: usize = if a < 0x80 then 1 else if a >= 0xF0 then 4 else if a >= 0xE0 then 3 else if a >= 0xC0 then 2 else 1
+        if n == 1 || i + n > u.len { return At { code: if a < 0x80 then a else 0xFFFD, len: 1 } }
+        mut c := a & (if n == 2 then 0x1F as u32 else if n == 3 then 0x0F as u32 else 0x07 as u32)
+        for k in 1..n { c = (c << 6) | (u[i + k] as u32 & 0x3F) }
+        return At { code: c, len: n }
+    }
+}
+// is s[i] the middle of a character?
+pub func in_char(s: str, i: usize) -> bool {
+    if i == 0 || i >= s.len { return false }
+    a := s.units()[i] as u32
+    const if __MYOS == "Windows" || __MYOS == "Browser" { return a >= 0xDC00 && a < 0xE000 }
+    else { return a & 0xC0 == 0x80 }
+}
+
+// ---------------------------------------------------------------- reading the file (big endian; outside of it is 0)
+for f: Face => {
+    func u8_at(p: usize) -> u32 { return if p < f.data.len() then f.data.as_slice()[p] as u32 else 0 }
+    func u16_at(p: usize) -> u32 { return (f.u8_at(p) << 8) | f.u8_at(p + 1) }
+    func i16_at(p: usize) -> i32 { v := f.u16_at(p) as i32; return if v >= 32768 then v - 65536 else v }
+    func u32_at(p: usize) -> u32 { return (f.u16_at(p) << 16) | f.u16_at(p + 2) }
+    func table(name: str[u8]) -> usize {
+        n := f.u16_at(f.base + 4) as usize
+        for i in 0..n {
+            at := f.base + 12 + i * 16
+            mut same := true
+            for k in 0..4 as usize { if f.u8_at(at + k) != name.units()[k] as u32 { same = false } }
+            if same { return f.u32_at(at + 8) as usize }
+        }
+        return 0
+    }
+
+    // the glyph of a character, 0: there is none
+    func glyph(c: u32) -> u32 {
+        if f.web > 0 { return if c < 32 then 0 else c }
+        if f.cmap_format == 12 {
+            n := f.u32_at(f.cmap + 12) as usize
+            mut lo: usize = 0
+            mut hi := n
+            for lo < hi {
+                mid := (lo + hi) / 2
+                at := f.cmap + 16 + mid * 12
+                if c < f.u32_at(at) { hi = mid } else if c > f.u32_at(at + 4) { lo = mid + 1 }
+                else { return f.u32_at(at + 8) +% (c - f.u32_at(at)) }
+            }
+            return 0
+        }
+        if c > 0xFFFF { return 0 }
+        segs := f.u16_at(f.cmap + 6) as usize / 2
+        mut lo: usize = 0
+        mut hi := segs
+        for lo < hi { mid := (lo + hi) / 2; if f.u16_at(f.cmap + 14 + mid * 2) < c { lo = mid + 1 } else { hi = mid } }
+        if lo >= segs { return 0 }
+        start := f.u16_at(f.cmap + 16 + segs * 2 + lo * 2)
+        if c < start { return 0 }
+        delta := f.u16_at(f.cmap + 16 + segs * 4 + lo * 2)
+        at := f.cmap + 16 + segs * 6 + lo * 2
+        off := f.u16_at(at) as usize
+        if off == 0 { return (c + delta) & 0xFFFF }
+        g := f.u16_at(at + off + (c - start) as usize * 2)
+        return if g == 0 then 0 else (g + delta) & 0xFFFF
+    }
+    func advance(g: u32) -> f32 {
+        if f.widths == 0 { return 0.0 }
+        i := if g < f.widths then g else f.widths - 1
+        return f.u16_at(f.hmtx + i as usize * 4) as f32 / f.units
+    }
+    func kerning(a: u32, b: u32) -> f32 {
+        if f.kern == 0 { return 0.0 }
+        key := (a << 16) | (b & 0xFFFF)
+        mut lo: usize = 0
+        mut hi := f.kern_n
+        for lo < hi {
+            mid := (lo + hi) / 2
+            k := f.u32_at(f.kern + mid * 6)
+            if k == key { return f.i16_at(f.kern + mid * 6 + 4) as f32 / f.units }
+            if k < key { lo = mid + 1 } else { hi = mid }
+        }
+        return 0.0
+    }
+
+    // the outline of a glyph into p: x' = x * a + y * c + dx, y' = x * b + y * d + dy (y goes up in the font)
+    func outline(g: u32, p: &Path, a: f32, b: f32, cc: f32, d: f32, dx: f32, dy: f32, depth: i32) {
+        if g >= f.glyphs || depth > 6 { return }
+        i := g as usize
+        from := if f.long_loca then f.u32_at(f.loca + i * 4) as usize else f.u16_at(f.loca + i * 2) as usize * 2
+        to := if f.long_loca then f.u32_at(f.loca + i * 4 + 4) as usize else f.u16_at(f.loca + i * 2 + 2) as usize * 2
+        if to <= from { return }                                   // nothing to see (a space)
+        start := f.glyf + from
+        n := f.i16_at(start)
+        if n < 0 { f.parts(start + 10, p, a, b, cc, d, dx, dy, depth); return }
+        ends := start + 10
+        points := if n == 0 then 0 as usize else f.u16_at(ends + (n as usize - 1) * 2) as usize + 1
+        mut at := ends + n as usize * 2
+        at += 2 + f.u16_at(at) as usize                            // the hints are skipped
+        mut flags: Vector[u8]
+        for flags.len() < points {
+            if at >= f.data.len() { return }                       // (a damaged file)
+            fl := f.u8_at(at) as u8
+            at += 1
+            flags.push_back(fl)
+            if fl & 8 != 0 { for k in 0..f.u8_at(at) { flags.push_back(fl) }; at += 1 }
+        }
+        mut xs: Vector[f32]
+        mut ys: Vector[f32]
+        for axis in 0..2 {
+            short: u8 = if axis == 0 then 2 else 4
+            same: u8 = if axis == 0 then 16 else 32
+            mut v: i32 = 0
+            for k in 0..points {
+                fl := flags.as_slice()[k]
+                if fl & short != 0 { v += if fl & same != 0 then f.u8_at(at) as i32 else -(f.u8_at(at) as i32); at += 1 }
+                else if fl & same == 0 { v += f.i16_at(at); at += 2 }
+                if axis == 0 { xs.push_back(v as f32) } else { ys.push_back(v as f32) }
+            }
+        }
+        mut first: usize = 0
+        for k in 0..n as usize {
+            last := f.u16_at(ends + k * 2) as usize
+            if last < first || last >= points { return }
+            f.contour(flags.as_slice(), xs.as_slice(), ys.as_slice(), first, last, p, a, b, cc, d, dx, dy)
+            first = last + 1
+        }
+    }
+    func contour(flags: []u8, xs: []f32, ys: []f32, first: usize, last: usize, p: &Path, a: f32, b: f32, cc: f32, d: f32, dx: f32, dy: f32) {
+        n := last - first + 1
+        if n < 2 { return }
+        // begin at a point on the outline (between two that are not, if there is none)
+        mut s: usize = 0
+        for s < n && flags[first + s] & 1 == 0 { s += 1 }
+        none_on := s == n
+        if none_on { s = 0 }
+        mut x0 := xs[first + s]
+        mut y0 := ys[first + s]
+        if none_on { x0 = (x0 + xs[last]) / 2.0; y0 = (y0 + ys[last]) / 2.0 }
+        p.move_to(x0 * a + y0 * cc + dx, x0 * b + y0 * d + dy)
+        mut pulled := false
+        mut cx: f32 = 0.0
+        mut cy: f32 = 0.0
+        begin: usize = if none_on then 0 else 1
+        for k in begin..n + 1 {
+            j := first + (s + k) % n
+            closing := k == n
+            x := if closing then x0 else xs[j]
+            y := if closing then y0 else ys[j]
+            on := closing || flags[j] & 1 != 0
+            if pulled {
+                ex := if on then x else (cx + x) / 2.0
+                ey := if on then y else (cy + y) / 2.0
+                p.curve_to(cx * a + cy * cc + dx, cx * b + cy * d + dy, ex * a + ey * cc + dx, ex * b + ey * d + dy)
+            } else if on { p.line_to(x * a + y * cc + dx, x * b + y * d + dy) }
+            pulled = !on
+            cx = x
+            cy = y
+        }
+    }
+    // a glyph that is made of others (an e and an accent)
+    func parts(from: usize, p: &Path, a: f32, b: f32, cc: f32, d: f32, dx: f32, dy: f32, depth: i32) {
+        mut at := from
+        for {
+            fl := f.u16_at(at)
+            g := f.u16_at(at + 2)
+            at += 4
+            mut ox: f32 = 0.0
+            mut oy: f32 = 0.0
+            if fl & 1 != 0 { ox = f.i16_at(at) as f32; oy = f.i16_at(at + 2) as f32; at += 4 }
+            else {
+                x := f.u8_at(at) as i32
+                y := f.u8_at(at + 1) as i32
+                ox = (if x > 127 then x - 256 else x) as f32
+                oy = (if y > 127 then y - 256 else y) as f32
+                at += 2
+            }
+            if fl & 2 == 0 { ox = 0.0; oy = 0.0 }                  // (joined at points: rare)
+            mut m: [4]f32
+            m[0] = 1.0
+            m[3] = 1.0
+            if fl & 8 != 0 { m[0] = f.i16_at(at) as f32 / 16384.0; m[3] = m[0]; at += 2 }
+            else if fl & 0x40 != 0 { m[0] = f.i16_at(at) as f32 / 16384.0; m[3] = f.i16_at(at + 2) as f32 / 16384.0; at += 4 }
+            else if fl & 0x80 != 0 { for k in 0..4 as usize { m[k] = f.i16_at(at + k * 2) as f32 / 16384.0 }; at += 8 }
+            f.outline(g, p, m[0] * a + m[1] * cc, m[0] * b + m[1] * d, m[2] * a + m[3] * cc, m[2] * b + m[3] * d,
+                      ox * a + oy * cc + dx, ox * b + oy * d + dy, depth + 1)
+            if fl & 0x20 == 0 || at >= f.data.len() { return }
+        }
+    }
+}
+
+func #load_face(path: str) -> Face, !!str {
+    raw := os::read_file(path) else { return !!Error("$(path): $(err)") }
+    mut f := Face { data: raw.to_own(), .. }
+    grt::free(raw.ptr)
+    if f.u32_at(0) == 0x74746366 { f.base = f.u32_at(12) as usize }          // 'ttcf': the first font of a collection
+    f.loca = f.table("loca")
+    f.glyf = f.table("glyf")
+    f.hmtx = f.table("hmtx")
+    head := f.table("head")
+    hhea := f.table("hhea")
+    maxp := f.table("maxp")
+    cmap := f.table("cmap")
+    if head == 0 || hhea == 0 || maxp == 0 || cmap == 0 || f.hmtx == 0 { return !!Error("$(path) is not a font") }
+    if f.loca == 0 || f.glyf == 0 { return !!Error("$(path) has no TrueType outlines (fonts with PostScript outlines are not supported)") }
+    f.units = f.u16_at(head + 18) as f32
+    if f.units == 0.0 { return !!Error("$(path) is damaged") }
+    f.long_loca = f.u16_at(head + 50) != 0
+    f.glyphs = f.u16_at(maxp + 4)
+    f.widths = f.u16_at(hhea + 34)
+    f.ascent = f.i16_at(hhea + 4) as f32 / f.units
+    f.descent = -(f.i16_at(hhea + 6) as f32) / f.units
+    // the map from characters to glyphs: all of Unicode (format 12) before the first 65536 characters (format 4)
+    mut best := 0
+    for i in 0..f.u16_at(cmap + 2) as usize {
+        at := cmap + 4 + i * 8
+        platform := f.u16_at(at)
+        if platform != 0 && platform != 3 { continue }
+        sub := cmap + f.u32_at(at + 4) as usize
+        format := f.u16_at(sub)
+        score := if format == 12 then 2 else if format == 4 then 1 else 0
+        if score > best { best = score; f.cmap = sub; f.cmap_format = format }
+    }
+    if best == 0 { return !!Error("$(path) has no map from characters to glyphs that can be read") }
+    k := f.table("kern")
+    if k != 0 && f.u16_at(k) == 0 && f.u16_at(k + 2) > 0 && f.u16_at(k + 8) == 1 { f.kern_n = f.u16_at(k + 10) as usize; f.kern = k + 18 }
+    return f
+}
+
+// ---------------------------------------------------------------- where the fonts of the system are
+func #font_dir() -> str {
+    const if __MYOS == "Windows" { return "$(os::getenv("WINDIR") else "C:\\Windows")\\Fonts\\" }
+    const if __MYOS == "MacOS" { return "/System/Library/Fonts/" }
+    return "/usr/share/fonts/"
+}
+// every .ttf below a folder
+func #walk(dir: str, out: &Vector[str], depth: i32) {
+    if depth > 5 || out.len() > 2000 { return }
+    list := os::list_dir(dir) else { return }
+    for e in list.as_slice() {
+        p := os::path_join(dir, e.name)
+        if e.is_dir { #walk(p, out, depth + 1) } else if e.name.ends_with(".ttf") || e.name.ends_with(".ttc") { out.push_back(p) }
+    }
+}
+// ---- the browser draws its own fonts: a page cannot read their files
+const if __MYOS == "Browser" {
+    extern "gawin" func gw_has_fonts() -> i32
+    extern "gawin" func gw_font_measure(font: i32, what: u32) -> f32
+    extern "gawin" func gw_glyph(font: i32, code: u32, size: f32, dx: f32, out: ptr[i32]) -> void
+    extern "gawin" func gw_glyph_take(p: ptr[u8]) -> void
+    func #web_font(which: i32) -> Font, !!str {
+        if gw_has_fonts() == 0 { return !!Error("there are no fonts here (this is no page)") }
+        mut f := Font { .. }
+        f.faces.push_back(Face { web: which, ascent: gw_font_measure(which - 1, 0), descent: gw_font_measure(which - 1, 1), units: 1.0, .. })
+        return f
+    }
+    func #web_glyph(web: i32, code: u32, size: f32, quarter: u32) -> Drawn {
+        mut box: [4]i32
+        gw_glyph(web - 1, code, size, quarter as f32 / 4.0, unsafe { &box as ptr[i32] })
+        mut d := Drawn { x: box[0], y: box[1], w: box[2], h: box[3], .. }
+        for i in 0..d.w * d.h { d.cover.push_back(0) }
+        if d.w > 0 { gw_glyph_take(d.cover.as_slice().ptr) }
+        return d
+    }
+}
+func #first_of(names: []str) -> Font, !!str {
+    dir := #font_dir()
+    mut f := Font { .. }
+    const if __MYOS == "Windows" || __MYOS == "MacOS" { for n in names { if os::is_file("$(dir)$(n)") { f.more.push_back("$(dir)$(n)") } } }
+    if f.more.len() == 0 {
+        mut all: Vector[str]
+        #walk(dir, &all, 0)
+        const if __MYOS != "Windows" && __MYOS != "MacOS" {
+            #walk("/usr/local/share/fonts", &all, 0)
+            home := os::getenv("HOME") else ""
+            if home.len > 0 { #walk("$(home)/.local/share/fonts", &all, 0); #walk("$(home)/.fonts", &all, 0) }
+            #walk("/system/fonts", &all, 0)                             // Android
+        }
+        for n in names { for p in all.as_slice() { if p.ends_with("/$(n)") { f.more.push_back(p) } } }
+        // for what these do not have: first the fonts with many scripts, then some others (every one of them is read to see what it has)
+        for round in 0..2 {
+            for p in all.as_slice() {
+                if f.more.len() >= 40 { break }
+                if p.contains("Bold") || p.contains("Italic") || p.contains("Oblique") { continue }
+                wide := p.contains("CJK") || p.contains("Fallback") || p.contains("Symbol") || p.contains("Unicode") || p.contains("wqy") || p.contains("DejaVuSans.")
+                if wide == (round == 0) { f.more.push_back(p) }
+            }
+        }
+    }
+    for f.faces.len() == 0 {
+        if f.more.len() == 0 { return !!Error("no font was found in $(dir)") }
+        f.look_into_more()
+    }
+    return f
+}
+
+for static Font => {
+    // the font of the system's own windows
+    pub func system() -> Font, !!str {
+        const if __MYOS == "Browser" { return #web_font(1) else { return !!Error(err) } }
+        const if __MYOS == "Windows" { return #first_of(["segoeui.ttf", "arial.ttf", "tahoma.ttf", "seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "malgun.ttf", "YuGothM.ttc", "msgothic.ttc"]) }
+        const if __MYOS == "MacOS" { return #first_of(["SFNS.ttf", "Helvetica.ttc", "Geneva.ttf", "Apple Symbols.ttf", "Supplemental/Arial Unicode.ttf"]) }
+        return #first_of(["Inter-Regular.ttf", "Ubuntu-R.ttf", "NotoSans-Regular.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Roboto-Regular.ttf"])
+    }
+    pub func system_bold() -> Font, !!str {
+        const if __MYOS == "Browser" { return #web_font(2) else { return !!Error(err) } }
+        const if __MYOS == "Windows" { return #first_of(["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf", "seguisym.ttf", "seguiemj.ttf", "msyhbd.ttc", "malgunbd.ttf"]) }
+        const if __MYOS == "MacOS" { return #first_of(["Supplemental/Arial Bold.ttf", "Helvetica.ttc", "Geneva.ttf", "Supplemental/Arial Unicode.ttf"]) }
+        return #first_of(["Inter-Bold.ttf", "Ubuntu-B.ttf", "NotoSans-Bold.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Roboto-Bold.ttf"])
+    }
+    // every character equally wide, for code
+    pub func mono() -> Font, !!str {
+        const if __MYOS == "Browser" { return #web_font(3) else { return !!Error(err) } }
+        const if __MYOS == "Windows" { return #first_of(["consola.ttf", "cour.ttf", "lucon.ttf", "seguisym.ttf", "seguiemj.ttf", "msgothic.ttc"]) }
+        const if __MYOS == "MacOS" { return #first_of(["SFNSMono.ttf", "Menlo.ttc", "Monaco.ttf", "Supplemental/Arial Unicode.ttf"]) }
+        return #first_of(["JetBrainsMono-Regular.ttf", "UbuntuMono-R.ttf", "NotoSansMono-Regular.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "DroidSansMono.ttf"])
+    }
+    // a font file of your own
+    pub func load(path: str) -> Font, !!str {
+        mut f := Font { .. }
+        f.faces.push_back(#load_face(path) else { return !!Error(err) })
+        return f
+    }
+}
+
+for *mut f: Font => {
+    // another file for the characters that are missing
+    pub func add_fallback(path: str) -> !!str {
+        f.faces.push_back(#load_face(path) else { return !!Error(err) })
+        f.known.clear()
+    }
+    func look_into_more() {
+        path := f.more.at(0)
+        mut rest: Vector[str]
+        for i in 1..f.more.len() { rest.push_back(f.more.at(i)) }
+        f.more = rest
+        face := #load_face(path) else { return }
+        f.faces.push_back(face)
+    }
+    // face << 32 | glyph
+    func find(c: u32) -> u64 {
+        k := f.known.get(c)
+        if k { return *k }
+        mut got: u64 = 0
+        mut i: usize = 0
+        for {
+            if i >= f.faces.len() {
+                if f.more.len() == 0 { break }
+                f.look_into_more()
+                continue
+            }
+            g := f.faces.as_slice()[i].glyph(c)
+            if g != 0 { got = (i as u64 << 32) | g as u64; break }
+            i += 1
+            if c < 32 { break }
+        }
+        f.known.insert(c, got)
+        return got
+    }
+    func prepare(id: u64, size: f32, quarter: u32) -> u64 {
+        key := (id >> 32) << 56 | (id & 0xFFFFFF) << 32 | ((size * 16.0) as u64 & 0xFFFFFF) << 8 | quarter as u64
+        if f.drawn.contains(key) { return key }
+        const if __MYOS == "Browser" { if f.faces.as_slice()[(id >> 32) as usize].web > 0 { f.drawn.insert(key, #web_glyph(f.faces.as_slice()[(id >> 32) as usize].web, (id & 0xFFFFFFFF) as u32, size, quarter)); return key } }
+        mut p := Path::new()
+        face := &f.faces.as_slice()[(id >> 32) as usize]
+        k := size / face.units
+        face.outline((id & 0xFFFFFFFF) as u32, &p, k, 0.0, 0.0, -k, quarter as f32 / 4.0, 0.0, 0)
+        p.close()
+        mut d := Drawn { x: 0, y: 0, w: 0, h: 0, .. }
+        if p.lines.len() > 0 {
+            d.x = floor_i(p.min_x)
+            d.y = floor_i(p.min_y)
+            d.w = ceil_i(p.max_x) - d.x
+            d.h = ceil_i(p.max_y) - d.y
+        }
+        if d.w > 0 && d.h > 0 && d.w < 4096 && d.h < 4096 {
+            cover_lines(p.lines.as_slice(), d.x as f32, d.y as f32, d.w, d.h, &f.acc)
+            acc := f.acc.as_slice()
+            for y in 0..d.h as usize {
+                mut sum: f32 = 0.0
+                for x in 0..d.w as usize {
+                    sum += acc[y * (d.w as usize + 2) + x]
+                    a := if sum < 0.0 then -sum else sum
+                    d.cover.push_back(if a >= 1.0 then 255 else (a * 255.0 + 0.5) as u8)
+                }
+            }
+        } else { d.w = 0; d.h = 0 }
+        if f.drawn.len() > 6000 { f.drawn.clear() }                    // (many sizes: begin again)
+        f.drawn.insert(key, d)
+        return key
+    }
+
+    // how wide a text is, in pixels
+    pub func width(size: f32, s: str) -> f32 { return f.width_of(size, s, 0, s.len) }
+    // ... of the part s[from..to]
+    pub func width_of(size: f32, s: str, from: usize, to: usize) -> f32 {
+        mut x: f32 = 0.0
+        mut i := from
+        mut before: u64 = 0
+        for i < to {
+            at := char_at(s, i)
+            i += at.len
+            if at.code == 9 { x = f.next_tab(size, x); before = 0; continue }
+            id := f.find(at.code)
+            x += f.step(size, before, id)
+            before = id
+        }
+        return x
+    }
+    // the place in s (a number of units) that is nearest to x pixels from its beginning
+    pub func index_at(size: f32, s: str, x: f32) -> usize {
+        mut pen: f32 = 0.0
+        mut i: usize = 0
+        mut before: u64 = 0
+        for i < s.len {
+            at := char_at(s, i)
+            mut next := pen
+            if at.code == 9 { next = f.next_tab(size, pen); before = 0 }
+            else { id := f.find(at.code); next = pen + f.step(size, before, id); before = id }
+            if x < (pen + next) / 2.0 { return i }
+            pen = next
+            i += at.len
+        }
+        return s.len
+    }
+    func step(size: f32, before: u64, id: u64) -> f32 {
+        face := &f.faces.as_slice()[(id >> 32) as usize]
+        const if __MYOS == "Browser" {
+            if face.web > 0 {
+                c := (id & 0xFFFFFFFF) as u32
+                k := f.wide.get(c)
+                if k { return *k * size }
+                n := if c < 32 then 0.0 as f32 else gw_font_measure(face.web - 1, c)
+                f.wide.insert(c, n)
+                return n * size
+            }
+        }
+        mut w := face.advance((id & 0xFFFFFFFF) as u32)
+        if face.kern != 0 && before != 0 && before >> 32 == id >> 32 { w += face.kerning((before & 0xFFFF) as u32, (id & 0xFFFF) as u32) }
+        return w * size
+    }
+    func next_tab(size: f32, x: f32) -> f32 {
+        wide := f.step(size, 0, f.find(32)) * 4.0
+        if wide <= 0.0 { return x }
+        return (floor_i(x / wide + 0.01) + 1) as f32 * wide
+    }
+}
+for f: Font => {
+    // from the top of a line to the line on which the letters stand
+    pub func ascent(size: f32) -> f32 { return f.faces.as_slice()[0].ascent * size }
+    // from one line to the next
+    pub func line_height(size: f32) -> f32 { face := &f.faces.as_slice()[0]; return (face.ascent + face.descent) * size }
+}
+
+for *mut c: Canvas => {
+    // writes s with its top left corner at x, y; gives where the text ends (x and its width)
+    pub func text(f: &Font, size: f32, x: f32, y: f32, s: str, color: u32) -> f32 {
+        base := floor_i(y + f.ascent(size) + 0.5)
+        mut pen := x
+        mut i: usize = 0
+        mut before: u64 = 0
+        // light text on dark looks thinner than dark on light: its edges get a bit more
+        lum := ((color >> 16) & 255) * 3 + ((color >> 8) & 255) * 6 + (color & 255)
+        light := lum > 1400
+        for i < s.len {
+            at := char_at(s, i)
+            i += at.len
+            if at.code == 9 { pen = x + f.next_tab(size, pen - x); before = 0; continue }
+            id := f.find(at.code)
+            // (the space between this letter and the one before)
+            w := f.step(size, before, id)
+            own := f.step(size, 0, id)
+            left := pen + (w - own)
+            pen += w
+            before = id
+            if left > c.x1 as f32 { if i < s.len { pen += f.width_of(size, s, i, s.len) }; break }
+            if pen < c.x0 as f32 - size { continue }
+            xi := floor_i(left)
+            quarter := min_i(3, floor_i((left - xi as f32) * 4.0)) as u32
+            key := f.prepare(id, size, quarter)
+            d := f.drawn.get(key) else { continue }
+            c.stamp(d, xi, base, color, light)
+        }
+        return pen
+    }
+    func stamp(d: &Drawn, x: i32, y: i32, color: u32, light: bool) {
+        from_x := max_i(c.x0, x + d.x)
+        to_x := min_i(c.x1, x + d.x + d.w)
+        from_y := max_i(c.y0, y + d.y)
+        to_y := min_i(c.y1, y + d.y + d.h)
+        if from_x >= to_x || from_y >= to_y { return }
+        p := c.pixels.as_slice().ptr
+        src := d.cover.as_slice().ptr
+        unsafe {
+            for yy := from_y; yy < to_y; yy += 1 {
+                row := yy as usize * c.width as usize
+                srow := (yy - y - d.y) as usize * d.w as usize
+                for xx := from_x; xx < to_x; xx += 1 {
+                    mut k := src[srow + (xx - x - d.x) as usize] as u32
+                    if k == 0 { continue }
+                    if light { k = k + (k * (255 - k)) / 640 }
+                    at := row + xx as usize
+                    p[at] = over(p[at], color, k)
+                }
+            }
+        }
+    }
+}

@@ -149,6 +149,7 @@ pub func unix_time_ns() -> u64 {
 }
 
 pub func sleep_ms(ms: u64) {
+    flush()                                    // what was printed can be seen while the program sleeps
     mut left: u64 := ms
     for left > 0 {
         step := if left > 1000000 then 1000000 else left

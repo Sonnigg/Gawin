@@ -1,0 +1,110 @@
+module std::net, net
+//@CHECKED
+// Sockets of Windows (Winsock).
+import "WindowsSockets.gw"
+
+mut #ready: bool
+
+func #why() -> str {
+    e := sockets::WSAGetLastError()
+    return match e {
+        10060, 10035 then "it took too long"
+        10013 then "permission denied"
+        10053, 10054, 10058 then "the other side has closed the connection"
+        10048 then "the port is in use"
+        10049 then "this address does not belong to this computer"
+        10051 then "the network cannot be reached"
+        10061 then "nobody listens there"
+        10065 then "the computer cannot be reached"
+        default then "network error $(e)"
+    }
+}
+func #place(a: &Addr, port: u16, out: &[28]u8) -> i32 {
+    *mut out[0] = if a.v6 then 23 else 2
+    *mut out[2] = (port >> 8) as u8
+    *mut out[3] = (port & 255) as u8
+    if a.v6 { for i in 0..16 as usize { *mut out[8 + i] = a.bytes[i] }; return 28 }
+    for i in 0..4 as usize { *mut out[4 + i] = a.bytes[i] }
+    return 16
+}
+unsafe {
+    func #start() { if !#ready { mut d: [512]u8; sockets::WSAStartup(0x0202, &d as ptr[u8]); #ready = true } }
+    func #option(s: usize, level: i32, name: i32, value: i32) { mut v := value; sockets::setsockopt(s, level, name, &v as ptr[u8], 4) }
+    func #limit(s: usize, ms: i32) { if ms > 0 { #option(s, 0xFFFF, 0x1005, ms); #option(s, 0xFFFF, 0x1006, ms) } }
+    func #open(family: i32) -> usize, !!str {
+        #start()
+        s := sockets::socket(family, 1, 0)
+        if s == #all_ones() { return !!Error(#why()) }
+        return s
+    }
+    func #all_ones() -> usize { return 0 as usize -% 1 }
+    func sys_connect(a: &Addr, port: u16, ms: i32) -> isize, !!str {
+        s := #open(if a.v6 then 23 else 2) else { return !!Error(err) }
+        #limit(s, ms)
+        #option(s, 6, 1, 1)
+        mut to: [28]u8
+        n := #place(a, port, &to)
+        if sockets::connect(s, &to as ptr[u8], n) != 0 { w := #why(); sockets::closesocket(s); return !!Error(w) }
+        return s as isize
+    }
+    func sys_listen(port: &u16, everyone: bool) -> isize, !!str {
+        s := #open(2) else { return !!Error(err) }
+        mut a := Addr { v6: false, .. }
+        if !everyone { a.bytes[0] = 127; a.bytes[3] = 1 }
+        mut to: [28]u8
+        n := #place(&a, *port, &to)
+        if sockets::bind(s, &to as ptr[u8], n) != 0 || sockets::listen(s, 128) != 0 { w := #why(); sockets::closesocket(s); return !!Error(w) }
+        mut len: i32 = 28
+        sockets::getsockname(s, &to as ptr[u8], &len as ptr[i32])
+        *mut port = (to[2] as u16 << 8) | to[3] as u16
+        return s as isize
+    }
+    func sys_accept(l: isize, who: &Addr, ms: i32) -> isize, !!str {
+        mut from: [28]u8
+        mut len: i32 = 28
+        s := sockets::accept(l as usize, &from as ptr[u8], &len as ptr[i32])
+        if s == #all_ones() { return !!Error(#why()) }
+        #limit(s, ms)
+        for i in 0..4 as usize { *mut who.bytes[i] = from[4 + i] }
+        return s as isize
+    }
+    func #part(n: usize) -> i32 { return if n > 0x40000000 then 0x40000000 else n as i32 }
+    func sys_read(fd: isize, buf: []u8) -> usize, !!str {
+        r := sockets::recv(fd as usize, buf.ptr, #part(buf.len), 0)
+        if r < 0 { return !!Error(#why()) }
+        return r as usize
+    }
+    func sys_write(fd: isize, buf: []u8) -> usize, !!str {
+        r := sockets::send(fd as usize, buf.ptr, #part(buf.len), 0)
+        if r < 0 { return !!Error(#why()) }
+        return r as usize
+    }
+    func sys_close(fd: isize) { sockets::closesocket(fd as usize) }
+    func sys_resolve(host: str) -> Vector[Addr], !!str {
+        #start()
+        mut v: Vector[Addr]
+        mut name: [256]u16
+        for i in 0..host.len { name[i] = host.units()[i] }
+        mut hints: [48]u8
+        hints[8] = 1
+        mut list: ptr[u8] = 0 as ptr[u8]
+        r := sockets::GetAddrInfoW(&name as ptr[u16], 0 as ptr[u16], &hints as ptr[u8], &list as ptr[ptr[u8]])
+        if r == 11001 || r == 11004 { return !!Error("there is no computer of this name") }
+        if r != 0 { return !!Error("the name cannot be looked up ($(r))") }
+        // ADDRINFOW { flags, family, kind, protocol: i32, addrlen: usize, name, addr, next: ptr }
+        word := sizeof(usize)
+        mut p := list
+        for p as usize != 0 {
+            family := *((p + 4) as ptr[i32])
+            addr := *((p + 16 + word * 2) as ptr[ptr[u8]])
+            if addr as usize != 0 && (family == 2 || family == 23) {
+                mut a := Addr { v6: family == 23, .. }
+                if a.v6 { for i in 0..16 as usize { a.bytes[i] = addr[8 + i] } } else { for i in 0..4 as usize { a.bytes[i] = addr[4 + i] } }
+                v.push_back(a)
+            }
+            p = *((p + 16 + word * 3) as ptr[ptr[u8]])
+        }
+        sockets::FreeAddrInfoW(list)
+        return v
+    }
+}

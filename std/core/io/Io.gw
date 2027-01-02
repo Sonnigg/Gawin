@@ -18,8 +18,8 @@ module std::core::io, core::io, io
 // it an interpolated string in pieces: println("x = $(x)") receives "x = " and x and writes them directly, so printing
 // never builds (or leaks) a temporary string.
 //
-// Standard output is buffered (flushed when the program ends, before reading input and before anything goes to
-// standard error); standard error is not.
+// Standard output is buffered (flushed when the program ends, before reading input, before anything goes to
+// standard error, and before os::sleep_ms() and a server's accept() wait); standard error is not.
 
 // ------------------------------------------------------------------ writing
 

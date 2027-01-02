@@ -153,6 +153,7 @@ struct Decl {
     module_name: Text
     file: str
     id: usize                   // in the Ast
+    is_pub: bool
 }
 struct DeclTable {
     other_names: OtherNames     // of modules
@@ -186,8 +187,8 @@ func decl_key(name: Text, module_name: Text, file: str) -> Text {
 }
 for *mut t: DeclTable => {
     // a second declaration with the same module, name (and file for #) replaces the first
-    func add(name: Text, module_name: Text, file: str, id: usize) {
-        d := Decl { key: decl_key(name, module_name, file), name: name, module_name: module_name, file: file, id: id }
+    func add(name: Text, module_name: Text, file: str, id: usize, is_pub: bool) {
+        d := Decl { key: decl_key(name, module_name, file), name: name, module_name: module_name, file: file, id: id, is_pub: is_pub }
         same := t.by_name.get(name)
         if same { for i in same { if t.all.as_slice()[i].key == d.key { t.all.as_slice()[i] = d; return } } }
         t.all.push_back(d)
@@ -222,8 +223,27 @@ for t: DeclTable => {
         if private { for i in left { if ds[i].file == file { return ds[i].id } } }
         if !private { for i in left { if ds[i].module_name == module_name { return ds[i].id } } }
         for i in left { if ds[i].module_name == "grt" { return ds[i].id } }
+        // what another module keeps to itself is not meant, if there is one that may be used
+        if !private && left.len() > 1 {
+            mut open: Vector[usize]
+            for i in left { if ds[i].is_pub { open.push_back(i) } }
+            if open.len() == 1 { return ds[open.as_slice()[0]].id }
+            if open.len() > 1 { left = open }
+        }
         for i in left { d := &ds[i]; clash.push_back(d.qualified()) }
         return ds[left.as_slice()[0]].id
+    }
+    // how well a plain name fits: 3 the module itself declares it, 2 another one that lets others use it, 1 a private one of another module, 0 none
+    func fit(name: Text, module_name: Text, file: str) -> i32 {
+        same := t.by_name.get(name) else { return 0 }
+        ds := t.all.as_slice()
+        mut best: i32 = 0
+        for i in same {
+            d := &ds[i]
+            k: i32 = if d.module_name == module_name && (!name.starts_with("#") || d.file == file) then 3 else if d.is_pub || d.module_name == "grt" then 2 else 1
+            if k > best { best = k }
+        }
+        return best
     }
     func has(path: Text, module_name: Text, file: str) -> bool { mut clash: Vector[Text]; return t.resolve(path, module_name, file, &clash) != 0 }
     // the name to show and mangle: the plain name, or module::name when another module declares the same name
@@ -261,6 +281,7 @@ struct Compiler {
     // files and modules
     units: Vector[Unit]
     loaded: core::map::HashSet[Text]
+    checked_std: core::map::HashSet[str]
     file_modules: Names         // canonical path -> the modules it declares
     module_imports: Names       // module ("" = main) -> the modules it may name
     user_modules: core::map::HashSet[Text]

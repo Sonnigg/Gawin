@@ -1,0 +1,179 @@
+module std::net, net
+//@CHECKED
+// Sockets of Linux and Android, straight from the kernel. The names of computers: /etc/hosts, then the servers of /etc/resolv.conf.
+
+const if __ARCH == "x86_64" { const #READ: usize = 0  const #CLOSE: usize = 3  const #SOCKET: usize = 41  const #CONNECT: usize = 42  const #SENDTO: usize = 44  const #BIND: usize = 49  const #LISTEN: usize = 50  const #SETOPT: usize = 54  const #ACCEPT: usize = 288  const #NAME: usize = 51 }
+const if __ARCH == "x86" { const #READ: usize = 3  const #CLOSE: usize = 6  const #SOCKET: usize = 359  const #CONNECT: usize = 362  const #SENDTO: usize = 369  const #BIND: usize = 361  const #LISTEN: usize = 363  const #SETOPT: usize = 366  const #ACCEPT: usize = 364  const #NAME: usize = 367 }
+const if __ARCH == "aarch64" { const #READ: usize = 63  const #CLOSE: usize = 57  const #SOCKET: usize = 198  const #CONNECT: usize = 203  const #SENDTO: usize = 206  const #BIND: usize = 200  const #LISTEN: usize = 201  const #SETOPT: usize = 208  const #ACCEPT: usize = 242  const #NAME: usize = 204 }
+const if __ARCH == "arm" { const #READ: usize = 3  const #CLOSE: usize = 6  const #SOCKET: usize = 281  const #CONNECT: usize = 283  const #SENDTO: usize = 290  const #BIND: usize = 282  const #LISTEN: usize = 284  const #SETOPT: usize = 294  const #ACCEPT: usize = 366  const #NAME: usize = 286 }
+func #sys(nr: usize, a: usize, b: usize = 0, c: usize = 0, d: usize = 0, e: usize = 0, f: usize = 0) -> isize { return grt::__gw_sys6(nr, a, b, c, d, e, f) as isize }
+
+func #why(r: isize) -> str {
+    return match -r {
+        11, 115 then "it took too long"
+        13 then "permission denied"
+        32, 104 then "the other side has closed the connection"
+        98 then "the port is in use"
+        99 then "this address does not belong to this computer"
+        101 then "the network cannot be reached"
+        110 then "it took too long"
+        111 then "nobody listens there"
+        113 then "the computer cannot be reached"
+        default then "network error $(-r)"
+    }
+}
+func #place(a: &Addr, port: u16, out: &[28]u8) -> usize {
+    *mut out[0] = if a.v6 then 10 else 2
+    *mut out[2] = (port >> 8) as u8
+    *mut out[3] = (port & 255) as u8
+    if a.v6 { for i in 0..16 as usize { *mut out[8 + i] = a.bytes[i] }; return 28 }
+    for i in 0..4 as usize { *mut out[4 + i] = a.bytes[i] }
+    return 16
+}
+func #limit(fd: isize, ms: i32) {
+    if ms <= 0 { return }
+    mut t: [2]isize
+    t[0] = (ms / 1000) as isize
+    t[1] = (ms % 1000) as isize * 1000
+    #sys(#SETOPT, fd as usize, 1, 20, &t as usize, sizeof(isize) * 2)
+    #sys(#SETOPT, fd as usize, 1, 21, &t as usize, sizeof(isize) * 2)
+}
+func sys_connect(a: &Addr, port: u16, ms: i32) -> isize, !!str {
+    fd := #sys(#SOCKET, if a.v6 then 10 else 2, 0x80001)
+    if fd < 0 { return !!Error(#why(fd)) }
+    #limit(fd, ms)
+    mut one: i32 = 1
+    #sys(#SETOPT, fd as usize, 6, 1, &one as usize, 4)                      // small pieces are sent at once
+    mut to: [28]u8
+    n := #place(a, port, &to)
+    r := #sys(#CONNECT, fd as usize, &to as usize, n)
+    if r < 0 { sys_close(fd); return !!Error(#why(r)) }
+    return fd
+}
+func sys_listen(port: &u16, everyone: bool) -> isize, !!str {
+    fd := #sys(#SOCKET, 2, 0x80001)
+    if fd < 0 { return !!Error(#why(fd)) }
+    mut one: i32 = 1
+    #sys(#SETOPT, fd as usize, 1, 2, &one as usize, 4)
+    mut a := Addr { v6: false, .. }
+    if !everyone { a.bytes[0] = 127; a.bytes[3] = 1 }
+    mut to: [28]u8
+    n := #place(&a, *port, &to)
+    mut r := #sys(#BIND, fd as usize, &to as usize, n)
+    if r >= 0 { r = #sys(#LISTEN, fd as usize, 128) }
+    if r < 0 { sys_close(fd); return !!Error(#why(r)) }
+    mut len: u32 = 28
+    #sys(#NAME, fd as usize, &to as usize, &len as usize)
+    *mut port = (to[2] as u16 << 8) | to[3] as u16
+    return fd
+}
+func sys_accept(l: isize, who: &Addr, ms: i32) -> isize, !!str {
+    mut from: [28]u8
+    mut len: u32 = 28
+    mut fd: isize = -4
+    for fd == -4 { fd = #sys(#ACCEPT, l as usize, &from as usize, &len as usize, 0x80000) }
+    if fd < 0 { return !!Error(#why(fd)) }
+    #limit(fd, ms)
+    for i in 0..4 as usize { *mut who.bytes[i] = from[4 + i] }
+    return fd
+}
+func sys_read(fd: isize, buf: []u8) -> usize, !!str {
+    for {
+        r := #sys(#READ, fd as usize, buf.ptr as usize, buf.len)
+        if r == -4 { continue }
+        if r < 0 { return !!Error(#why(r)) }
+        return r as usize
+    }
+}
+func sys_write(fd: isize, buf: []u8) -> usize, !!str {
+    for {
+        r := #sys(#SENDTO, fd as usize, buf.ptr as usize, buf.len, 0x4000)   // MSG_NOSIGNAL
+        if r == -4 { continue }
+        if r < 0 { return !!Error(#why(r)) }
+        return r as usize
+    }
+}
+func sys_close(fd: isize) { #sys(#CLOSE, fd as usize) }
+
+// ---------------------------------------------------------------- names
+func sys_resolve(host: str) -> Vector[Addr], !!str {
+    mut v: Vector[Addr]
+    hosts := os::read_text("/etc/hosts") else ""
+    for line in hosts.split('\n').as_slice() {
+        l := (if line.find("#") != none then line.substr(0, (line.find("#") else 0) as isize) else line).replace("\t", " ").trim()
+        parts := l.split(' ')
+        for i in 1..parts.len() { if parts.at(i).to_lower() == host.to_lower() { a := parse_ip4(parts.at(0)) else { continue }; v.push_back(a); return v } }
+    }
+    mut servers: Vector[Addr]
+    // Android has no resolv.conf: its app gets the servers from GawinActivity
+    given := os::getenv("GAWIN_DNS") else ""
+    for s in given.split(',').as_slice() { a := parse_ip4(s.trim()) else { continue }; servers.push_back(a) }
+    conf := os::read_text("/etc/resolv.conf") else ""
+    for line in conf.split('\n').as_slice() {
+        l := line.replace("\t", " ").trim()
+        if !l.starts_with("nameserver ") { continue }
+        a := parse_ip4(l.substr(11, l.len as isize).trim()) else { continue }
+        servers.push_back(a)
+    }
+    if servers.len() == 0 { servers.push_back(parse_ip4("1.1.1.1") else { return v }); servers.push_back(parse_ip4("8.8.8.8") else { return v }) }
+    mut why: str = "no name server answers"
+    for round in 0..2 {
+        for s in servers.as_slice() {
+            for kind in [1 as u16, 28] {                                    // IPv4 first, then IPv6
+                got := #ask(&s, host, kind) else { why = err; if err.starts_with("there is no") { return !!Error(err) }; break }
+                if got.len() > 0 { return got }
+                if kind == 28 { return got }
+            }
+        }
+    }
+    return !!Error(why)
+}
+func #ask(server: &Addr, host: str, kind: u16) -> Vector[Addr], !!str {
+    mut out: Vector[Addr]
+    fd := #sys(#SOCKET, 2, 0x80002)
+    if fd < 0 { return !!Error(#why(fd)) }
+    #limit(fd, 2500)
+    mut to: [28]u8
+    n := #place(server, 53, &to)
+    mut q: Vector[u8]
+    id := (os::monotonic_ns() >> 7) as u16
+    for b in [(id >> 8) as u8, (id & 255) as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0] { q.push_back(b) }
+    for part in host.to_utf8().split('.').as_slice() {
+        if part.len == 0 { continue }
+        if part.len > 63 { sys_close(fd); return !!Error("this is no name of a computer") }
+        q.push_back(part.len as u8)
+        for u in part.units() { q.push_back(u) }
+    }
+    for b in [0 as u8, 0, kind as u8, 0, 1] { q.push_back(b) }
+    mut r := #sys(#CONNECT, fd as usize, &to as usize, n)                   // only the answer of this server counts
+    if r >= 0 { r = #sys(#SENDTO, fd as usize, q.as_slice().ptr as usize, q.len(), 0x4000) }
+    mut b: [1500]u8
+    mut got: isize = r
+    for r >= 0 {
+        got = #sys(#READ, fd as usize, &b as usize, 1500)
+        if got < 12 || (b[0] == (id >> 8) as u8 && b[1] == (id & 255) as u8) { break }
+    }
+    sys_close(fd)
+    if got < 12 { return !!Error("no name server answers") }
+    if b[3] & 15 == 3 { return !!Error("there is no computer of this name") }
+    if b[3] & 15 != 0 { return !!Error("the name server has a problem ($(b[3] & 15))") }
+    len := got as usize
+    answers := (b[6] as usize << 8) | b[7] as usize
+    mut at := q.len()
+    for i in 0..answers {
+        for at < len && b[at] != 0 { if b[at] & 0xC0 == 0xC0 { at += 1; break }; at += b[at] as usize + 1 }
+        at += 1
+        if at + 10 > len { break }
+        k := (b[at] as u16 << 8) | b[at + 1] as u16
+        size := (b[at + 8] as usize << 8) | b[at + 9] as usize
+        at += 10
+        if at + size > len { break }
+        if k == kind && (size == 4 || size == 16) {
+            mut a := Addr { v6: size == 16, .. }
+            for j in 0..size { a.bytes[j] = b[at + j] }
+            out.push_back(a)
+        }
+        at += size
+    }
+    return out
+}

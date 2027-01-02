@@ -1,0 +1,12 @@
+200 true Hello Jürgen & Co! text/plain; charset=utf-8
+201 {"count": 42}
+400 line 1, column 8: id: expected a whole number, found a text
+200 Hello Moved on! true
+404 DELETE /ä b: nothing here false
+302
+200 14 odd Hello in parts
+'ftp://x' does not begin with http:// or https://
+'http://' names no computer
+'http://a b/' has characters that are not allowed (http::escape)
+'http://127.0.0.1:99999/': there is no port 99999
+a%20b%26%C3%BC%2F a b&ü

@@ -81,6 +81,6 @@ for c: Char => {
     }
 
     pub func to_str() -> str {
-        return core::strings::str::from_char(c)
+        return core::strings::str::from_char(c as Char)
     }
-}
+}

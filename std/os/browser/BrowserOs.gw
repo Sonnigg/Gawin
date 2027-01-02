@@ -1,7 +1,7 @@
 module os
 //@GRT-BROWSER
-// std::os in the browser (target browser-wasm32): time, random numbers and an environment of its own. A page has no files,
-// folders or processes: these functions exist, so that portable code compiles, and return an error.
+// std::os in the browser (target browser-wasm32): time, random numbers and an environment of its own. A page has files only in
+// its memory, and no processes: those functions exist, so that portable code compiles, and return an error.
 
 extern "gawin" func gw_now() -> f64                              // milliseconds since the page was opened
 extern "gawin" func gw_time() -> f64                             // milliseconds since 1970
@@ -38,23 +38,111 @@ pub func exit(code: i32) -> never { grt::exit(code) }
 pub func is_terminal(_fd: i32) -> bool { return false }
 pub func input_ready(_ms: u64) -> bool { return false }
 
-// ---- what a page does not have
-pub func open(_path: str, _mode: OpenMode) -> File, !!str { return !!Error(NO_FILES) }
-for f: File => {
-    pub func close() { }
-    pub func read_into(_buf: ptr[u8], _n: usize) -> usize, !!str { return !!Error(NO_FILES) }
-    pub func write_all_bytes(_p: ptr[u8], _n: usize) -> !!str { return !!Error(NO_FILES) }
-    pub func seek(_offset: isize, _whence: i32) -> usize, !!str { return !!Error(NO_FILES) }
-    pub func size() -> usize, !!str { return !!Error(NO_FILES) }
+// ---- files: in the memory of the page, gone when it is closed. /picked/ and /dropped/ have what the user gave to the page
+// (window::open_file), and what is written to /downloads/ goes to the user as a download when the file is closed. There are no real
+// folders: a folder is there when a file is in it.
+extern "gawin" func gw_file_size(p: ptr[u16], n: usize) -> i32
+extern "gawin" func gw_file_read(p: ptr[u16], n: usize, from: usize, buf: ptr[u8], len: usize) -> i32
+extern "gawin" func gw_file_write(p: ptr[u16], n: usize, from: usize, buf: ptr[u8], len: usize) -> void
+extern "gawin" func gw_file_clear(p: ptr[u16], n: usize) -> void
+extern "gawin" func gw_file_remove(p: ptr[u16], n: usize) -> i32
+extern "gawin" func gw_file_count() -> i32
+extern "gawin" func gw_file_name(i: i32, p: ptr[u16], room: usize) -> i32
+extern "gawin" func gw_file_done(p: ptr[u16], n: usize) -> void
+
+const NO_FILE := "no such file or directory"
+struct OpenFile { path: str  at: usize  append: bool  wrote: bool  used: bool }
+mut os_open: core::vector::Vector[OpenFile]
+
+func os_full(path: str) -> str { return if path.starts_with("/") then path else if path.starts_with("./") then "/$(path.substr(2, path.len as isize))" else "/$(path)" }
+pub func open(path: str, mode: OpenMode) -> File, !!str {
+    p := os_full(path).to_own()
+    there := gw_file_size(p.ptr, p.len) >= 0
+    if mode == OpenMode::Read && !there { return !!Error(NO_FILE) }
+    if mode == OpenMode::Write || !there { gw_file_clear(p.ptr, p.len) }
+    f := OpenFile { path: p, at: 0, append: mode == OpenMode::Append, wrote: mode == OpenMode::Write, used: true }
+    for i in 0..os_open.len() { if !os_open.as_slice()[i].used { os_open.as_slice()[i] = f; return File { handle: i as isize } } }
+    os_open.push_back(f)
+    return File { handle: (os_open.len() - 1) as isize }
 }
-pub func file_exists(_path: str) -> bool { return false }
-pub func file_info(_path: str) -> FileInfo, !!str { return !!Error(NO_FILES) }
-pub func list_dir(_path: str) -> core::vector::Vector[DirEntry], !!str { return !!Error(NO_FILES) }
-pub func remove_file(_path: str) -> !!str { return !!Error(NO_FILES) }
-pub func make_dir(_path: str) -> !!str { return !!Error(NO_FILES) }
-pub func remove_dir(_path: str) -> !!str { return !!Error(NO_FILES) }
-pub func rename(_from: str, _to: str) -> !!str { return !!Error(NO_FILES) }
-pub func cwd() -> str, !!str { return !!Error(NO_FILES) }
+for f: File => {
+    pub func close() {
+        o := &os_open.as_slice()[f.handle as usize]
+        if o.wrote { gw_file_done(o.path.ptr, o.path.len) }
+        *mut o.used = false
+    }
+    pub func read_into(buf: ptr[u8], n: usize) -> usize, !!str {
+        o := &os_open.as_slice()[f.handle as usize]
+        got := gw_file_read(o.path.ptr, o.path.len, o.at, buf, n) as usize
+        *mut o.at += got
+        return got
+    }
+    pub func write_all_bytes(p: ptr[u8], n: usize) -> !!str {
+        o := &os_open.as_slice()[f.handle as usize]
+        if o.append { *mut o.at = gw_file_size(o.path.ptr, o.path.len) as usize }
+        gw_file_write(o.path.ptr, o.path.len, o.at, p, n)
+        *mut o.at += n
+        *mut o.wrote = true
+    }
+    pub func seek(offset: isize, whence: i32) -> usize, !!str {
+        o := &os_open.as_slice()[f.handle as usize]
+        base := if whence == 0 then 0 as isize else if whence == 1 then o.at as isize else gw_file_size(o.path.ptr, o.path.len) as isize
+        if base + offset < 0 { return !!Error("i/o error") }
+        *mut o.at = (base + offset) as usize
+        return o.at
+    }
+    pub func size() -> usize, !!str { o := &os_open.as_slice()[f.handle as usize]; return gw_file_size(o.path.ptr, o.path.len) as usize }
+}
+func os_names() -> core::vector::Vector[str] {
+    mut v: core::vector::Vector[str]
+    mut buf: [1024]u16
+    for i in 0..gw_file_count() {
+        n := gw_file_name(i, &buf as ptr[u16], 1024) as usize
+        if n <= 1024 { v.push_back((([]u16 { data: &buf as ptr[u16], len: n }) as str).to_own()) }
+    }
+    return v
+}
+func os_is_folder(path: str) -> bool {
+    p := os_full(path)
+    if p == "/" { return true }
+    with := if p.ends_with("/") then p else "$(p)/"
+    for n in os_names().as_slice() { if n.starts_with(with) { return true } }
+    return false
+}
+pub func file_exists(path: str) -> bool { p := os_full(path); return gw_file_size(p.ptr, p.len) >= 0 || os_is_folder(path) }
+pub func file_info(path: str) -> FileInfo, !!str {
+    p := os_full(path)
+    n := gw_file_size(p.ptr, p.len)
+    if n >= 0 { return FileInfo { size: n as u64, mtime_ns: 0, is_dir: false, is_file: true, executable: false } }
+    if !os_is_folder(path) { return !!Error(NO_FILE) }
+    return FileInfo { size: 0, mtime_ns: 0, is_dir: true, is_file: false, executable: false }
+}
+pub func list_dir(path: str) -> core::vector::Vector[DirEntry], !!str {
+    mut v: core::vector::Vector[DirEntry]
+    if !os_is_folder(path) { return !!Error(NO_FILE) }
+    p := os_full(path)
+    with := if p.ends_with("/") then p else "$(p)/"
+    for n in os_names().as_slice() {
+        if !n.starts_with(with) { continue }
+        rest := n.substr(with.len, n.len as isize)
+        cut := rest.find("/") else rest.len
+        e := DirEntry { name: rest.substr(0, cut as isize).to_own(), is_dir: cut < rest.len }
+        mut known := false
+        for x in v.as_slice() { if x.name == e.name { known = true } }
+        if !known { v.push_back(e) }
+    }
+    return v
+}
+pub func remove_file(path: str) -> !!str { p := os_full(path); if gw_file_remove(p.ptr, p.len) == 0 { return !!Error(NO_FILE) } }
+pub func make_dir(_path: str) -> !!str { }
+pub func remove_dir(path: str) -> !!str { if os_is_folder(path) { return !!Error("directory not empty") } }
+pub func rename(from: str, to: str) -> !!str {
+    data := read_file(from) else { return !!Error(err) }
+    write_file(to, data) else { return !!Error(err) }
+    free(data.ptr)
+    remove_file(from) else { return !!Error(err) }
+}
+pub func cwd() -> str, !!str { return "/" }
 pub func exe_path() -> str, !!str { return !!Error(NO_FILES) }
 pub func run(_argv: []str, _mode: Output, _dir: str = "") -> Ran, !!str { return !!Error(NO_PROGRAMS) }
 pub func lock_file(_path: str) -> Lock, !!str { return !!Error(NO_FILES) }

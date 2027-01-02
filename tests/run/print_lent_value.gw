@@ -1,0 +1,20 @@
+// printing what a reference looks at (also one that comes out of an optional) does not take it away from its owner
+struct Node { name: str, below: Vector[Node] }
+func first(n: &Node) -> ?&Node { if n.below.len() == 0 { return none }; return &n.below.as_slice()[0] }
+func same(n: &Node) -> &Node { return n }
+func show() {
+    mut n := Node { name: "top$(1)", .. }
+    n.below.push_back(Node { name: "low$(2)", .. })
+    println(first(&n) else { return })
+    println(same(&n))
+    println("$(first(&n) else { return })", " ", first(&n) else { return })
+    x := first(&n) else { return }
+    println(x)
+    println(n)
+}
+func main() {
+    show()
+    before := grt::live_allocations()
+    show()
+    println("left: ", grt::live_allocations() - before)
+}

@@ -233,7 +233,7 @@ for *mut c: Compiler => {
         d := c.ast.fun(c.f().decl)
         return d.is_unsafe || d.is_abi
     }
-    func unsafe_ok() -> bool { return c.marked_unsafe() || c.is_std(c.cur_file) }          // the std may do what needs `unsafe`, but not hand out dangling views
+    func unsafe_ok() -> bool { return c.marked_unsafe() || (c.is_std(c.cur_file) && !c.checked_std.contains(c.cur_file)) }          // the std may do what needs `unsafe`, but not hand out dangling views
     func require_unsafe(pos: u32, what: str) {
         if !c.unsafe_ok() { c.fail(pos, "$(what) requires an `unsafe` block", "wrap the code in `unsafe { ... }` or declare the function `unsafe`") }
     }

@@ -219,9 +219,13 @@ func manifest(package: Text, label: Text, version: u32) -> Buf {
     x.start("manifest", [attr_num("versionCode", ATTR_VERSION_CODE, version), attr_text("versionName", ATTR_VERSION_NAME, "1.0"), attr_text("package", 0, package)])
     x.start("uses-sdk", [attr_num("minSdkVersion", ATTR_MIN_SDK, 24), attr_num("targetSdkVersion", ATTR_TARGET_SDK, 34)])
     x.end("uses-sdk")
+    for p in ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"] {          // for net and http; Android grants both without asking
+        x.start("uses-permission", [attr_text("name", ATTR_NAME, p.to_utf8())])
+        x.end("uses-permission")
+    }
     x.start("application", [attr_text("label", ATTR_LABEL, label), attr_bool("hasCode", ATTR_HAS_CODE, true), attr_bool("extractNativeLibs", ATTR_EXTRACT_LIBS, true)])
-    // turning the phone does not start the program again: orientation | keyboardHidden | screenSize | screenLayout | smallestScreenSize
-    x.start("activity", [attr_text("name", ATTR_NAME, "dev.gawin.GawinActivity"), attr_text("label", ATTR_LABEL, label), attr_bool("exported", ATTR_EXPORTED, true), attr_num("configChanges", ATTR_CONFIG, 0x0DA0)])
+    // turning the phone does not start the program again: orientation | keyboardHidden | screenSize | screenLayout | smallestScreenSize | uiMode | density | keyboard
+    x.start("activity", [attr_text("name", ATTR_NAME, "dev.gawin.GawinActivity"), attr_text("label", ATTR_LABEL, label), attr_bool("exported", ATTR_EXPORTED, true), attr_num("configChanges", ATTR_CONFIG, 0x1FB0)])
     no_attrs: Vector[Attr]
     x.start("intent-filter", no_attrs.as_slice())
     x.start("action", [attr_text("name", ATTR_NAME, "android.intent.action.MAIN")])
@@ -410,7 +414,7 @@ func signing_block(d: &U256, entries: &Buf, cd: &Buf, eocd: &Buf) -> Buf {
 
 // ---------------------------------------------------------------- the APK
 
-// a package name from a file name: dev.gawin.<letters and digits>
+// a package name from a file name: dev.gawin.\<letters and digits\>
 func package_of(stem: str) -> Text {
     mut s: Text = ""
     for u in stem.units() {

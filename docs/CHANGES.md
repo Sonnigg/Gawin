@@ -427,3 +427,62 @@ Found on the way, for every target:
   programs as ELF executables (`run guess.elf`; `api.gw`, `apps/`). `reboot` resets properly (keyboard controller, then 0xCF9,
   then a triple fault), `poweroff` switches QEMU off. Nothing of std, only `metal`. See `examples/kernel/README.md`, `build.sh`,
   `build.ps1`. x86-64 only (arm64's `virt` machine has no such card).
+
+## gui, window, canvas: applications with windows
+
+* New std modules, only loaded when they are imported: `gui` (widgets), `window` (windows, keyboard, mouse, clipboard, file dialogs),
+  `canvas` (drawing, TrueType text, PNG and BMP). Windows (user32, gdi32) and Linux (the X11 protocol, no library). On macOS, Android and in
+  the browser `canvas` works and `window::open` gives an error. See `docs/GUI.md`, `examples/gui`. Nothing that was there changed.
+* `gawinc build --windowed`: a Windows program without a console (`/subsystem:windows`); no effect elsewhere.
+* Fixed: `a + b` with two texts of which neither was a plain variable or a literal (`p.name + q.name`, `a.f() + b[1]`) was refused with
+  "operator '+' is not defined for 'str'" (`tests/run/join_text_fields.gw`).
+* std files may say `//@CHECKED`: the compiler then checks them like ordinary programs (assigning drops the old value, moving out of a
+  field is an error, raw pointers need `unsafe`). The new modules do; the older ones work as before.
+* `tests/run/canvas_drawing.gw`; `tools/test_gui.py [--windows]` clicks and types through `tests/gui/widgets.gw` on a virtual screen.
+
+## gawinc 0.6.0: windows everywhere, json, http, one rule for the files of a module
+
+* **Windows on every system**: `gui` and `window` also run on macOS (AppKit), as Android apps and as a page in the browser, with touch, the
+  keyboard on the screen, the clipboard, dialogs and files (docs/GUI.md). `window`: `set_typing`. New example: `examples/gui/packages.gw`.
+* **New in std**: `json`, `http`, `net`, `tls`. Files in the browser (`os`), in the memory of the page.
+* **A module is all of its files**, in std and in the folders of the systems too. Files of one module need no `import` of each other, and the
+  language server sees it the same way. What a module declares itself goes before everything that it imports, and `pub` before private.
+* **Android**: apps have the permissions for the internet.
+* **macOS**: frameworks and libobjc are linked under the names that Apple's linker writes.
+* Fixed in the compiler: `f().to_str()` and `Char.to_str()` leaked; printing what a reference looks at could free it; `opt.unwrap()`, `unwrap_or()` and
+  `unpack` of a variable did not count the new owner; `x.field != none` with an optional that owns something was refused; a false "changes what this
+  reference looks at" when two types have a method with the same name.
+* Fixed in `gui`: a fast click, or a click right after the wheel, could hit what was not under the mouse.
+* Tests: `tools/test_gui.py --browser | --android | --macos`; `tools/macho_emurun.py` has sockets, and `tools/macho_appkit.py` stands in for AppKit.
+
+## Gawin Pad 0.1.0, gawinc 0.6.1
+
+* **Gawin Pad** (`gawinpad/`), the editor of Gawin: a folder, tabs, colours for Gawin (and simple ones for other languages), find and replace, go to file
+  and line, undo without an end, light and dark. `recompile gawinpad` builds it. Tests: `tools/test_gawinpad.py` (also `--windows`).
+* `gui`: widgets of your own (`widget`, `widget_at`, `begin_at`, `scroll_bar`, `draw_caret`, `focus_next`... in `std/gui/Custom.gw`). Fixed: the scroll bar
+  of `list` and `text_area` could not be pulled with the mouse.
+* `window` on Linux and Android: a program with `ask_before_close` went on without a window, at full speed, when the screen itself was gone. It ends now.
+* Fixed in the compiler: an `else` or `match` behind a `return` (or behind a `const if` that returns) made code that LLVM refused.
+
+## Gawin Pad 0.2.0, gawinc 0.6.2, gawinls 0.3.1
+
+* **Gawin Pad** has `gawinls` in it: problems while typing, completion, parameters, hover, definitions, usages, rename, quick fixes, symbols, formatting. New: a terminal,
+  Run / Build / Stop, *New project*, find in files, the list of problems, `( [ { "` bring their other half, and the icon of Gawin.
+* `std/os/Process.gw`: **`os::start(argv, dir, columns, rows)`** starts a program beside this one; read from it, write to it, stop it. With `columns` and `rows`
+  it runs in a terminal (ConPTY on Windows, a pty elsewhere). Not in the browser.
+* `window::Waker` (`w.waker()`): another thread wakes a window that waits for events.
+* `gawinc --icon file.ico` gives a Windows program its icon; its windows use it, too.
+* `gui::Hands.ctrl`: Ctrl was held during the click.
+* `os::sleep_ms` and `accept` of a server first write out what was printed. Before, `println` in a loop with `sleep_ms` was only seen at the end.
+* `std/core/chars/Chars.gw`: `to_str()` of a `char` compiles (it gave a `char` where a `Char` was wanted).
+* `gawinls`: completion and parameters in the `$( )` of a text.
+* `tools/run_tests.py` type-checks Gawin's own tools for Windows and macOS, too.
+
+## gawinc 0.6.3
+
+* `gawinc run file.gw` works in a folder that has something called `run` in it (`build`, `check`, `version` too). It was taken for the input file.
+
+## Gawin Pad 0.2.1
+
+* The menu of the right button has *Go to definition*, *Find usages* and *Rename* on a name, and *Quick fix* on a line with a problem.
+* A right click beside what is marked puts the caret there; before, *Paste* would have replaced what was marked somewhere else.

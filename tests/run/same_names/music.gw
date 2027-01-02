@@ -1,0 +1,5 @@
+module music
+pub enum Key { c, d, e }
+struct State { bpm: i32 }                   // not pub
+pub struct Song { pub key: Key }
+pub func song() -> Song { s := State { bpm: 120 }; return Song { key: if s.bpm > 100 then Key::d else Key::c } }

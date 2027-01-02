@@ -121,6 +121,7 @@ pub func unix_time_ns() -> u64 {
 }
 
 pub func sleep_ms(ms: u64) {
+    flush()                                    // what was printed can be seen while the program sleeps
     mut ts: [2]i64
     ts[0] = (ms / 1000) as i64
     ts[1] = ((ms % 1000) * 1000000) as i64

@@ -1,0 +1,2 @@
+import "system_folders/greet.gw"
+func main() { println(greet::hello()) }

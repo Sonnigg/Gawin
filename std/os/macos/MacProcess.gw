@@ -1,0 +1,128 @@
+module os
+//@CHECKED
+// start() of macOS: see ../Process.gw
+import libsystem
+
+extern "System" func posix_openpt(flags: i32) -> i32
+extern "System" func grantpt(fd: i32) -> i32
+extern "System" func unlockpt(fd: i32) -> i32
+extern "System" func ptsname(fd: i32) -> ptr[u8]
+extern "System" func dup(fd: i32) -> i32
+extern "System" func kill(pid: i32, signal: i32) -> i32
+// int ioctl(int, unsigned long, ...): on Apple Silicon what is not named goes to the stack, so the registers are used up first
+extern "System" func ioctl(fd: i32, what: usize, x: ptr[void], a: usize, b: usize, c: usize, d: usize, e: usize, y: ptr[void]) -> i32
+
+unsafe {
+    func os_start(argv: []str, dir: str, columns: i32, rows: i32, errors: bool) -> Process, !!str {
+        prog := os_find_program(argv[0]) else { return !!Error("cannot find the program '$(argv[0])' (not in PATH)") }
+        in_terminal := columns > 0 && rows > 0
+        mut master: i32 = -1
+        mut slave: ptr[u8] = 0 as usize as ptr[u8]
+        mut inp: [2]i32
+        mut outp: [2]i32
+        if in_terminal {
+            master = posix_openpt(2 | 0x20000)                           // O_RDWR | O_NOCTTY
+            if master < 0 || grantpt(master) != 0 || unlockpt(master) != 0 { if master >= 0 { libsystem::close(master) }; return !!Error("there is no terminal: $(os_errmsg())") }
+            slave = ptsname(master)
+            os_resize(master as isize, columns, rows)
+        } else { libsystem::pipe(&inp as ptr[i32]); libsystem::pipe(&outp as ptr[i32]) }
+        cprog := os_cstr(prog)
+        cargv := grt::alloc((argv.len + 1) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+        for i in 0..argv.len { cargv[i] = os_cstr(argv[i]) }
+        cargv[argv.len] = 0 as usize as ptr[u8]
+        cdir := if dir.len > 0 then os_cstr(dir) else 0 as usize as ptr[u8]
+        term := os_cstr("TERM=xterm-256color")
+        null := os_cstr("/dev/null")
+        os_lock_all()
+        mut nenv: usize = 0
+        if grt_envp as usize != 0 { for grt_envp[nenv] as usize != 0 { nenv += 1 } }
+        cenv := grt::alloc((nenv + os_env_count + 2) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+        mut ne: usize = 0
+        for i in 0..nenv {
+            mut there := in_terminal && #same_name(term, grt_envp[i])
+            for k in 0..os_env_count { if #same_name(os_env_set[k], grt_envp[i]) { there = true } }
+            if !there { cenv[ne] = grt_envp[i]; ne += 1 }
+        }
+        for k in 0..os_env_count { if !(in_terminal && #same_name(term, os_env_set[k])) { cenv[ne] = os_env_set[k]; ne += 1 } }
+        if in_terminal { cenv[ne] = term; ne += 1 }
+        cenv[ne] = 0 as usize as ptr[u8]
+
+        mut attr := 0 as usize as ptr[void]
+        mut act := 0 as usize as ptr[void]
+        at := &attr as ptr[ptr[void]]
+        ac := &act as ptr[ptr[void]]
+        libsystem::posix_spawnattr_init(at)
+        libsystem::posix_spawnattr_setflags(at, 0x4400)                  // CLOEXEC_DEFAULT | SETSID: only the files named here, a group of its own
+        libsystem::posix_spawn_file_actions_init(ac)
+        if in_terminal {                                                // (the first terminal that the first of a group opens becomes its own)
+            libsystem::posix_spawn_file_actions_addopen(ac, 0, slave, 2, 0)
+            libsystem::posix_spawn_file_actions_adddup2(ac, 0, 1)
+            libsystem::posix_spawn_file_actions_adddup2(ac, 0, 2)
+        } else {
+            libsystem::posix_spawn_file_actions_adddup2(ac, inp[0], 0)
+            libsystem::posix_spawn_file_actions_adddup2(ac, outp[1], 1)
+            if errors { libsystem::posix_spawn_file_actions_adddup2(ac, outp[1], 2) } else { libsystem::posix_spawn_file_actions_addopen(ac, 2, null, 2, 0) }
+        }
+        if cdir as usize != 0 { libsystem::posix_spawn_file_actions_addchdir_np(ac, cdir) }
+        mut pid: i32 = 0
+        failed := libsystem::posix_spawn(&pid as ptr[i32], cprog, ac, at, cargv, cenv)
+        os_unlock_all()
+        libsystem::posix_spawn_file_actions_destroy(ac)
+        libsystem::posix_spawnattr_destroy(at)
+        if !in_terminal { libsystem::close(inp[0]); libsystem::close(outp[1]) }
+        for i in 0..argv.len { grt::free(cargv[i]) }
+        grt::free(cargv as ptr[u8])
+        grt::free(cenv as ptr[u8])
+        grt::free(cprog)
+        grt::free(term)
+        grt::free(null)
+        if cdir as usize != 0 { grt::free(cdir) }
+        p := Process { id: pid as isize, job: 0, into: if in_terminal then dup(master) as isize else inp[1] as isize, from: if in_terminal then dup(master) as isize else outp[0] as isize, screen: master as isize, over: failed != 0, code: 0, free: false }
+        if failed != 0 {
+            if dir.len > 0 && !is_dir(dir) { return !!Error("cannot run '$(argv[0])' in $(dir): no such folder") }
+            return !!Error("cannot start '$(argv[0])': $(os_errtext(failed))")
+        }
+        return p
+    }
+    func #same_name(a: ptr[u8], b: ptr[u8]) -> bool {
+        mut j: usize = 0
+        for a[j] != 61 && a[j] != 0 && a[j] == b[j] { j += 1 }
+        return a[j] == 61 && b[j] == 61
+    }
+    func os_read_from(fd: isize, buf: []u8) -> usize {
+        for {
+            n := libsystem::read(fd as i32, buf.ptr, buf.len)
+            if n < 0 && *libsystem::__error() == 4 { continue }
+            return if n < 0 then 0 else n as usize
+        }
+    }
+    func os_write_to(fd: isize, data: []u8) -> usize {
+        for {
+            n := libsystem::write(fd as i32, data.ptr, data.len)
+            if n < 0 && *libsystem::__error() == 4 { continue }
+            return if n < 0 then 0 else n as usize
+        }
+    }
+    func os_end_reading(fd: isize) { libsystem::close(fd as i32) }
+    func os_end_writing(fd: isize) { libsystem::close(fd as i32) }
+    func os_resize(fd: isize, columns: i32, rows: i32) {
+        mut s: [4]u16
+        s[0] = rows as u16
+        s[1] = columns as u16
+        ioctl(fd as i32, 0x80087467, &s as ptr[void], 0, 0, 0, 0, 0, &s as ptr[void])          // TIOCSWINSZ
+    }
+    func os_look(p: &Process, wait: bool) {
+        mut status: i32 = 0
+        for {
+            r := libsystem::waitpid(p.id as i32, &status as ptr[i32], if wait then 0 else 1)
+            if r < 0 && *libsystem::__error() == 4 { continue }
+            if r == 0 { return }
+            *mut p.over = true
+            *mut p.code = if r < 0 then -1 else if status & 127 == 0 then (status >> 8) & 255 else 128 + (status & 127)
+            return
+        }
+    }
+    func os_stop(p: &Process) { kill(-(p.id as i32), 9); kill(p.id as i32, 9) }
+    func os_let_go(_p: &Process) { }
+    func os_forget(p: &Process) { if p.screen != -1 { libsystem::close(p.screen as i32); *mut p.screen = -1 } }
+}

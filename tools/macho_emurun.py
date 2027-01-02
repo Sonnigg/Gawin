@@ -2,6 +2,7 @@
 """Run a macOS program (Mach-O, Intel or Apple Silicon) produced by gawinc in the Unicorn emulator.
 Only the functions of libSystem that the Gawin runtime and std::os use are there, on top of the host: files and folders are
 the host's, posix_spawn starts programs of the host (a Mach-O file runs in a nested emulator). Threads take turns.
+A program with windows gets the stand-in for AppKit of macho_appkit.py.
 Needs: pip install unicorn lief.     usage: macho_emurun.py program [args]"""
 import os, struct, subprocess, sys, time, select
 import lief
@@ -11,7 +12,9 @@ from unicorn.arm64_const import *
 
 M64 = (1 << 64) - 1
 ERRNO = {11: 35, 36: 63, 39: 66, 40: 62, 95: 102, 110: 60, 111: 61}          # Linux -> macOS, where they differ
-STOP, TRAP, EXIT, THREAD_END = 0x7ffff0000000, 0x7ffff0000000, 0x7ffff000f000, 0x7ffff000f010
+FONTS = {b"/System/Library/Fonts/" + k: b"/usr/share/fonts/truetype/dejavu/" + v for k, v in {b"SFNS.ttf": b"DejaVuSans.ttf", b"SFNSMono.ttf": b"DejaVuSansMono.ttf",
+         b"Supplemental/Arial Bold.ttf": b"DejaVuSans-Bold.ttf", b"Supplemental/Arial Unicode.ttf": b"../../../../lib/none"}.items()}          # what a Mac has, from here
+STOP, TRAP, EXIT, THREAD_END, CALL_END = 0x7ffff0000000, 0x7ffff0000000, 0x7ffff000f000, 0x7ffff000f010, 0x7ffff000f020
 
 class Thread:
     def __init__(self, tid): self.tid = tid; self.ctx = None; self.wait = None; self.tsd = {}; self.result = 0
@@ -44,7 +47,7 @@ def run(path, args):
         if n not in names: names[n] = TRAP + 16 * len(names)
         mu.mem_write(x.address, struct.pack("<Q", (names[n] + x.addend) & M64))
     hooks = {a: n[1:] if n.startswith("_") else n for n, a in names.items()}
-    hooks[EXIT] = "(main returned)"; hooks[THREAD_END] = "(thread returned)"
+    hooks[EXIT] = "(main returned)"; hooks[THREAD_END] = "(thread returned)"; hooks[CALL_END] = "(call returned)"
 
     # ---- memory
     next_map = [0x300000000]
@@ -56,7 +59,7 @@ def run(path, args):
         out = b""
         while True:
             c = rd(a, 1)
-            if c == b"\0": return out
+            if c == b"\0": return FONTS.get(out, out)
             out += c; a += 1
     def w(a, fmt, *v): mu.mem_write(a, struct.pack("<" + fmt, *v))
     def r(a, fmt): return struct.unpack("<" + fmt, rd(a, struct.calcsize("<" + fmt)))[0]
@@ -175,7 +178,7 @@ def run(path, args):
     def pipe():
         a, c = os.pipe(); w(arg(0), "ii", a, c); return 0
     F = {
-        "write": write, "read": read, "close": lambda: os.close(i32(0)) or 0, "mmap": mmap, "munmap": munmap, "__error": lambda: errno_at,
+        "write": write, "read": read, "mmap": mmap, "munmap": munmap, "__error": lambda: errno_at,
         "open": lambda: open_(cstr(arg(0)), i32(1), variadic(2, 2) & 0xffff), "lseek": lambda: os.lseek(i32(0), struct.unpack("<q", struct.pack("<Q", arg(1)))[0], i32(2)),
         "unlink": lambda: os.unlink(cstr(arg(0))) or 0, "mkdir": lambda: os.mkdir(cstr(arg(0)), arg(1) & 0xffff) or 0, "rmdir": lambda: os.rmdir(cstr(arg(0))) or 0,
         "rename": lambda: os.rename(cstr(arg(0)), cstr(arg(1))) or 0, "stat$INODE64" if x64 else "stat": lambda: stat(cstr(arg(0)), arg(1)),
@@ -192,6 +195,59 @@ def run(path, args):
         "pthread_mutex_init": lambda: mutexes.__setitem__(arg(0), None) or 0, "pthread_cond_init": lambda: 0, "pthread_attr_init": lambda: 0,
         "pthread_attr_setstacksize": lambda: 0, "pthread_attr_destroy": lambda: 0, "sysconf": lambda: os.cpu_count() if i32(0) == 58 else sys.exit("sysconf"),
     }
+    import socket
+    AF = {2: socket.AF_INET, 30: socket.AF_INET6}; held = {}          # sockets of the host; addresses begin with their length on a Mac
+    def address(a):
+        fam = rd(a + 1, 1)[0]; port = struct.unpack(">H", rd(a + 2, 2))[0]
+        return (socket.inet_ntop(AF[fam], rd(a + 4, 4)), port) if fam == 2 else (socket.inet_ntop(AF[fam], rd(a + 8, 16)), port)
+    def put_address(a, n_at, sa):
+        if not a: return
+        v6 = ":" in sa[0]; b = bytes([28 if v6 else 16, 30 if v6 else 2]) + struct.pack(">H", sa[1]) + (b"\0" * 4 + socket.inet_pton(AF[30], sa[0]) + b"\0" * 4 if v6 else socket.inet_pton(AF[2], sa[0]) + b"\0" * 8)
+        mu.mem_write(a, b); w(n_at, "I", len(b))
+    def keep(k): held[k.fileno()] = k; return k.fileno()
+    def setsockopt():
+        lev, name = i32(1), i32(2)
+        if lev == 0xffff:
+            if name == 0x1022: return 0                         # SO_NOSIGPIPE
+            if name in (0x1005, 0x1006): held[i32(0)].setsockopt(1, {0x1005: 21, 0x1006: 20}[name], struct.pack("qq", r(arg(3), "q"), r(arg(3) + 8, "i"))); return 0
+            if name in (4, 8): held[i32(0)].setsockopt(1, {4: 2, 8: 9}[name], r(arg(3), "i")); return 0
+            sys.exit(f"setsockopt {name:#x}")
+        held[i32(0)].setsockopt(lev, name, r(arg(3), "i")); return 0
+    def accept(): k, sa = held[i32(0)].accept(); put_address(arg(1), arg(2), sa); return keep(k)
+    def close(): k = held.pop(i32(0), None); (k.close() if k else os.close(i32(0))); return 0
+    def getaddrinfo():                                          # a list of: flags, family, kind, protocol, length, name, address, next
+        family = r(arg(2) + 4, "i") if arg(2) else 0
+        try: l = socket.getaddrinfo(cstr(arg(0)).decode(), None, {0: 0, 2: 2, 30: 10}[family], socket.SOCK_STREAM)
+        except socket.gaierror: return 8
+        last = 0
+        for fam, kind, proto, _, sa in reversed(l):
+            a = alloc(256); n = a + 120; put_address(a + 128, n, sa); mu.mem_write(a, struct.pack("<4iI4xQQQ", 0, 30 if fam == 10 else 2, kind, proto, r(n, "I"), 0, a + 128, last)); last = a
+        w(arg(3), "Q", last); return 0
+    F.update({
+        "getaddrinfo": getaddrinfo, "freeaddrinfo": lambda: 0,
+        "socket": lambda: keep(socket.socket(AF[i32(0)], {1: socket.SOCK_STREAM, 2: socket.SOCK_DGRAM}[i32(1)])), "connect": lambda: held[i32(0)].connect(address(arg(1))) or 0,
+        "bind": lambda: held[i32(0)].bind(address(arg(1))) or 0, "listen": lambda: held[i32(0)].listen(i32(1)) or 0, "accept": accept, "close": close, "setsockopt": setsockopt,
+        "getsockname": lambda: put_address(arg(1), arg(2), held[i32(0)].getsockname()) or 0,
+    })
+    def guest(f, ints, floats=()):                               # calls a function of the program, for a callback; returns its registers
+        before = mu.context_save(); regs, rest = [], []
+        for x in ints:                                           # a tuple: a struct, which goes into registers as a whole or not at all
+            x = x if isinstance(x, tuple) else (x,); (regs if len(regs) + len(x) <= len(ARG) else rest).extend(x)
+        sp = (mu.reg_read(SP) - 1024 & ~15) - 16 * (len(rest) + 1 >> 1); w(sp, f"{len(rest)}Q", *rest); enter(f, regs, sp, CALL_END)
+        for i, x in enumerate(floats): mu.reg_write((UC_X86_REG_XMM0 if x64 else UC_ARM64_REG_D0) + i, struct.unpack("<Q", struct.pack("<d", x))[0])
+        while True:
+            mu.emu_start(mu.reg_read(PC), STOP - 16); n = hooks.get(mu.reg_read(PC))
+            if n is None: sys.exit(f"stopped at {mu.reg_read(PC):#x}")
+            if n == "(call returned)": break
+            if n == "_exit": sys.stdout.flush(); os._exit(arg(0) & 0xff)
+            if n == "pthread_mutex_lock": mutexes[arg(0)] = cur[0]; ret(0)
+            elif n == "pthread_mutex_unlock": mutexes[arg(0)] = None; ret(0)
+            else: ret(host(F[n]))
+        out = mu.reg_read(RES), [struct.unpack("<d", struct.pack("<Q", mu.reg_read((UC_X86_REG_XMM0 if x64 else UC_ARM64_REG_D0) + i) & M64))[0] for i in range(4)]
+        mu.context_restore(before); return out
+    if any("libobjc" in l for l in libs):
+        import macho_appkit
+        F.update(macho_appkit.functions(x64, mu, rd, w, r, cstr, alloc, arg, i32, guest, SP))
     POINTERS = {"opendir$INODE64" if x64 else "opendir": opendir}          # these answer null, not -1
 
     # ---- the program and its threads
@@ -251,6 +307,7 @@ def run(path, args):
             if n == "pthread_cond_broadcast": c = arg(0); [setattr(o, "wait", None) for o in threads if o.wait == ("cond", c)]; ret(0); continue
             if n in POINTERS:
                 v = host(POINTERS[n]); ret(0 if v == -1 else v); continue
+            if many and n in ("accept", "read") and i32(0) in held and not select.select([held[i32(0)]], [], [], .001)[0]: break          # it would wait: the others first
             if n not in F: sys.stderr.write(f"macho_emurun: libSystem function '{n}' is not emulated\n"); return 98
             ret(host(F[n]))
         if t.wait != "over": t.ctx = mu.context_save()

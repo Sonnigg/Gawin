@@ -1,0 +1,107 @@
+module std::http, http
+//@CHECKED
+// HTTP of Windows (WinHTTP): with the certificates, the proxy and the TLS of the system.
+
+extern "winhttp" stdcall func WinHttpOpen(agent: ptr[u16], access: u32, proxy: ptr[u16], bypass: ptr[u16], flags: u32) -> ptr[void]
+extern "winhttp" stdcall func WinHttpSetTimeouts(h: ptr[void], resolve: i32, connect: i32, send: i32, receive: i32) -> i32
+extern "winhttp" stdcall func WinHttpConnect(h: ptr[void], host: ptr[u16], port: u16, reserved: u32) -> ptr[void]
+extern "winhttp" stdcall func WinHttpOpenRequest(c: ptr[void], method: ptr[u16], path: ptr[u16], version: ptr[u16], referrer: ptr[u16], accept: ptr[void], flags: u32) -> ptr[void]
+extern "winhttp" stdcall func WinHttpSetOption(h: ptr[void], option: u32, value: ptr[u32], n: u32) -> i32
+extern "winhttp" stdcall func WinHttpAddRequestHeaders(r: ptr[void], text: ptr[u16], n: u32, how: u32) -> i32
+extern "winhttp" stdcall func WinHttpSendRequest(r: ptr[void], headers: ptr[u16], n: u32, body: ptr[u8], len: u32, total: u32, context: usize) -> i32
+extern "winhttp" stdcall func WinHttpReceiveResponse(r: ptr[void], reserved: ptr[void]) -> i32
+extern "winhttp" stdcall func WinHttpQueryHeaders(r: ptr[void], what: u32, name: ptr[u16], out: ptr[void], n: ptr[u32], index: ptr[u32]) -> i32
+extern "winhttp" stdcall func WinHttpReadData(r: ptr[void], buf: ptr[u8], n: u32, got: ptr[u32]) -> i32
+extern "winhttp" stdcall func WinHttpCloseHandle(h: ptr[void]) -> i32
+extern "kernel32" stdcall func GetLastError() -> u32
+
+func #why(host: str) -> str {
+    e := GetLastError()
+    return match e {
+        12002 then "$(host): it took too long"
+        12007 then "$(host): there is no computer of this name"
+        12029 then "$(host): nobody listens there"
+        12030 then "$(host): the connection was cut off"
+        12152 then "$(host) does not speak HTTP here"
+        12037 then "$(host): the certificate of the server has expired"
+        12038 then "$(host): the certificate of the server is not for this name"
+        12045 then "$(host): the certificate of the server was not signed by anyone this computer trusts"
+        12175, 12157, 12169, 12057 then "$(host): the certificate or the encryption of the server is not accepted"
+        default then "$(host): network error $(e)"
+    }
+}
+unsafe {
+    func #wide(s: str) -> ptr[u16] {
+        p := grt::alloc((s.len + 1) * 2) as ptr[u16]
+        grt::memcpy(p as ptr[u8], s.units().ptr as ptr[u8], s.len * 2)
+        p[s.len] = 0
+        return p
+    }
+    func #no() -> ptr[u16] { return 0 as ptr[u16] }
+    func sys_send(r: &Request) -> Response, !!str {
+        u := parse_url(r.url) else { return !!Error(err) }
+        agent := #wide(find(&r.headers, "User-Agent") else "gawin")
+        mut h := WinHttpOpen(agent, 4, #no(), #no(), 0)                      // the proxy of Windows (8.1 and later), else the older way
+        if h as usize == 0 { h = WinHttpOpen(agent, 0, #no(), #no(), 0) }
+        grt::free(agent as ptr[u8])
+        if h as usize == 0 { return !!Error(#why(u.host)) }
+        WinHttpSetTimeouts(h, r.timeout, r.timeout, r.timeout, r.timeout)
+        host := #wide(u.host)
+        c := WinHttpConnect(h, host, u.port, 0)
+        grt::free(host as ptr[u8])
+        if c as usize == 0 { w := #why(u.host); WinHttpCloseHandle(h); return !!Error(w) }
+        method := #wide(r.method)
+        path := #wide(u.path)
+        q := WinHttpOpenRequest(c, method, path, #no(), #no(), 0 as ptr[void], if u.secure then 0x00800000 else 0)
+        grt::free(method as ptr[u8])
+        grt::free(path as ptr[u8])
+        a := #talk(q, r, &u) else { if q as usize != 0 { WinHttpCloseHandle(q) }; WinHttpCloseHandle(c); WinHttpCloseHandle(h); return !!Error(err) }
+        WinHttpCloseHandle(q)
+        WinHttpCloseHandle(c)
+        WinHttpCloseHandle(h)
+        return a
+    }
+    func #talk(q: ptr[void], r: &Request, u: &Url) -> Response, !!str {
+        if q as usize == 0 { return !!Error(#why(u.host)) }
+        mut never: u32 = 0
+        WinHttpSetOption(q, 88, &never as ptr[u32], 4)                       // redirects: http.gw follows them
+        mut off: u32 = 3
+        WinHttpSetOption(q, 63, &off as ptr[u32], 4)                         // no cookies, no redirects of its own
+        for x in r.headers.as_slice() {
+            t := #wide("$(x.name): $(x.value)\r\n")
+            WinHttpAddRequestHeaders(q, t, 0xFFFFFFFF, 0xA0000000)
+            grt::free(t as ptr[u8])
+        }
+        n := r.body.len()
+        if n as u64 > 0xFFFFFFFF { return !!Error("too much to send") }
+        if WinHttpSendRequest(q, #no(), 0, r.body.as_slice().ptr, n as u32, n as u32, 0) == 0 || WinHttpReceiveResponse(q, 0 as ptr[void]) == 0 { return !!Error(#why(u.host)) }
+        mut a := Response { status: 0, url: r.url, .. }
+        mut status: u32 = 0
+        mut size: u32 = 4
+        WinHttpQueryHeaders(q, 0x20000013, #no(), &status as ptr[void], &size as ptr[u32], 0 as ptr[u32])
+        a.status = status as i32
+        size = 0
+        WinHttpQueryHeaders(q, 22, #no(), 0 as ptr[void], &size as ptr[u32], 0 as ptr[u32])
+        if size > 0 {
+            p := grt::alloc(size as usize + 2) as ptr[u16]
+            if WinHttpQueryHeaders(q, 22, #no(), p as ptr[void], &size as ptr[u32], 0 as ptr[u32]) != 0 {
+                all := (([]u16 { data: p, len: size as usize / 2 }) as str).to_own()
+                lines := all.split('\n')
+                for i in 1..lines.len() {
+                    l := lines.at(i)
+                    k := l.find(":") else { continue }
+                    a.headers.push_back(Header { name: l.substr(0, k as isize).trim().to_own(), value: l.substr(k + 1, l.len as isize).trim().to_own() })
+                }
+            }
+            grt::free(p as ptr[u8])
+        }
+        mut b: [16384]u8
+        for {
+            mut got: u32 = 0
+            if WinHttpReadData(q, &b as ptr[u8], 16384, &got as ptr[u32]) == 0 { return !!Error(#why(u.host)) }
+            if got == 0 { return a }
+            if a.body.len() + got as usize > r.most { return !!Error("the answer is too long") }
+            for i in 0..got as usize { a.body.push_back(b[i]) }
+        }
+    }
+}

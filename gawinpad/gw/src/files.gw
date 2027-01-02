@@ -1,0 +1,114 @@
+// The folder at the left, paths, and what is remembered until the next start.
+module pad
+import core::vector
+import core::map
+import core::sort
+import json
+import os
+
+struct Row { path: str  name: str  depth: i32  dir: bool  open: bool }
+
+const WINDOWS: bool = __MYOS == "Windows"
+
+func absolute(p: str) -> bool { return p.starts_with("/") || p.starts_with("\\") || (p.len > 1 && unit(p, 1) == 58) }
+func full_path(p: str) -> str {
+    if absolute(p) { return p }
+    dir := os::cwd() else { return p }
+    return if p == "." then dir else os::path_join(dir, p)
+}
+func plain_path(p: str) -> str { return if WINDOWS then p.replace("/", "\\").to_lower() else p }
+func same_path(a: str, b: str) -> bool { return plain_path(a) == plain_path(b) }
+func inside(path: str, dir: str) -> bool { return plain_path(path).starts_with(plain_path(dir) + os::sep()) }
+
+func row_before(a: &Row, b: &Row) -> bool { return if a.dir != b.dir then a.dir else a.name.to_lower() < b.name.to_lower() }
+
+// what is in a folder: folders first, by name
+func list(dir: str, depth: i32) -> Vector[Row] {
+    mut v: Vector[Row]
+    entries := os::list_dir(dir) else { return v }
+    for e in entries.as_slice() {
+        if e.name == ".git" || e.name == "." || e.name == ".." { continue }
+        v.push_back(Row { path: os::path_join(dir, e.name), name: e.name.to_own(), depth: depth, dir: e.is_dir, open: false })
+    }
+    core::sort::sort_with(v.as_slice(), row_before)
+    return v
+}
+func add_rows(out: &Vector[Row], dir: str, depth: i32, open: &HashSet[str]) {
+    for r in list(dir, depth).as_slice() {
+        mut x := r
+        x.open = r.dir && open.contains(r.path)
+        out.push_back(x)
+        if x.open && depth < 40 { add_rows(out, r.path, depth + 1, open) }
+    }
+}
+
+// every file in a folder and the folders in it, for "Go to file"; paths from that folder on
+func all_files(dir: str) -> Vector[str] {
+    mut out: Vector[str]
+    mut todo: Vector[str]
+    todo.push_back("")
+    mut i: usize = 0
+    for i < todo.len() && out.len() < 30000 {
+        sub := todo.at(i)
+        i += 1
+        for r in list(if sub.len == 0 then dir else os::path_join(dir, sub), 0).as_slice() {
+            p := if sub.len == 0 then r.name else os::path_join(sub, r.name)
+            if !r.dir { out.push_back(p) }
+            else if r.name != "node_modules" && r.name != "target" && r.name != "__pycache__" { todo.push_back(p) }
+        }
+    }
+    return out
+}
+// how well a path fits to what was typed: its letters in this order; 0: not at all
+func fit(path: str, typed: str) -> i32 {
+    p := path.units()
+    t := typed.units()
+    mut k: usize = 0
+    mut points := 1
+    mut run := 0
+    name := path.len - os::base_name(path).len
+    for i in 0..p.len {
+        if k == t.len { break }
+        if lower(p[i] as u32) == lower(t[k] as u32) {
+            k += 1
+            run += 1
+            points += run * 2
+            if i >= name { points += 3 }
+            if i == name || (i > 0 && !is_word(p[i - 1] as u32)) { points += 6 }
+        } else if t[k] as u32 == 32 { k += 1 }
+        else { run = 0 }
+    }
+    return if k < t.len then 0 else points * 100 - path.len as i32
+}
+
+struct Session {
+    folder: str = ""
+    files: Vector[str]
+    now: i32 = 0
+    dark: bool = true
+    chosen_look: bool = false       // false: as the desktop is
+    text_size: f64 = 14.0
+    side: i32 = 240
+    show_side: bool = true
+    open_folders: Vector[str]
+    recent: Vector[str]
+    release: bool = false
+    bottom_h: i32 = 220
+    project_dir: str = ""
+}
+func config_dir() -> str {
+    own := os::getenv("GAWINPAD_CONFIG") else ""                       // for tests, and for a copy on a USB stick
+    if own.len > 0 { return own }
+    const if __MYOS == "Windows" { return os::path_join(os::getenv("APPDATA") else ".", "Gawin Pad") }
+    home := os::getenv("HOME") else "."
+    const if __MYOS == "MacOS" { return os::path_join(home, "Library/Application Support/Gawin Pad") }
+    return os::path_join(os::getenv("XDG_CONFIG_HOME") else os::path_join(home, ".config"), "gawinpad")
+}
+func load_session() -> Session {
+    text := os::read_text(os::path_join(config_dir(), "session.json")) else { return Session { .. } }
+    return json::decode[Session](text) else { return Session { .. } }
+}
+func save_session(s: &Session) {
+    os::make_dirs(config_dir()) else { return }
+    os::write_text(os::path_join(config_dir(), "session.json"), json::encode(s, indent = 4)) else { }
+}

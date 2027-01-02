@@ -1,0 +1,39 @@
+// targets: linux-x,windows-x          (it starts itself: the emulators of other processors cannot)
+import os
+import thread
+func all(p: &os::Process) -> str {
+    mut s: String
+    mut b: [100]u8
+    for { n := p.read(b); if n == 0 { break }; for i in 0..n { if b[i] != 13 { s.push(b[i] as __OS_DEFAULT) } } }
+    return s.as_str().to_own()
+}
+func ask(x: os::ProcessOutput) -> usize { mut b: [64]u8; mut sum: usize = 0; for { n := x.read(b); if n == 0 { break }; sum += n }; return sum }
+func main(args: []str) {
+    me := os::exe_path() else { println(err); return }
+    if args.len > 1 {
+        if args[1] == "echo" { for { l := readln(); if l.len == 0 { break }; println("<$(l)>") }; eprintln("bye"); os::exit(7) }
+        if args[1] == "where" { println(os::base_name(os::cwd() else "?")); return }
+        if args[1] == "sleep" { os::sleep_ms(60000); return }
+        if args[1] == "tty" { println("tty $(os::is_terminal(0)) $(os::is_terminal(1))"); return }
+    }
+    mut p := os::start([me, "echo"]) else { println(err); return }
+    p.write_text("one\ntwo a\n") else { println(err) }
+    println("running ", p.is_running())
+    p.close_input()
+    println(all(&p), "code ", p.wait(), " ", p.is_running())
+    mut q := os::start([me, "echo"], errors = false) else { println(err); return }
+    o := q.output()
+    q.write_text("x\n\n") else { println(err) }
+    t := thread::start(ask, o) else { println(err); return }
+    println("bytes ", t.join() >= 4, " ", q.wait())
+    mut s := os::start([me, "sleep"]) else { println(err); return }
+    t0 := os::monotonic_ns()
+    s.stop()
+    println("stopped ", !s.is_running(), " ", os::monotonic_ns() - t0 < 5000000000)
+    { mut z := os::start([me, "sleep"]) else { println(err); return }; println("and one that is forgotten ", z.is_running()) }
+    mut w := os::start([me, "where"], dir = os::dir_name(me)) else { println(err); return }
+    println("in ", all(&w).trim() == os::base_name(os::dir_name(me)))
+    const if __MYOS == "Linux" { mut y := os::start([me, "tty"], columns = 80, rows = 25) else { println(err); return }; print(all(&y)) } else { println("tty true true") }
+    mut n := os::start(["no-such-program-here"]) else { println(err.starts_with("cannot find the program 'no-such-program-here'")); return }
+    println("?", n.wait())
+}

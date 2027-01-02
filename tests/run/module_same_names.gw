@@ -1,36 +1,10 @@
-// two modules may declare the same names; module::Name picks one, and each module's own code uses its own
-import "../modules/samename_a"
-import "../modules/samename_b"
-
-func area(s: samename_b::Shape) -> i32 {
-    match s {
-        samename_b::Shape::Circle(r) then return 3 * r * r
-        Shape::Square(w, h) then return w * h
-    }
-}
-
+// the same names in several modules, as different kinds of things: every module means its own, and others mean what they may use
+import "same_names/locks.gw"
+import "same_names/music.gw"
+struct Song { title: str }
 func main() {
-    a := samename_a::make()
-    b := samename_b::make()
-    println(a.describe())
-    println(b.describe())
-    c: samename_b::Point = samename_b::Point::new(4, 5)
-    println(c.y + c.z)
-    d := samename_a::Point::new(9)
-    println(d.x)
-    println(samename_a::LIMIT + samename_b::LIMIT)
-    n: samename_b::Num = samename_b::limit()
-    println(n + i64(samename_a::limit()))
-    m := samename_b::mode()
-    match m {
-        .on then println("on")
-        .off then println("off")
-    }
-    if samename_a::mode() == samename_a::Mode::slow { println("slow") }
-    println(area(samename_b::shape()))
-    println(area(samename_b::Shape::Circle(2)))
-    match samename_a::shape() {
-        samename_a::Shape::Dot then println("dot")
-        samename_a::Shape::Line(len) then println(len)
-    }
+    k: Key = Key::e                         // music's: that of locks is private
+    s: State = State::shut                  // locks'
+    mine := Song { title: "own" }
+    println(k, " ", s, " ", mine.title, " ", music::song().key, " ", locks::key_number())
 }

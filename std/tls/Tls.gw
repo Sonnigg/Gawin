@@ -1,0 +1,349 @@
+module std::tls, tls
+//@CHECKED
+// Encrypted connections:  import tls
+//
+//     mut c := tls::connect("example.com") else { println(err); return }          // port 443
+//     c.write_text("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n") else { return }
+//     answer := c.read_all() else { println(err); return }
+//
+// TLS 1.3 (RFC 8446) with X25519, AES-128-GCM and ChaCha20-Poly1305, all of it in Gawin. The certificate of the server is always checked:
+// that it is for this host, that it is valid now, and that it was signed by someone whom this computer trusts. Servers that only know
+// TLS 1.2 give an error. `http` uses this for https:// on Linux, Android and macOS (Windows: WinHTTP, the browser: fetch).
+// This is young code that no specialist has audited: for secrets that matter much, wait for that or use the system's own.
+
+import core::vector
+import net
+import os
+
+pub struct Secure {
+    s: net::Stream
+    rx: Cipher
+    tx: Cipher
+    rx_secret: Vector[u8]
+    tx_secret: Vector[u8]
+    plain: Vector[u8]           // decrypted, not read yet
+    at: usize
+    held: Vector[u8]            // a piece of a handshake message
+    over: bool
+    clean: bool                 // the other side said goodbye: nothing was cut off
+}
+
+struct #Hand { s: net::Stream  log: Vector[u8]  buf: Vector[u8]  rx: Cipher }
+struct #Record { kind: u8  body: Vector[u8] }
+
+func #read_n(s: &net::Stream, n: usize) -> Vector[u8], !!str {
+    mut v := Vector[u8]::new(n + 1) else { return !!Error("no memory") }
+    mut b: [4096]u8
+    for v.len() < n {
+        want := if n - v.len() < 4096 then n - v.len() else 4096
+        got := s.read(part(b, 0, want)) else { return !!Error(err) }
+        if got == 0 { return !!Error("the connection was cut off") }
+        for i in 0..got { v.push_back(b[i]) }
+    }
+    return v
+}
+func #record(s: &net::Stream, c: &Cipher) -> #Record, !!str {
+    for {
+        head := #read_n(s, 5) else { return !!Error(err) }
+        n := (head.at(3) as usize << 8) | head.at(4) as usize
+        kind := head.at(0)
+        if n > 16640 || kind < 20 || kind > 23 { return !!Error("the server does not speak TLS here") }
+        mut body := #read_n(s, n) else { return !!Error(err) }
+        if kind == 20 { continue }                                          // "change cipher spec": only for old boxes on the way
+        if !c.on { return #Record { kind: kind, body: body } }
+        if kind == 21 && n == 2 { return #Record { kind: kind, body: body } }
+        if kind != 23 || n < 17 { return !!Error("a message that is not encrypted") }
+        d := body.as_slice()
+        if !c.open(head.as_slice(), part(d, 0, n - 16), part(d, n - 16, n)) { return !!Error("a message was changed on its way") }
+        mut end := n - 16
+        for end > 0 && d[end - 1] == 0 { end -= 1 }
+        if end == 0 { return !!Error("an empty message") }
+        return #Record { kind: d[end - 1], body: bytes_of(part(d, 0, end - 1)) }
+    }
+}
+func #alert(b: &Vector[u8]) -> str {
+    n := if b.len() > 1 then b.at(1) as i32 else -1
+    return match n {
+        40 then "the server and this program have no encryption in common"
+        42, 43, 44, 45, 46, 48 then "the server refuses the certificate"
+        70 then "the server only knows older versions of TLS than 1.3"
+        80 then "the server has an internal problem"
+        86 then "the server demands a newer connection"
+        112 then "the server does not know this name"
+        default then "the server broke off (alert $(n))"
+    }
+}
+func #send(s: &net::Stream, c: &Cipher, kind: u8, body: []u8) -> !!str {
+    mut r: Vector[u8]
+    if c.on {
+        n := body.len + 17
+        for b in [23 as u8, 3, 3, (n >> 8) as u8, (n & 255) as u8] { r.push_back(b) }
+        for b in body { r.push_back(b) }
+        r.push_back(kind)
+        d := r.as_slice()
+        tag := c.seal(part(d, 0, 5), part(d, 5, d.len))
+        for b in tag { r.push_back(b) }
+    } else {
+        for b in [kind, 3, 1, (body.len >> 8) as u8, (body.len & 255) as u8] { r.push_back(b) }
+        for b in body { r.push_back(b) }
+    }
+    s.write(r.as_slice()) else { return !!Error(err) }
+}
+func #p16(v: &Vector[u8], n: usize) { v.push_back((n >> 8) as u8); v.push_back((n & 255) as u8) }
+func #put(v: &Vector[u8], d: []u8) { for b in d { v.push_back(b) } }
+
+for *mut h: #Hand => {
+    // the next message of the handshake, with its 4 bytes of head
+    func next() -> Vector[u8], !!str {
+        for {
+            if h.buf.len() >= 4 {
+                n := 4 + ((h.buf.at(1) as usize << 16) | (h.buf.at(2) as usize << 8) | h.buf.at(3) as usize)
+                if n > 200000 { return !!Error("a message that is too long") }
+                if h.buf.len() >= n {
+                    m := bytes_of(part(h.buf.as_slice(), 0, n))
+                    h.buf = bytes_of(part(h.buf.as_slice(), n, h.buf.len()))
+                    return m
+                }
+            }
+            r := #record(&h.s, &h.rx) else { return !!Error(err) }
+            if r.kind == 21 { return !!Error(#alert(&r.body)) }
+            if r.kind != 22 { return !!Error("an unexpected message") }
+            #put(&h.buf, r.body.as_slice())
+        }
+    }
+    func hash() -> Vector[u8] { return sha(256, h.log.as_slice()) }
+}
+
+pub func connect(host: str, port: u16 = 443, timeout: i32 = 30000) -> Secure, !!str {
+    s := net::connect(host, port, timeout) else { return !!Error(err) }
+    return wrap(s, host) else { return !!Error(err) }
+}
+// encrypts a connection that is there already; the other side must show a certificate for `host`
+pub func wrap(s: net::Stream, host: str) -> Secure, !!str {
+    mut secret: [32]u8
+    mut random: [32]u8
+    mut session: [32]u8
+    os::random_bytes(secret) else { return !!Error(err) }
+    os::random_bytes(random) else { return !!Error(err) }
+    os::random_bytes(session) else { return !!Error(err) }
+    mut base: [32]u8
+    base[0] = 9
+    mine := x25519(secret, base)
+    mut h := #Hand { s: s, .. }
+
+    // ---- ClientHello
+    mut e: Vector[u8]
+    name := host.to_utf8()
+    if !net::is_address(host) {
+        #p16(&e, 0); #p16(&e, name.len + 5); #p16(&e, name.len + 3); e.push_back(0); #p16(&e, name.len)
+        #put(&e, name.units())
+    }
+    #put(&e, [0 as u8, 10, 0, 4, 0, 2, 0, 29])                               // groups: X25519
+    #put(&e, [0 as u8, 13, 0, 16, 0, 14, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1])   // signatures (PKCS1 only in certificates)
+    #put(&e, [0 as u8, 43, 0, 3, 2, 3, 4])                                   // TLS 1.3
+    #put(&e, [0 as u8, 51, 0, 38, 0, 36, 0, 29, 0, 32])
+    #put(&e, mine)
+    mut b: Vector[u8]
+    #put(&b, [3 as u8, 3])
+    #put(&b, random)
+    b.push_back(32)
+    #put(&b, session)
+    #put(&b, [0 as u8, 4, 0x13, 0x03, 0x13, 0x01, 1, 0])
+    #p16(&b, e.len())
+    #put(&b, e.as_slice())
+    mut hello: Vector[u8]
+    hello.push_back(1)
+    hello.push_back(0)
+    #p16(&hello, b.len())
+    #put(&hello, b.as_slice())
+    mut nobody := Cipher { .. }
+    #send(&h.s, &nobody, 22, hello.as_slice()) else { return !!Error(err) }
+    #put(&h.log, hello.as_slice())
+
+    // ---- ServerHello
+    m := h.next() else { return !!Error(err) }
+    d := m.as_slice()
+    if d[0] != 2 || d.len < 44 { return !!Error("an unexpected answer") }
+    if d[6] == 0xCF && d[7] == 0x21 && d[8] == 0xAD && d[9] == 0x74 { return !!Error("the server does not know X25519") }
+    mut at := 39 + d[38] as usize
+    if at + 5 > d.len { return !!Error("a damaged answer") }
+    suite := (d[at] as u32 << 8) | d[at + 1] as u32
+    at += 5
+    mut theirs: ?Vector[u8] = none
+    mut modern := false
+    for at + 4 <= d.len {
+        kind := (d[at] as u32 << 8) | d[at + 1] as u32
+        n := (d[at + 2] as usize << 8) | d[at + 3] as usize
+        at += 4
+        if at + n > d.len { return !!Error("a damaged answer") }
+        if kind == 43 && n == 2 && d[at] == 3 && d[at + 1] == 4 { modern = true }
+        if kind == 51 && n == 36 && d[at + 1] == 29 { theirs = bytes_of(part(d, at + 4, at + 36)) }
+        at += n
+    }
+    if !modern { return !!Error("the server only knows older versions of TLS than 1.3") }
+    if suite != 0x1301 && suite != 0x1303 { return !!Error("the server and this program have no encryption in common") }
+    #put(&h.log, d)
+    point := theirs else { return !!Error("the server sent no key") }
+    shared := x25519(secret, point.as_slice())
+    mut any: u8 = 0
+    for x in shared { any = any | x }
+    if any == 0 { return !!Error("the server sent a bad key") }
+    for i in 0..32 as usize { secret[i] = 0 }
+
+    // ---- the keys of the handshake
+    zero: [32]u8
+    empty := sha(256, part(zero, 0, 0))
+    early := hmac(part(zero, 0, 32), zero)
+    derived := expand(early.as_slice(), "derived", empty.as_slice(), 32)
+    hs := hmac(derived.as_slice(), shared)
+    h1 := h.hash()
+    ours := expand(hs.as_slice(), "c hs traffic", h1.as_slice(), 32)
+    its := expand(hs.as_slice(), "s hs traffic", h1.as_slice(), 32)
+    chacha := suite == 0x1303
+    h.rx = new_cipher(chacha, its.as_slice())
+    mut tx := new_cipher(chacha, ours.as_slice())
+
+    // ---- certificate, proof, Finished
+    mut chain: Vector[Cert]
+    mut asked := false
+    mut proved := false
+    for {
+        m2 := h.next() else { return !!Error(err) }
+        x := m2.as_slice()
+        if x[0] == 8 { }                                                    // EncryptedExtensions: nothing that matters here
+        else if x[0] == 13 { asked = true }
+        else if x[0] == 11 {
+            if x.len < 8 { return !!Error("a damaged certificate") }
+            mut i := 5 + x[4] as usize + 3
+            for i + 3 <= x.len {
+                n := (x[i] as usize << 16) | (x[i + 1] as usize << 8) | x[i + 2] as usize
+                i += 3
+                if i + n + 2 > x.len || chain.len() > 20 { return !!Error("a damaged certificate") }
+                c := read_cert(bytes_of(part(x, i, i + n)))
+                if c { chain.push_back(c) } else if chain.len() == 0 { return !!Error("the certificate of the server cannot be read") }
+                i += n
+                i += 2 + ((x[i] as usize << 8) | x[i + 1] as usize)
+            }
+            check(&chain, host) else { return !!Error(err) }
+        } else if x[0] == 15 {
+            if chain.len() == 0 || x.len < 8 { return !!Error("the server has no certificate") }
+            mut what: Vector[u8]
+            for i in 0..64 { what.push_back(32) }
+            label: str[u8] = "TLS 1.3, server CertificateVerify"
+            #put(&what, label.units())
+            what.push_back(0)
+            now := h.hash()
+            #put(&what, now.as_slice())
+            scheme := (x[4] as u32 << 8) | x[5] as u32
+            if !proves(&chain.as_slice()[0].key, scheme, what.as_slice(), part(x, 8, x.len)) { return !!Error("the server cannot prove that the certificate is its own") }
+            proved = true
+        } else if x[0] == 20 {
+            if !proved { return !!Error("the server did not say who it is") }
+            fk := expand(its.as_slice(), "finished", part(zero, 0, 0), 32)
+            now := h.hash()
+            want := hmac(fk.as_slice(), now.as_slice())
+            mut diff: u8 = if x.len == 36 then 0 else 1
+            if diff == 0 { for i in 0..32 as usize { diff = diff | (want.at(i) ^ x[4 + i]) } }
+            if diff != 0 { return !!Error("the handshake was changed on its way") }
+            #put(&h.log, x)
+            break
+        } else { return !!Error("an unexpected message") }
+        #put(&h.log, x)
+    }
+    if h.buf.len() > 0 { return !!Error("an unexpected message") }
+    derived2 := expand(hs.as_slice(), "derived", empty.as_slice(), 32)
+    master := hmac(derived2.as_slice(), zero)
+    h2 := h.hash()
+    ca := expand(master.as_slice(), "c ap traffic", h2.as_slice(), 32)
+    sa := expand(master.as_slice(), "s ap traffic", h2.as_slice(), 32)
+    if asked { none_of_ours: [8]u8 = [11, 0, 0, 4, 0, 0, 0, 0]; #put(&h.log, none_of_ours); #send(&h.s, &tx, 22, none_of_ours) else { return !!Error(err) } }
+    fk := expand(ours.as_slice(), "finished", part(zero, 0, 0), 32)
+    now := h.hash()
+    proof := hmac(fk.as_slice(), now.as_slice())
+    mut fin: Vector[u8]
+    #put(&fin, [20 as u8, 0, 0, 32])
+    #put(&fin, proof.as_slice())
+    #send(&h.s, &tx, 22, fin.as_slice()) else { return !!Error(err) }
+    rx := new_cipher(chacha, sa.as_slice())
+    tx2 := new_cipher(chacha, ca.as_slice())
+    return Secure { s: h.s.take(), rx: rx, tx: tx2, rx_secret: sa, tx_secret: ca, over: false, clean: false, .. }
+}
+
+for *mut c: Secure => {
+    // the next bytes, as many as there are; 0: the end
+    pub func read(buf: []u8) -> usize, !!str {
+        for c.at >= c.plain.len() {
+            if c.over { return 0 }
+            c.more() else { return !!Error(err) }
+        }
+        n := if c.plain.len() - c.at < buf.len then c.plain.len() - c.at else buf.len
+        p := c.plain.as_slice()
+        for i in 0..n { buf[i] = p[c.at + i] }
+        c.at += n
+        return n
+    }
+    func more() -> !!str {
+        head := #read_n(&c.s, 5) else { c.over = true; if err == "the connection was cut off" { return }; return !!Error(err) }
+        n := (head.at(3) as usize << 8) | head.at(4) as usize
+        if n > 16640 { return !!Error("a damaged message") }
+        mut body := #read_n(&c.s, n) else { return !!Error(err) }
+        if head.at(0) == 20 { return }
+        if head.at(0) != 23 || n < 17 { return !!Error("a message that is not encrypted") }
+        d := body.as_slice()
+        if !c.rx.open(head.as_slice(), part(d, 0, n - 16), part(d, n - 16, n)) { c.over = true; return !!Error("a message was changed on its way") }
+        mut end := n - 16
+        for end > 0 && d[end - 1] == 0 { end -= 1 }
+        if end == 0 { return !!Error("an empty message") }
+        kind := d[end - 1]
+        got := part(d, 0, end - 1)
+        if kind == 23 { c.plain = bytes_of(got); c.at = 0 }
+        else if kind == 21 {
+            c.over = true
+            if got.len > 1 && got[1] == 0 { c.clean = true; return }
+            v := bytes_of(got)
+            return !!Error(#alert(&v))
+        } else if kind == 22 {
+            #put(&c.held, got)
+            for c.held.len() >= 4 {
+                size := 4 + ((c.held.at(1) as usize << 16) | (c.held.at(2) as usize << 8) | c.held.at(3) as usize)
+                if size > 100000 { return !!Error("a message that is too long") }
+                if c.held.len() < size { break }
+                if c.held.at(0) == 24 && size == 5 {                         // KeyUpdate
+                    wants := c.held.at(4) == 1
+                    nothing := part(d, 0, 0)
+                    c.rx_secret = expand(c.rx_secret.as_slice(), "traffic upd", nothing, 32)
+                    c.rx = new_cipher(c.rx.chacha, c.rx_secret.as_slice())
+                    if wants {
+                        c.send(22, [24 as u8, 0, 0, 1, 0]) else { return !!Error(err) }
+                        c.tx_secret = expand(c.tx_secret.as_slice(), "traffic upd", nothing, 32)
+                        c.tx = new_cipher(c.tx.chacha, c.tx_secret.as_slice())
+                    }
+                }
+                c.held = bytes_of(part(c.held.as_slice(), size, c.held.len()))
+            }
+        }
+    }
+    func send(kind: u8, body: []u8) -> !!str {
+        mut r := Vector[u8]::new(body.len + 32) else { return !!Error("no memory") }
+        n := body.len + 17
+        for b in [23 as u8, 3, 3, (n >> 8) as u8, (n & 255) as u8] { r.push_back(b) }
+        #put(&r, body)
+        r.push_back(kind)
+        d := r.as_slice()
+        tag := c.tx.seal(part(d, 0, 5), part(d, 5, d.len))
+        for b in tag { r.push_back(b) }
+        c.s.write(r.as_slice()) else { return !!Error(err) }
+    }
+    pub func write(data: []u8) -> !!str {
+        for at := 0 as usize; at < data.len; at += 16000 { c.send(23, part(data, at, if data.len - at < 16000 then data.len else at + 16000)) else { return !!Error(err) } }
+    }
+    pub func write_text(text: str) -> !!str { t := text.to_utf8(); c.write(t.units()) else { return !!Error(err) } }
+    pub func read_all() -> Vector[u8], !!str {
+        mut out: Vector[u8]
+        mut buf: [8192]u8
+        for { n := c.read(buf) else { return !!Error(err) }; if n == 0 { return out }; for i in 0..n { out.push_back(buf[i]) } }
+    }
+    pub func close() { c.send(21, [1 as u8, 0]) else { }; c.s.close(); c.over = true }
+}
+// did the other side say that this was all? (false: it may have been cut off)
+for c: Secure => { pub func complete() -> bool { return c.clean } }

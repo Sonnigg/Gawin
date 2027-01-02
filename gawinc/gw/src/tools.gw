@@ -44,13 +44,13 @@ for *mut c: Compiler => {
     func rec_type(name: Text, pos: u32) {
         if !c.rec.on || c.cur == 0 || pos == 0 { return }
         mut clash: Vector[Text]
-        mut id := c.structs.resolve(name, c.cur_module, c.cur_file, &clash)
+        mut id := if c.meant_elsewhere(&c.structs, name, c.cur_module, c.cur_file) then 0 else c.structs.resolve(name, c.cur_module, c.cur_file, &clash)
         if id != 0 { d := c.ast.structs.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("s", d.file, d.pos, name), 0); return }
-        id = c.enums.resolve(name, c.cur_module, c.cur_file, &clash)
+        id = if c.meant_elsewhere(&c.enums, name, c.cur_module, c.cur_file) then 0 else c.enums.resolve(name, c.cur_module, c.cur_file, &clash)
         if id != 0 { d := c.ast.enums.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("e", d.file, d.pos, name), 0); return }
-        id = c.variants.resolve(name, c.cur_module, c.cur_file, &clash)
+        id = if c.meant_elsewhere(&c.variants, name, c.cur_module, c.cur_file) then 0 else c.variants.resolve(name, c.cur_module, c.cur_file, &clash)
         if id != 0 { d := c.ast.variants.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("v", d.file, d.pos, name), 0); return }
-        id = c.aliases.resolve(name, c.cur_module, c.cur_file, &clash)
+        id = if c.meant_elsewhere(&c.aliases, name, c.cur_module, c.cur_file) then 0 else c.aliases.resolve(name, c.cur_module, c.cur_file, &clash)
         if id != 0 { d := c.ast.aliases.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("a", d.file, d.pos, name), 0); return }
         id = c.find_trait(name, c.cur_module)
         if id != 0 { d := c.ast.traits.at(id); c.rec_ref(c.cur_file, pos, name, rec_key("t", d.file, d.pos, d.name), 0) }

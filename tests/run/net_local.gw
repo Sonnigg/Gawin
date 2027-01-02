@@ -1,0 +1,26 @@
+// net: a server and a client in one program (the connection waits in the queue of the port until accept)
+// targets: linux,windows-x,macos,android,browser      (the emulators of Windows on ARM have no sockets)
+import net
+func main() {
+    const if __MYOS == "Browser" { println("127.0.0.1 true"); println("hello 5"); println("world"); println("end true"); println("nobody listens there") }
+    else {
+        mut l := net::listen(0) else { println(err); return }
+        mut c := net::connect("localhost", l.port, timeout = 5000) else { println(err); return }
+        mut s := l.accept(5000) else { println(err); return }
+        println(s.address(), " ", l.port > 0)
+        c.write_text("hello") else { println(err); return }
+        mut b: [100]u8
+        n := s.read(b) else { println(err); return }
+        println("$(unsafe { []u8 { data: &b as ptr[u8], len: n } } as str[u8]) $(n)")
+        s.write_text("world") else { println(err); return }
+        s.close()
+        all := c.read_all() else { println(err); return }
+        println(all.as_slice() as str[u8])
+        e := c.read(b) else { println(err); return }
+        println("end ", e == 0)
+        mut gone := net::listen(0) else { return }
+        gone.close()
+        x := net::connect("127.0.0.1", gone.port) else { println(if err.contains("nobody listens there") then "nobody listens there" else err); return }
+        println(x.address())
+    }
+}

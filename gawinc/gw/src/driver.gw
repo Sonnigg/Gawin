@@ -2,7 +2,7 @@
 module gawinc
 import core::vector
 
-const VERSION := "0.5.0"
+const VERSION := "0.6.3"
 
 func usage() {
     eprintln("gawinc $(VERSION) - the Gawin compiler")
@@ -39,6 +39,8 @@ func usage() {
     eprintln("  --code-model <m>   LLVM code model, e.g. kernel for a higher-half x86-64 kernel (default: small)")
     eprintln("  --stack-size <n>   the main thread's stack: bytes, or 512K, 8M, 64M (default: 8M everywhere, 1M in the browser;")
     eprintln("                     on Linux it comes from `ulimit -s`, on macOS it is always 8M)")
+    eprintln("  --icon <file.ico>  the icon of the program (Windows)")
+    eprintln("  --windowed         an application with windows (gui, window): Windows opens no console for it (println goes nowhere then)")
     eprintln("  --android-package <id>   the id of an Android app (default: dev.gawin.<name>)")
     eprintln("  --android-label <text>   its name on the phone (default: <name>); the key that signs apps is made the first time")
     eprintln("                     ($GAWIN_ANDROID_KEY, else %LOCALAPPDATA%\\gawin or ~/.gawin/android-debug.key)")
@@ -143,6 +145,8 @@ struct Options {
     stack_size: u64             // bytes of the main thread's stack (0: the default, 8 MiB; 1 MiB in the browser)
     unchecked: bool
     debug: bool
+    windowed: bool              // Windows: no console
+    icon: str                   // Windows: an .ico file for the program
     check: bool
     check_all: bool
     emit_ir: bool
@@ -424,7 +428,11 @@ func link_elf(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> bool 
 // where the library of an `extern "name"` is on a Mac: the system itself, a framework, or a path
 func mac_library(lib: Text) -> Text {
     if lib == "System" || lib == "c" || lib == "m" || lib == "pthread" { return "/usr/lib/libSystem.B.dylib" }
+    if lib == "objc" { return "/usr/lib/libobjc.A.dylib" }
     if lib.contains("/") { return lib }
+    // (their own names, as Apple's linker writes them)
+    if lib == "AppKit" || lib == "Foundation" { return "/System/Library/Frameworks/$(lib).framework/Versions/C/$(lib)" }
+    if lib == "CoreFoundation" || lib == "CoreGraphics" { return "/System/Library/Frameworks/$(lib).framework/Versions/A/$(lib)" }
     c := lib.data[0]
     return if c >= 'A' && c <= 'Z' then "/System/Library/Frameworks/$(lib).framework/$(lib)" else "/usr/lib/lib$(lib).dylib"
 }
@@ -478,7 +486,7 @@ func link_windows(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> b
         libs.push_back(lib)
     }
     mut a: Vector[str]
-    add_all(&a, [o.tool("lld-link"), "/nologo", "/Brepro", "/nodefaultlib", "/subsystem:console", "/entry:__gw_start", "/machine:$(machine)", "/out:$(exe)", obj])
+    add_all(&a, [o.tool("lld-link"), "/nologo", "/Brepro", "/nodefaultlib", "/subsystem:$(if o.windowed then "windows" else "console")", "/entry:__gw_start", "/machine:$(machine)", "/out:$(exe)", obj])
     a.push_back("/stack:$(o.main_stack())")                    // 8 MiB, as on Linux and macOS (Windows would give 1 MiB)
     if o.debug {                                               // a .pdb next to the .exe, with the Gawin visualizers for Visual Studio and WinDbg
         add_all(&a, ["/debug", "/pdb:$(exe.substr(0, exe.len as isize - 4)).pdb"])
@@ -487,9 +495,44 @@ func link_windows(o: &Options, c: &Compiler, work: str, obj: str, exe: str) -> b
     }
     add_all(&a, libs.as_slice())
     add_all(&a, o.links.as_slice())
+    if o.icon.len > 0 {
+        ico := os::read_file(o.icon) else { eprintln("error: cannot read ", o.icon, ": ", err); return false }
+        res := "$(work).res"
+        made := icon_resources(ico) else { eprintln("error: ", o.icon, ": ", err); return false }
+        os::write_file(res, made.as_slice()) else { eprintln("error: cannot write ", res, ": ", err); return false }
+        a.push_back(res)
+    }
     if o.run(&a) == 0 { return true }
     eprintln("error: link failed for ", t.name)
     return false
+}
+
+// the pictures of an .ico file as Windows resources (a .res file): number 1 is the icon of the program
+func icon_resources(ico: []u8) -> Vector[u8], !!str {
+    mut out: Vector[u8]
+    count := if ico.len >= 6 then ico[4] as usize | (ico[5] as usize << 8) else 0
+    if count == 0 || ico.len < 6 + count * 16 || ico[0] != 0 || ico[2] != 1 { return !!Error("this is no .ico file") }
+    resource(&out, 0, 0, ico, 0, 0)
+    mut group: Vector[u8]
+    for i in 0..6 as usize { group.push_back(ico[i]) }
+    for k in 0..count {
+        e := 6 + k * 16
+        mut size: usize = 0
+        mut at: usize = 0
+        for b in 0..4 as usize { size |= ico[e + 8 + b] as usize << (b * 8); at |= ico[e + 12 + b] as usize << (b * 8) }
+        if at > ico.len || size > ico.len - at { return !!Error("this .ico file is cut off") }
+        resource(&out, 3, k + 1, ico, at, size)
+        for i in 0..12 as usize { group.push_back(ico[e + i]) }
+        group.push_back((k + 1) as u8)
+        group.push_back(0)
+    }
+    resource(&out, 14, 1, group.as_slice(), 0, group.len())
+    return out
+}
+func resource(out: &Vector[u8], kind: usize, id: usize, data: []u8, at: usize, size: usize) {
+    for x in [size, 32 as usize, 0xFFFF | (kind << 16), 0xFFFF | (id << 16), 0, if kind == 0 then 0 as usize else 0x04091030, 0, 0] { for b in 0..4 as usize { out.push_back(((x >> (b * 8)) & 255) as u8) } }
+    for i in 0..size { out.push_back(data[at + i]) }
+    for out.len() % 4 != 0 { out.push_back(0) }
 }
 
 // syntax only: report the errors, or show the tree
@@ -514,11 +557,11 @@ pub func command_line(argv: []str) -> i32 {
         a := argv[i]
         i += 1
         if a == "--" { for k in i..argv.len { o.run_args.push_back(argv[k]) }; break }
-        if a == "-o" || a == "--target" || a == "--std" || a == "-I" || a == "--link" || a == "--llvm" || a == "--temp-dir" || a == "--entry" || a == "--linker-script" || a == "--code-model" || a == "--stack-size" || a == "--android-package" || a == "--android-label" {
+        if a == "-o" || a == "--target" || a == "--std" || a == "-I" || a == "--link" || a == "--llvm" || a == "--temp-dir" || a == "--entry" || a == "--linker-script" || a == "--code-model" || a == "--stack-size" || a == "--android-package" || a == "--android-label" || a == "--icon" {
             if i >= argv.len { eprintln("error: missing value for ", a); return 2 }
             v := argv[i]
             i += 1
-            if a == "-o" { o.out = v } else if a == "--target" { o.target = v } else if a == "--std" { o.std_dir = v } else if a == "-I" { o.dirs.push_back(v) }
+            if a == "-o" { o.out = v } else if a == "--icon" { o.icon = v } else if a == "--target" { o.target = v } else if a == "--std" { o.std_dir = v } else if a == "-I" { o.dirs.push_back(v) }
             else if a == "--link" { o.links.push_back(v) } else if a == "--llvm" { o.llvm_dir = v } else if a == "--temp-dir" { o.temp_base = v }
             else if a == "--entry" { o.entry = v } else if a == "--linker-script" { o.linker_script = v }
             else if a == "--android-package" { o.android_package = v.to_utf8() } else if a == "--android-label" { o.android_label = v.to_utf8() }
@@ -541,10 +584,11 @@ pub func command_line(argv: []str) -> i32 {
         else if a == "--unchecked" { o.unchecked = true }
         else if a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Oz" { o.opt = a; opt_given = true }
         else if a == "-g" || a == "--debug" { o.debug = true }
+        else if a == "--windowed" { o.windowed = true }
         else if a == "-h" || a == "--help" { usage(); return 0 }
         else if a == "--version" { println("gawinc ", VERSION); return 0 }
         else if a.starts_with("-") { eprintln("error: unknown option ", a); usage(); return 2 }
-        else if o.input.len == 0 && !saw_command && (a == "build" || a == "run" || a == "check" || a == "version") && !os::file_exists(a) {
+        else if o.input.len == 0 && !saw_command && (a == "build" || a == "run" || a == "check" || a == "version") && !(i == argv.len && os::is_file(a)) {       // (a file of that name only counts when nothing comes after it)
             saw_command = true
             if a == "run" { o.run_after = true } else if a == "check" { o.check = true } else if a == "version" { println("gawinc ", VERSION); return 0 }
         }

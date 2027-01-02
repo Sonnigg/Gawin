@@ -1,0 +1,598 @@
+// A terminal: the program behind it, and what it has written, as the codes of xterm say.
+module pad
+import core::vector
+import canvas
+import gui
+import thread
+import window
+import os
+
+// fg, bg: 0 the usual colour, 1 to 256 one of the palette, 0x1000000 | rgb
+struct Cell { c: u32  fg: u32  bg: u32  look: u32 }                       // look: 1 bold, 2 dim, 4 underlined, 8 reversed, 16 italic
+const BOLD: u32 = 1
+const DIM: u32 = 2
+const UNDER: u32 = 4
+const REVERSED: u32 = 8
+
+struct Pipe { out: os::ProcessOutput  to: thread::Channel[Vector[u8]]  waker: window::Waker }
+func carry(p: Pipe) {
+    mut buf: [16384]u8
+    for {
+        n := p.out.read(buf)
+        if n == 0 { break }
+        mut v := Vector[u8]::new(n) else { break }
+        for i in 0..n { v.push_back(buf[i]) }
+        p.to.send(v)
+        p.waker.wake()
+        mut tries := 0
+        for p.to.len() > 200 && tries < 200 { os::sleep_ms(5); tries += 1 }          // it writes faster than anybody can look
+    }
+    p.waker.wake()
+}
+
+struct Term {
+    program: Vector[os::Process]                   // one, or none
+    threads: Vector[thread::Thread[void]]
+    inbox: Vector[thread::Channel[Vector[u8]]]
+    used: bool                                     // something was started in it
+    code: i32
+    began: u64
+    // ---- the screen
+    cols: usize
+    rows: usize
+    cells: Vector[Cell]                            // rows * cols
+    old: Vector[Cell]                              // what has left at the top, every line old_w wide
+    old_w: usize
+    x: usize
+    y: usize
+    wrap: bool                                     // the line is full: the next letter goes to the next one
+    pen: Cell
+    top: usize                                     // the part that scrolls
+    low: usize
+    kept_x: usize
+    kept_y: usize
+    hidden: bool                                   // the cursor
+    app_keys: bool
+    paste_marks: bool
+    other: Vector[Cell]                            // the usual screen, while a program has the other one
+    on_other: bool
+    other_x: usize
+    other_y: usize
+    // ---- reading
+    state: i32                                     // 0 text, 1 after ESC, 2 in ESC [, 3 in ESC ], 4 one letter to skip
+    args: Vector[i32]
+    mark: u32                                      // ? or > after ESC [
+    utf: u32
+    utf_left: i32
+    // ---- the widget
+    back: usize                                    // so many lines are scrolled back
+    part: f32
+    from: Pos                                      // marked with the mouse; lines count from the first old one
+    to: Pos
+    clicked: ?Place                                // a place in a file that was clicked
+}
+func blank(pen: &Cell) -> Cell { return Cell { c: 32, fg: 0, bg: pen.bg, look: 0 } }
+
+for *mut t: Term => {
+    func clear_all() {
+        mut a: Vector[Cell]
+        mut b: Vector[Cell]
+        t.old = a
+        t.cells = b
+        for i in 0..t.cols * t.rows { t.cells.push_back(Cell { c: 32, .. }) }
+        t.x = 0
+        t.y = 0
+        t.wrap = false
+        t.pen = Cell { c: 32, .. }
+        t.top = 0
+        t.low = if t.rows > 0 then t.rows - 1 else 0
+        t.hidden = false
+        t.app_keys = false
+        t.paste_marks = false
+        t.on_other = false
+        t.state = 0
+        t.back = 0
+        t.from = at(0, 0)
+        t.to = at(0, 0)
+    }
+    func start(argv: []str, dir: str, waker: window::Waker, keep: bool = false) -> bool {
+        t.stop()
+        if t.cols == 0 { t.cols = 100; t.rows = 12; t.clear_all() }
+        if !keep { t.clear_all() }
+        t.used = true
+        t.code = 0
+        t.old_w = t.cols
+        t.began = os::monotonic_ns()
+        mut p := os::start(argv, dir = dir, columns = t.cols as i32, rows = t.rows as i32) else { t.feed_text("\x1b[31m$(err)\x1b[0m\r\n"); return false }
+        c := thread::Channel[Vector[u8]]::new()
+        th := thread::start(carry, Pipe { out: p.output(), to: c.share(), waker: waker }) else { t.feed_text("$(err)\r\n"); return false }
+        t.program.push_back(p)
+        t.threads.push_back(th)
+        t.inbox.push_back(c)
+        return true
+    }
+    func stop() {
+        for i in 0..t.program.len() { t.program.as_slice()[i].stop() }
+        t.forget()
+    }
+    func forget() {
+        mut a: Vector[os::Process]
+        mut b: Vector[thread::Thread[void]]
+        mut c: Vector[thread::Channel[Vector[u8]]]
+        t.program = a
+        t.threads = b
+        t.inbox = c
+    }
+    func is_running() -> bool { return t.program.len() > 0 }
+    // takes what has arrived; true: the program has ended just now
+    func look() -> bool {
+        if t.program.len() == 0 { return false }
+        over := !t.program.as_slice()[0].is_running()                 // (first, so that nothing that it wrote is missed)
+        mut n: usize = 0
+        for n < 400 { v := t.inbox.as_slice()[0].try_receive() else { break }; t.feed(v.as_slice()); n += 1 }
+        if !over { return false }
+        // its last words may still be on their way: the thread ends when there are no more
+        t.code = t.program.as_slice()[0].wait()
+        mut a: Vector[os::Process]
+        mut b: Vector[thread::Thread[void]]
+        t.program = a
+        t.threads = b
+        for { v := t.inbox.as_slice()[0].try_receive() else { break }; t.feed(v.as_slice()) }
+        t.forget()
+        return true
+    }
+    func send(s: str) { if t.program.len() > 0 && s.len > 0 { t.program.as_slice()[0].write_text(s) else { } } }
+
+    func resize(cols: usize, rows: usize) {
+        if cols == t.cols && rows == t.rows || cols < 2 || rows < 1 { return }
+        mut v := Vector[Cell]::new(cols * rows) else { return }
+        // the lines at the bottom stay: what does not fit goes to the old ones
+        gone := if t.y + 1 > rows then t.y + 1 - rows else 0
+        for l in 0..gone { t.keep_line(l) }
+        for r in 0..rows { for c in 0..cols { v.push_back(if r + gone < t.rows && c < t.cols then t.cells.as_slice()[(r + gone) * t.cols + c] else Cell { c: 32, .. }) } }
+        t.cells = v
+        t.cols = cols
+        t.rows = rows
+        t.y -= gone
+        if t.x >= cols { t.x = cols - 1 }
+        t.top = 0
+        t.low = rows - 1
+        t.wrap = false
+        if t.program.len() > 0 { t.program.as_slice()[0].resize(cols as i32, rows as i32) }
+    }
+    func keep_line(r: usize) {
+        if t.old_w == 0 { t.old_w = t.cols }
+        for c in 0..t.old_w { t.old.push_back(if c < t.cols then t.cells.as_slice()[r * t.cols + c] else Cell { c: 32, .. }) }
+        if t.back > 0 { t.back += 1 }
+        if t.old.len() > t.old_w * 6000 {
+            cut := t.old_w * 1000
+            mut v := Vector[Cell]::new(t.old.len()) else { return }
+            for i in cut..t.old.len() { v.push_back(t.old.as_slice()[i]) }
+            t.old = v
+            if t.back > 5000 { t.back = 5000 }
+        }
+    }
+    func erase(from: usize, to: usize) { b := blank(&t.pen); c := t.cells.as_slice(); for i in from..(if to < c.len then to else c.len) { c[i] = b } }
+    func scroll_up(top: usize, n: usize) {
+        if top > t.low { return }
+        k := if n > t.low + 1 - top then t.low + 1 - top else n
+        if top == 0 && t.top == 0 && !t.on_other { for l in 0..k { t.keep_line(l) } }
+        c := t.cells.as_slice()
+        for i in top * t.cols..(t.low + 1 - k) * t.cols { c[i] = c[i + k * t.cols] }
+        t.erase((t.low + 1 - k) * t.cols, (t.low + 1) * t.cols)
+    }
+    func scroll_down(top: usize, n: usize) {
+        if top > t.low { return }
+        k := if n > t.low + 1 - top then t.low + 1 - top else n
+        c := t.cells.as_slice()
+        mut i := (t.low + 1) * t.cols
+        for i > (top + k) * t.cols { i -= 1; c[i] = c[i - k * t.cols] }
+        t.erase(top * t.cols, (top + k) * t.cols)
+    }
+    func down() { if t.y == t.low { t.scroll_up(t.top, 1) } else if t.y + 1 < t.rows { t.y += 1 } }
+
+    func feed_text(s: str) { u := s.to_utf8(); t.feed(u.units()) }
+    func feed(data: []u8) {
+        for b in data {
+            x := b as u32
+            if t.state == 0 && x >= 32 {
+                if x < 128 { t.utf_left = 0; t.letter(x); continue }
+                if x >= 0xC0 { t.utf_left = if x >= 0xF0 then 3 else if x >= 0xE0 then 2 else 1; t.utf = x & (if x >= 0xF0 then 7 as u32 else if x >= 0xE0 then 15 else 31) }
+                else if t.utf_left > 0 { t.utf = (t.utf << 6) | (x & 63); t.utf_left -= 1; if t.utf_left == 0 { t.letter(t.utf) } }
+                continue
+            }
+            if x == 27 && t.state != 3 { t.state = 1; continue }
+            if t.state == 3 {                                              // the title, a link...: up to BEL or ESC \
+                if x == 7 { t.state = 0 } else if x == 27 { t.state = 4 }
+                continue
+            }
+            if x < 32 { t.control(x); continue }
+            if t.state == 4 { t.state = 0; continue }
+            if t.state == 1 { t.escape(x); continue }
+            // ESC [ 1 ; 31 m
+            if x >= 48 && x <= 57 { n := t.args.len() - 1; a := t.args.as_slice(); if a[n] < 100000 { a[n] = a[n] * 10 + (x - 48) as i32 }; continue }
+            if x == 59 || x == 58 { if t.args.len() < 32 { t.args.push_back(0) }; continue }
+            if x >= 60 && x <= 63 { t.mark = x; continue }
+            if x < 64 { t.mark = x; continue }
+            t.state = 0
+            t.command(x)
+        }
+    }
+    func letter(c: u32) {
+        if t.wrap { t.x = 0; t.down(); t.wrap = false }
+        mut cell := t.pen
+        cell.c = c
+        i := t.y * t.cols + t.x
+        if i < t.cells.len() { t.cells.as_slice()[i] = cell }
+        if t.x + 1 < t.cols { t.x += 1 } else { t.wrap = true }
+    }
+    func control(x: u32) {
+        match x {
+            13 then { t.x = 0; t.wrap = false }
+            10, 11, 12 then { t.down(); t.wrap = false }
+            8 then { if t.x > 0 { t.x -= 1 }; t.wrap = false }
+            9 then { t.x = (t.x / 8 + 1) * 8; if t.x >= t.cols { t.x = t.cols - 1 } }
+            default then { }
+        }
+    }
+    func escape(x: u32) {
+        t.state = 0
+        match x {
+            91 then { mut v: Vector[i32]; v.push_back(0); t.args = v; t.mark = 0; t.state = 2 }          // [
+            93, 80, 94, 95 then { t.state = 3 }                                                        // ] P ^ _
+            40, 41, 42, 43, 35, 32, 37 then { t.state = 4 }                                            // ( ) * + # space %
+            55 then { t.kept_x = t.x; t.kept_y = t.y }                                                  // 7
+            56 then { t.x = t.kept_x; t.y = t.kept_y; t.bounds() }                                       // 8
+            68 then { t.down() }
+            69 then { t.x = 0; t.down() }
+            77 then { if t.y == t.top { t.scroll_down(t.top, 1) } else if t.y > 0 { t.y -= 1 } }
+            99 then { t.clear_all() }
+            default then { }
+        }
+    }
+    func bounds() { if t.x >= t.cols { t.x = t.cols - 1 }; if t.y >= t.rows { t.y = t.rows - 1 }; t.wrap = false }
+    func arg(i: usize, other: usize) -> usize { if i >= t.args.len() { return other }; v := t.args.at(i); return if v <= 0 then other else v as usize }
+    func command(x: u32) {
+        n := t.arg(0, 1)
+        row := t.y * t.cols
+        if t.mark == 63 {                                                                            // ?
+            if x == 104 || x == 108 { for a in t.args.clone().as_slice() { t.mode(a, x == 104) } }
+            return
+        }
+        if t.mark != 0 { if t.mark == 62 && x == 99 { t.send("\x1b[>0;0;0c") }; return }
+        match x {
+            65 then { t.y = if t.y > n then t.y - n else 0; t.bounds() }
+            66, 101 then { t.y += n; t.bounds() }
+            67, 97 then { t.x += n; t.bounds() }
+            68 then { t.x = if t.x > n then t.x - n else 0; t.wrap = false }
+            69 then { t.x = 0; t.y += n; t.bounds() }
+            70 then { t.x = 0; t.y = if t.y > n then t.y - n else 0; t.bounds() }
+            71, 96 then { t.x = n - 1; t.bounds() }
+            72, 102 then { t.y = n - 1; t.x = t.arg(1, 1) - 1; t.bounds() }
+            100 then { t.y = n - 1; t.bounds() }
+            74 then {
+                match t.arg(0, 0) {
+                    0 then { t.erase(row + t.x, t.rows * t.cols) }
+                    1 then { t.erase(0, row + t.x + 1) }
+                    3 then { mut v: Vector[Cell]; t.old = v; t.back = 0 }
+                    default then { t.erase(0, t.rows * t.cols) }
+                }
+            }
+            75 then {
+                match t.arg(0, 0) {
+                    0 then { t.erase(row + t.x, row + t.cols) }
+                    1 then { t.erase(row, row + t.x + 1) }
+                    default then { t.erase(row, row + t.cols) }
+                }
+            }
+            76 then { if t.y >= t.top { t.scroll_down(t.y, n) } }
+            77 then { if t.y >= t.top { t.scroll_up_here(n) } }
+            80 then {
+                c := t.cells.as_slice()
+                k := if n > t.cols - t.x then t.cols - t.x else n
+                for i in row + t.x..row + t.cols - k { c[i] = c[i + k] }
+                t.erase(row + t.cols - k, row + t.cols)
+            }
+            64 then {
+                c := t.cells.as_slice()
+                k := if n > t.cols - t.x then t.cols - t.x else n
+                mut i := row + t.cols
+                for i > row + t.x + k { i -= 1; c[i] = c[i - k] }
+                t.erase(row + t.x, row + t.x + k)
+            }
+            88 then { t.erase(row + t.x, if row + t.x + n < row + t.cols then row + t.x + n else row + t.cols) }
+            83 then { t.scroll_up(t.top, n) }
+            84 then { t.scroll_down(t.top, n) }
+            109 then { t.looks() }
+            110 then { if t.arg(0, 0) == 6 { t.send("\x1b[$(t.y + 1);$(t.x + 1)R") } else if t.arg(0, 0) == 5 { t.send("\x1b[0n") } }
+            99 then { t.send("\x1b[?1;2c") }
+            114 then {
+                a := n - 1
+                b := t.arg(1, t.rows) - 1
+                if a < b && b < t.rows { t.top = a; t.low = b } else { t.top = 0; t.low = t.rows - 1 }
+                t.x = 0
+                t.y = 0
+                t.wrap = false
+            }
+            115 then { t.kept_x = t.x; t.kept_y = t.y }
+            117 then { t.x = t.kept_x; t.y = t.kept_y; t.bounds() }
+            default then { }
+        }
+    }
+    func scroll_up_here(n: usize) {                                                                  // lines that are deleted are gone
+        k := if n > t.low + 1 - t.y then t.low + 1 - t.y else n
+        c := t.cells.as_slice()
+        for i in t.y * t.cols..(t.low + 1 - k) * t.cols { c[i] = c[i + k * t.cols] }
+        t.erase((t.low + 1 - k) * t.cols, (t.low + 1) * t.cols)
+    }
+    func mode(m: i32, on: bool) {
+        match m {
+            1 then { t.app_keys = on }
+            25 then { t.hidden = !on }
+            2004 then { t.paste_marks = on }
+            47, 1047, 1049 then {
+                if on == t.on_other { return }
+                if on {
+                    t.other = t.cells.clone()
+                    t.other_x = t.x
+                    t.other_y = t.y
+                    t.on_other = true
+                    t.erase(0, t.rows * t.cols)
+                } else {
+                    t.on_other = false
+                    if t.other.len() == t.cells.len() { t.cells = t.other.clone() } else { t.erase(0, t.rows * t.cols) }
+                    t.x = t.other_x
+                    t.y = t.other_y
+                    t.top = 0
+                    t.low = t.rows - 1
+                    t.bounds()
+                }
+                t.back = 0
+            }
+            default then { }
+        }
+    }
+    func looks() {
+        a := t.args.clone()
+        mut i: usize = 0
+        for i < a.len() {
+            v := a.at(i)
+            i += 1
+            if v == 0 { t.pen = Cell { c: 32, .. } }
+            else if v == 1 { t.pen.look |= BOLD }
+            else if v == 2 { t.pen.look |= DIM }
+            else if v == 3 { t.pen.look |= 16 }
+            else if v == 4 { t.pen.look |= UNDER }
+            else if v == 7 { t.pen.look |= REVERSED }
+            else if v == 22 { t.pen.look = t.pen.look & 28 }
+            else if v == 23 { t.pen.look = t.pen.look & 15 }
+            else if v == 24 { t.pen.look = t.pen.look & 27 }
+            else if v == 27 { t.pen.look = t.pen.look & 23 }
+            else if v >= 30 && v <= 37 { t.pen.fg = (v - 29) as u32 }
+            else if v == 39 { t.pen.fg = 0 }
+            else if v >= 40 && v <= 47 { t.pen.bg = (v - 39) as u32 }
+            else if v == 49 { t.pen.bg = 0 }
+            else if v >= 90 && v <= 97 { t.pen.fg = (v - 81) as u32 }
+            else if v >= 100 && v <= 107 { t.pen.bg = (v - 91) as u32 }
+            else if v == 38 || v == 48 {
+                mut c: u32 = 0
+                if i + 1 < a.len() && a.at(i) == 5 { c = (a.at(i + 1) & 255) as u32 + 1; i += 2 }
+                else if i + 3 < a.len() && a.at(i) == 2 { c = 0x1000000 | ((a.at(i + 1) & 255) as u32 << 16) | ((a.at(i + 2) & 255) as u32 << 8) | (a.at(i + 3) & 255) as u32; i += 4 }
+                else { return }
+                if v == 38 { t.pen.fg = c } else { t.pen.bg = c }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ looking at it
+    func count() -> usize { return (if t.old_w > 0 then t.old.len() / t.old_w else 0) + t.rows }          // lines, with the old ones
+    func cell(line: usize, col: usize) -> Cell {
+        before := if t.old_w > 0 then t.old.len() / t.old_w else 0
+        if line < before { return if col < t.old_w then t.old.as_slice()[line * t.old_w + col] else Cell { c: 32, .. } }
+        i := (line - before) * t.cols + col
+        return if col < t.cols && i < t.cells.len() then t.cells.as_slice()[i] else Cell { c: 32, .. }
+    }
+    func line_text(line: usize) -> str {
+        mut s: String
+        mut end := t.cols
+        for end > 0 && t.cell(line, end - 1).c == 32 { end -= 1 }
+        for c in 0..end { s.push_str(char_text(t.cell(line, c).c)) }
+        return s.as_str().to_own()
+    }
+    func marked() -> bool { return !same(t.from, t.to) }
+    func marked_text() -> str {
+        a := first_of(t.from, t.to)
+        b := last_of(t.from, t.to)
+        mut s: String
+        for l in a.line..b.line + 1 {
+            if l > a.line { s.push_str("\n") }
+            mut line: String
+            lo := if l == a.line then a.col else 0
+            hi := if l == b.line then b.col else t.cols
+            mut end := hi
+            for end > lo && t.cell(l, end - 1).c == 32 { end -= 1 }
+            for c in lo..end { line.push_str(char_text(t.cell(l, c).c)) }
+            s.push_str(line.as_str())
+        }
+        return s.as_str().to_own()
+    }
+    func key_text(k: &gui::Stroke) -> str {
+        lead := if t.app_keys then "\x1bO" else "\x1b["
+        m := 1 + (if k.shift then 1 else 0) + (if k.alt then 2 else 0) + (if k.ctrl then 4 else 0)
+        with := m > 1
+        n := k.key as i32
+        if k.ctrl && !k.alt && n >= window::Key::a as i32 && n <= window::Key::z as i32 { return char_text((n - window::Key::a as i32 + 1) as u32) }
+        if k.alt && !k.ctrl && n >= window::Key::a as i32 && n <= window::Key::z as i32 { return "\x1b$(char_text((n - window::Key::a as i32 + 97) as u32))" }
+        return match k.key {
+            .enter then "\r"
+            .backspace then if k.ctrl then "\x17" else "\x7f"
+            .tab then if k.shift then "\x1b[Z" else "\t"
+            .escape then "\x1b"
+            .up then if with then "\x1b[1;$(m)A" else "$(lead)A"
+            .down then if with then "\x1b[1;$(m)B" else "$(lead)B"
+            .right then if with then "\x1b[1;$(m)C" else "$(lead)C"
+            .left then if with then "\x1b[1;$(m)D" else "$(lead)D"
+            .home then if with then "\x1b[1;$(m)H" else "$(lead)H"
+            .end then if with then "\x1b[1;$(m)F" else "$(lead)F"
+            .insert then "\x1b[2~"
+            .delete then "\x1b[3~"
+            .page_up then "\x1b[5~"
+            .page_down then "\x1b[6~"
+            default then ""
+        }
+    }
+
+    // a place that a program names: path, line and column, 1 is the first. ("  --> src/main.gw:3:14", "src/main.gw:3: error")
+    func place_at(line: usize, col: usize) -> ?Place {
+        s := t.line_text(line)
+        if col >= s.len { return none }
+        mut a := col
+        mut b := col
+        for a > 0 && !is_gap(unit(s, a - 1)) { a -= 1 }
+        for b < s.len && !is_gap(unit(s, b)) { b += 1 }
+        return place_in(part(s, a, b), a, b)
+    }
+
+    func view(ui: &gui::Gui, r: canvas::Rect, where: str) -> gui::Hands {
+        h := ui.widget_at(r, takes_tab = true)
+        size := ui.text_px()
+        f := &ui.mono
+        c := &ui.window.canvas
+        look := &ui.theme
+        dark := is_dark(look)
+        lh := round(f.line_height(size) * 1.15)
+        cw := f.width(size, "0000000000") / 10.0
+        pad := ui.u(8)
+        t.resize((max(2.0, (r.w - pad * 2.0 - ui.u(8)) / cw)) as usize, (max(1.0, (r.h - ui.u(6)) / lh)) as usize)
+
+        // ---- keys
+        for k in h.keys.as_slice() {
+            if (k.ctrl && k.shift && k.key == window::Key::c) || (k.ctrl && !k.shift && k.key == window::Key::c && t.marked()) { ui.window.set_clipboard(t.marked_text()); t.to = t.from; continue }
+            if k.ctrl && k.key == window::Key::v {
+                s := ui.window.clipboard().replace("\r\n", "\r").replace("\n", "\r")
+                t.send(if t.paste_marks then "\x1b[200~$(s)\x1b[201~" else s)
+                t.back = 0
+                continue
+            }
+            if k.shift && k.key == window::Key::page_up { t.back += t.rows - 1; continue }
+            if k.shift && k.key == window::Key::page_down { t.back = if t.back > t.rows - 1 then t.back + 1 - t.rows else 0; continue }
+            s := t.key_text(&k)
+            if s.len > 0 { t.send(s); t.back = 0; t.to = t.from }
+        }
+        if h.typed.len > 0 { t.send(h.typed); t.back = 0; t.to = t.from }
+
+        // ---- the wheel and the bar
+        all := t.count()
+        most := all - t.rows
+        if t.back > most { t.back = most }
+        mut first := most - t.back
+        if t.on_other && h.wheel != 0.0 { for i in 0..3 { t.send(if h.wheel > 0.0 then "\x1b[A" else "\x1b[B") } }
+        else {
+            inner := all as f32 * lh
+            view_h := t.rows as f32 * lh
+            bar := canvas::rect(r.x, r.y, r.w, view_h)
+            at_px := ui.scroll_bar(bar, inner, first as f32 * lh)
+            line := ((at_px / lh + 0.5) as usize)
+            first = if line > most then most else line
+            t.back = most - first
+        }
+
+        // ---- the mouse
+        mut link: Vector[Place]
+        mut link_line: usize = 0
+        if h.x < r.right() - ui.u(12) && (h.hover || h.held) {
+            row := if h.y < r.y + ui.u(4) then 0 as usize else ((h.y - r.y - ui.u(4)) / lh) as usize
+            l := first + (if row >= t.rows then t.rows - 1 else row)
+            x := max(0.0, (h.x - r.x - pad) / cw)
+            near := at(l, if (x + 0.5) as usize > t.cols then t.cols else (x + 0.5) as usize)
+            if (h.hover && !h.held) || (h.clicked && !t.marked()) { z := t.place_at(l, x as usize); if z { link.push_back(z); link_line = l } }
+            if h.pressed { t.from = near; t.to = near } else if h.held { t.to = near }
+            ui.set_cursor(if link.len() > 0 then window::Cursor::hand else window::Cursor::text)
+        }
+
+        // ---- drawing
+        before := c.clip()
+        c.set_clip(before.common(r))
+        c.fill_rect(r.x, r.y, r.w, r.h, look.field)
+        a := first_of(t.from, t.to)
+        b := last_of(t.from, t.to)
+        cur := all - t.rows + t.y
+        for i in 0..t.rows {
+            l := first + i
+            y := round(r.y + ui.u(4) + i as f32 * lh)
+            ty := y + (lh - f.line_height(size)) / 2.0
+            mut k: usize = 0
+            for k < t.cols {
+                // a run of letters that look the same
+                p := t.cell(l, k)
+                on := t.marked() && l >= a.line && l <= b.line && (l > a.line || k >= a.col) && (l < b.line || k < b.col)
+                mut e := k
+                mut s: String
+                mut any := false
+                for e < t.cols {
+                    q := t.cell(l, e)
+                    q_on := t.marked() && l >= a.line && l <= b.line && (l > a.line || e >= a.col) && (l < b.line || e < b.col)
+                    if q.fg != p.fg || q.bg != p.bg || q.look != p.look || q_on != on { break }
+                    if q.c != 32 { any = true }
+                    s.push_str(char_text(q.c))
+                    e += 1
+                }
+                mut fg := term_color(p.fg, look.text, dark, p.look & BOLD != 0)
+                mut bg := if p.bg == 0 then 0 as u32 else term_color(p.bg, look.field, dark, false)
+                if p.look & REVERSED != 0 { x := fg; fg = if bg == 0 then look.field else bg; bg = x }
+                if p.look & DIM != 0 { fg = canvas::mix(fg, look.field, 0.4) }
+                if on { bg = look.select }
+                x0 := r.x + pad + k as f32 * cw
+                if bg != 0 { c.fill_rect(round(x0), y, round(x0 + (e - k) as f32 * cw) - round(x0), lh, bg) }
+                if any { c.text(f, size, x0, ty, s.as_str(), fg); if p.look & BOLD != 0 { c.text(f, size, x0 + 0.4, ty, s.as_str(), fg) } }
+                if p.look & UNDER != 0 { c.fill_rect(x0, y + lh - 2.0, (e - k) as f32 * cw, 1.0, fg) }
+                k = e
+            }
+            if link.len() > 0 && l == link_line { z := link.at(0); c.fill_rect(r.x + pad + z.a as f32 * cw, y + lh - 2.0, (z.b - z.a) as f32 * cw, 1.0, look.accent) }
+            if l == cur && !t.hidden && t.is_running() {
+                x0 := round(r.x + pad + t.x as f32 * cw)
+                if h.focused { c.fill_rect(x0, y, round(cw), lh, canvas::fade(look.text, 0.55)) } else { c.stroke_rect(x0, y, round(cw), lh, 1.0, canvas::fade(look.text, 0.5)) }
+            }
+        }
+        if !t.used { c.text(&ui.font, size, r.x + pad, r.y + ui.u(8), where, look.dim) }
+        c.set_clip(before)
+        t.clicked = none
+        if link.len() > 0 && h.clicked && !t.marked() { t.clicked = link.at(0) }
+        return h
+    }
+}
+struct Place { path: str  line: usize  col: usize  a: usize  b: usize }          // a, b: where it stands in the line of the terminal
+func is_gap(c: u32) -> bool { return c <= 32 || c == 34 || c == 39 || c == 40 || c == 41 || c == 91 || c == 93 || c == 96 }
+func place_in(word0: str, a0: usize, b0: usize) -> ?Place {
+    mut word := word0
+    mut b := b0
+    for word.ends_with(":") || word.ends_with(",") || word.ends_with(".") { word = part(word, 0, word.len - 1); b -= 1 }
+    parts := word.split(':')
+    mut n := parts.len()
+    if n < 2 { return none }
+    mut col: usize = 1
+    last := parts.at(n - 1).to_int() else { return none }
+    mut line := last as usize
+    n -= 1
+    if n >= 2 { x := parts.at(n - 1).to_int() else 0; if x > 0 { line = x as usize; col = last as usize; n -= 1 } }
+    mut path := parts.at(0)
+    for i in 1..n { path = "$(path):$(parts.at(i))" }                    // C:\x.gw
+    if line == 0 || path.find(".") == none { return none }
+    return Place { path: path.to_own(), line: line, col: if col == 0 then 1 else col, a: a0, b: b }
+}
+func char_text(c: u32) -> str { return (c as char).to_str() }
+
+const DARK_16: [16]u32 = [0xFF3B3F4A, 0xFFF0716B, 0xFF8FCB7B, 0xFFE5C07B, 0xFF6EA8FF, 0xFFC792EA, 0xFF5CC8D7, 0xFFC8CCD4, 0xFF6B7280, 0xFFFF8E88, 0xFFA9E094, 0xFFF5D690, 0xFF8FBEFF, 0xFFDDB0F5, 0xFF80DCE8, 0xFFFFFFFF]
+const LIGHT_16: [16]u32 = [0xFF1B1D22, 0xFFC0392B, 0xFF2C7A3B, 0xFF9A6700, 0xFF1D5FD0, 0xFF8A3FC2, 0xFF1A7F93, 0xFF8A909C, 0xFF5A606C, 0xFFD94A3A, 0xFF36934A, 0xFFB27B00, 0xFF2F72E8, 0xFFA052DA, 0xFF2295AC, 0xFF6A707C]
+func term_color(c: u32, usual: u32, dark: bool, bold: bool) -> u32 {
+    if c == 0 { return usual }
+    if c & 0x1000000 != 0 { return 0xFF000000 | (c & 0xFFFFFF) }
+    mut n := c - 1
+    if n < 16 { if bold && n < 8 { n += 8 }; return if dark then DARK_16[n as usize] else LIGHT_16[n as usize] }
+    if n >= 232 { g := 8 + (n - 232) * 10; return 0xFF000000 | (g << 16) | (g << 8) | g }
+    n -= 16
+    r := n / 36
+    g := n / 6 % 6
+    b := n % 6
+    return 0xFF000000 | ((if r > 0 then r * 40 + 55 else 0) << 16) | ((if g > 0 then g * 40 + 55 else 0) << 8) | (if b > 0 then b * 40 + 55 else 0)
+}

@@ -207,6 +207,10 @@ def main():
         edit(mu, t7, 7)
         L = labels(c.request("textDocument/completion", {"textDocument": td(mu), "position": pos_of(t7, 'n.")', 2)})["result"])
         check("completion: none inside strings", L == [], L)
+        for v, line, want in ((71, 'println("a $(p.) b")', "manhattan"), (72, 'println("a $(ad) b")', "add")):
+            t7 = main_text.replace("    println(count + p.manhattan())", "    " + line); edit(mu, t7, v)
+            L = labels(c.request("textDocument/completion", {"textDocument": td(mu), "position": pos_of(t7, line, line.index("$(") + 4)})["result"])
+            check("completion: code in a string, " + line, want in L, L[:30])
 
         t8 = main_text.replace("total := add(1, 2)", "total := add(1, )")
         edit(mu, t8, 8)

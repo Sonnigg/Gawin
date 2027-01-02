@@ -1,0 +1,63 @@
+// Driven by tools/test_gui.py: prints what the widgets report.
+import gui
+import window
+
+func main() {
+    mut ui := gui::open("Test", 600, 560) else { println(err); return }
+    ui.ask_before_close = true
+    ui.theme = gui::light()
+    mut name: str = ""
+    mut code: str = "one\ntwo"
+    mut on := false
+    mut pick: i32 = 0
+    mut kind: i32 = 0
+    mut row: i32 = -1
+    mut v: f64 = 0.0
+    mut n: i32 = 0
+    mut ask := false
+    mut items: Vector[str]
+    for i in 0..1000 { items.push_back("item $(i)") }
+    before := grt::live_allocations()
+    mut asked := 0
+    for ui.frame() {
+        ui.flow()
+        m := ui.menu("File", ["New", "Open\tCtrl+O", "-", "Quit"])
+        if m >= 0 { println("menu $(m)") }
+        k := ui.menu("Edit", ["Cut", "Paste"])
+        if k >= 0 { println("edit $(k)") }
+        ui.new_line()                                                                       // y 44
+        ui.row([0, 0])
+        if ui.text_box(&name, hint = "Name") { println("name '$(name)'") }
+        if ui.submitted() { println("submitted") }
+        if ui.combo(["red", "green", "blue"], &pick) { println("combo $(pick)") }
+        ui.row([0, 0, 0])
+        if ui.button("Button") { println("button") }
+        if ui.checkbox("Check", &on) { println("check $(on)") }
+        ui.disabled(!on)
+        if ui.button("Later") { println("later") }
+        ui.disabled(false)
+        ui.row([0, 0])
+        if ui.radio("A", &kind, 0) { println("radio 0") }
+        if ui.radio("B", &kind, 1) { println("radio 1") }
+        ui.row([0, 0])
+        if ui.slider(&v, 0.0, 1.0) { println("slider $((v * 10.0 + 0.5) as i32)") }
+        if ui.int_slider(&n, 0, 4) { println("int $(n)") }
+        ui.row([0, 0])
+        if ui.list(items.as_slice(), &row, 120) { println("list $(row)") }
+        if ui.text_area(&code, 120, code = true, numbers = true) { println("code '$(code.replace("\n", "/"))'") }
+        ui.begin_scroll(80)
+            for i in 0..8 { if ui.selectable("line $(i)", false) { println("line $(i)") } }
+        ui.end()
+        if ui.button("Ask") { ask = true }
+        if ui.shortcut("ctrl+o") { println("ctrl+o") }
+        if ui.closing() { asked += 1; println("closing"); if asked == 2 { ui.close() } }
+        if ask {
+            ui.begin_dialog("Sure?", 300)
+            if ui.button("Yes") { println("yes"); ask = false }
+            ui.end()
+        }
+    }
+    name = ""
+    code = ""
+    println(if grt::live_allocations() < before + 1200 then "memory fine" else "memory grows: $(grt::live_allocations() - before)")
+}

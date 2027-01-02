@@ -1,0 +1,889 @@
+// The window: menus, the folder, tabs, the find bar and the dialogs.
+module pad
+import core::vector
+import core::map
+import canvas
+import gui
+import window
+import os
+import "doc"
+import "colors"
+import "editor"
+import "files"
+import "server"
+import "terminal"
+import "icon"
+import "ide"
+import "project"
+import thread
+
+const VERSION := "0.2.1"
+const KINDS := "Gawin|*.gw;*.pl|Text|*.txt;*.md|Everything|*.*"
+
+enum Ask { nothing, save, outside, new_file, new_folder, rename, delete, line, file, about, project, hunt, symbol, symbol_name }
+
+struct App {
+    docs: Vector[Doc]
+    tabs: Vector[usize]             // which docs, from left to right
+    now: usize                      // which tab
+    untitled: i32
+    folder: str
+    open_dirs: HashSet[str]
+    rows: Vector[Row]
+    rows_at: u64
+    tree_scroll: f32
+    side: i32
+    show_side: bool
+    find: Find
+    find_focus: bool
+    ask: Ask
+    ask_new: bool                   // the dialog has just opened
+    target: str                     // the path that it is about, or that was clicked with the right button
+    target_dir: bool
+    target_doc: usize
+    name: str                       // what is typed into it
+    problem: str
+    leaving: Vector[usize]          // docs that are about to be closed, and need a question
+    quitting: bool
+    files: Vector[str]              // for "Go to file"
+    hits: Vector[str]
+    hit: i32
+    hits_for: str
+    to_editor: bool                 // the text gets the keyboard
+    no_keys: bool                   // ... but not the key that did it
+    note: str                       // at the bottom
+    note_at: u64
+    checked_at: u64
+    chosen_look: bool
+    title: str
+    recent: Vector[str]             // folders
+    logo: Vector[canvas::Canvas]    // one, or none
+    // ---- the language server
+    waker: Vector[window::Waker]
+    server: Server
+    problems: Vector[Problem]
+    lists: Lists
+    outline: Vector[Symbol]
+    hit_of: Vector[usize]
+    rename_at: Pos
+    menu_at: Pos                    // where the menu of the right button was opened, on a name, on a line with a problem
+    menu_name: bool
+    menu_fix: bool
+    back: Vector[Spot]              // where the caret was before it went far away
+    forward: Vector[Spot]
+    // ---- at the bottom
+    show_bottom: bool
+    bottom_h: i32
+    bottom_tab: i32
+    problem_scroll: f32
+    found: Vector[Hit]
+    found_title: str
+    found_scroll: f32
+    row_hot: isize
+    runner: Term
+    terminal: Term
+    in_terminal: bool               // it has the keyboard
+    to_terminal: bool               // it gets it
+    run_dir: str
+    run_what: str
+    release: i32
+    hunt: Find
+    hunter: Vector[thread::Thread[usize]]
+    hunt_box: Vector[thread::Channel[Hit]]
+    hunt_stop: Vector[thread::Channel[bool]]
+    project_dir: str
+    project_kind: i32
+    project_git: bool
+}
+
+func now_ms() -> u64 { return os::monotonic_ns() / 1000000 }
+func line_icon(c: &canvas::Canvas, x: f32, y: f32, k: f32, open: bool, color: u32) {
+    if open { c.line(x - 3.5 * k, y - 1.5 * k, x, y + 2.0 * k, 1.4 * k, color); c.line(x, y + 2.0 * k, x + 3.5 * k, y - 1.5 * k, 1.4 * k, color) }
+    else { c.line(x - 1.5 * k, y - 3.5 * k, x + 2.0 * k, y, 1.4 * k, color); c.line(x + 2.0 * k, y, x - 1.5 * k, y + 3.5 * k, 1.4 * k, color) }
+}
+// s, cut with ... when it is too long
+func fitting(f: &canvas::Font, size: f32, s: str, room: f32) -> str {
+    if f.width(size, s) <= room { return s }
+    left := room - f.width(size, "…")
+    if left <= 0.0 { return "" }
+    mut n := f.index_at(size, s, left)
+    for n > 0 && f.width_of(size, s, 0, n) > left { n = letter_before(s, n) }
+    return part(s, 0, n) + "…"
+}
+
+for *mut a: App => {
+    func doc() -> &Doc { return &a.docs.as_slice()[a.tabs.at(a.now)] }
+    func any() -> bool { return a.tabs.len() > 0 }
+    func say(s: str) { a.note = s; a.note_at = now_ms() }
+    func begin_ask(k: Ask) { a.ask = k; a.ask_new = true; a.problem = "" }
+
+    // ------------------------------------------------------------ opening and closing
+    func add(d: Doc) {
+        mut k := a.docs.len()
+        for i in 0..a.docs.len() { if !a.docs.as_slice()[i].used { k = i; break } }
+        if k == a.docs.len() { a.docs.push_back(d) } else { a.docs.as_slice()[k] = d }
+        a.tabs.push_back(k)
+        a.now = a.tabs.len() - 1
+        a.to_editor = true
+    }
+    func fresh() {
+        mut d := empty_doc()
+        a.untitled += 1
+        d.number = a.untitled
+        a.add(d)
+    }
+    func open(path: str) -> bool {
+        p := full_path(path)
+        for i in 0..a.tabs.len() { if same_path(a.docs.as_slice()[a.tabs.at(i)].path, p) { a.now = i; a.to_editor = true; return true } }
+        mut d := empty_doc()
+        d.load(p) else { a.say("$(os::base_name(p)) cannot be opened: $(err)"); return false }
+        // an untouched new text makes room
+        if a.any() {
+            o := a.doc()
+            if o.path.len == 0 && !o.dirty() && o.lines.len() == 1 && o.line(0).len == 0 { a.drop_tab(a.now) }
+        }
+        a.add(d)
+        return true
+    }
+    func open_folder(path: str) {
+        p := full_path(path)
+        if !os::is_dir(p) { a.say("$(p) is no folder"); return }
+        a.folder = p
+        a.tree_scroll = 0.0
+        a.show_side = true
+        a.refresh()
+        mut v: Vector[str]
+        v.push_back(p)
+        for x in a.recent.as_slice() { if !same_path(x, p) && v.len() < 8 { v.push_back(x) } }
+        a.recent = v
+        if a.waker.len() > 0 { a.start_server() }
+    }
+    func refresh() {
+        mut v: Vector[Row]
+        if a.folder.len > 0 { add_rows(&v, a.folder, 0, &a.open_dirs) }
+        a.rows = v
+        a.rows_at = now_ms()
+    }
+    func drop_tab(i: usize) {
+        a.forget_doc(&a.docs.as_slice()[a.tabs.at(i)])
+        a.close_lists()
+        a.docs.as_slice()[a.tabs.at(i)] = Doc { used: false, path: "", kind: Lang::plain, .. }
+        mut v: Vector[usize]
+        for k in 0..a.tabs.len() { if k != i { v.push_back(a.tabs.at(k)) } }
+        a.tabs = v
+        if a.now > i || (a.now == a.tabs.len() && a.now > 0) { a.now -= 1 }
+        a.to_editor = true
+    }
+    // closes these tabs, and asks where something would be lost
+    func leave(docs: Vector[usize]) { a.leaving = docs; a.go_on_leaving() }
+    func go_on_leaving() {
+        for a.leaving.len() > 0 {
+            k := a.leaving.at(0)
+            if a.docs.as_slice()[k].used && a.docs.as_slice()[k].dirty() {
+                for i in 0..a.tabs.len() { if a.tabs.at(i) == k { a.now = i } }
+                a.target_doc = k
+                a.begin_ask(Ask::save)
+                return
+            }
+            a.left()
+        }
+    }
+    // the first of them is done: saved, or not wanted
+    func left() {
+        k := a.leaving.at(0)
+        mut rest: Vector[usize]
+        for i in 1..a.leaving.len() { rest.push_back(a.leaving.at(i)) }
+        a.leaving = rest
+        if a.quitting { return }                                        // the tabs are remembered
+        for i in 0..a.tabs.len() { if a.tabs.at(i) == k { a.drop_tab(i); break } }
+    }
+    func stay() { mut nobody: Vector[usize]; a.leaving = nobody; a.quitting = false }
+
+    // ------------------------------------------------------------ saving
+    func save(k: usize, elsewhere: bool) -> bool {
+        d := &a.docs.as_slice()[k]
+        mut path := d.path
+        if path.len == 0 || elsewhere {
+            name := if path.len > 0 then os::base_name(path) else "$(d.name()).gw"
+            path = gui::save_file("Save as", if path.len == 0 && a.folder.len > 0 then os::path_join(a.folder, name) else name, KINDS) else { return false }
+            path = full_path(path)
+            for i in 0..a.docs.len() { if i != k && a.docs.as_slice()[i].used && same_path(a.docs.as_slice()[i].path, path) { a.say("$(os::base_name(path)) is open in another tab"); return false } }
+        } else if d.changed_outside() && d.asked_time == 0 {
+            a.target_doc = k
+            a.begin_ask(Ask::outside)
+            return false
+        }
+        if !same_path(d.path, path) && d.path.len > 0 { a.forget_doc(d); *mut d.known_there = false }
+        d.save(path) else { a.say("$(path) cannot be written: $(err)"); return false }
+        a.sync_docs()
+        a.tell_saved(path)
+        a.say("Saved $(d.name())")
+        a.refresh()
+        return true
+    }
+    func save_all() { for i in 0..a.tabs.len() { k := a.tabs.at(i); if a.docs.as_slice()[k].dirty() && !a.save(k, false) { return } } }
+
+    // files that other programs changed: read again when nothing here would be lost
+    func look_outside() {
+        if now_ms() - a.checked_at < 1000 { return }
+        a.checked_at = now_ms()
+        for i in 0..a.tabs.len() {
+            d := &a.docs.as_slice()[a.tabs.at(i)]
+            if !d.changed_outside() { continue }
+            if !d.dirty() { path := d.path; d.load(path) else { continue }; a.say("$(d.name()) was changed by another program and read again") }
+        }
+        if now_ms() - a.rows_at > 3000 { a.refresh() }
+    }
+
+    // ------------------------------------------------------------ finding
+    func begin_find(replacing: bool) {
+        if !a.any() { return }
+        d := a.doc()
+        if d.marked() && d.low().line == d.high().line { a.find.what = d.text(d.low(), d.high()) }
+        a.find.open = true
+        a.find.replacing = replacing
+        a.find.note = ""
+        a.find_focus = true
+    }
+    func end_find() { a.find.open = false; a.to_editor = true; a.no_keys = true }
+    func find_step(back: bool) {
+        if !a.any() || a.find.what.len == 0 { return }
+        d := a.doc()
+        p := d.find_next(if back then d.low() else d.high(), a.find.what, a.find.exact, a.find.whole, back) else { a.find.note = "Not found"; return }
+        a.find.note = ""
+        *mut d.mark = p
+        *mut d.caret = at(p.line, p.col + a.find.what.len)
+        *mut d.typing = false
+        *mut d.goal = -1.0
+        *mut d.middle = true
+    }
+    // from where the marked text begins, for a search that goes along while it is typed
+    func find_here() { if a.any() { d := a.doc(); *mut d.caret = d.low(); *mut d.mark = d.caret }; a.find_step(false) }
+    func on_match() -> bool {
+        d := a.doc()
+        if !d.marked() || d.low().line != d.high().line { return false }
+        k := find_in(d.line(d.low().line), a.find.what, d.low().col, a.find.exact, a.find.whole) else { return false }
+        return k == d.low().col && d.high().col == k + a.find.what.len
+    }
+    func replace_one() {
+        if !a.any() || a.find.what.len == 0 { return }
+        if a.on_match() { d := a.doc(); d.type_text(a.find.with) }
+        a.find_step(false)
+    }
+    func replace_every() {
+        if !a.any() || a.find.what.len == 0 { return }
+        d := a.doc()
+        n := d.replace_all(a.find.what, a.find.with, a.find.exact, a.find.whole)
+        a.find.note = if n == 0 then "Not found" else if n == 1 then "1 replaced" else "$(n) replaced"
+    }
+
+    // ------------------------------------------------------------ the parts of the window
+    func menus(ui: &gui::Gui) {
+        ui.flow()
+        match ui.menu("File", ["New project...\tCtrl+Shift+N", "New\tCtrl+N", "Open...\tCtrl+O", "Open folder...\tCtrl+Shift+O", "Go to file...\tCtrl+P", "-", "Save\tCtrl+S", "Save as...\tCtrl+Shift+S", "Save all", "-", "Close\tCtrl+W", "Quit"]) {
+            0 then { a.begin_project() }
+            1 then { a.fresh() }
+            2 then { a.ask_open() }
+            3 then { a.ask_folder() }
+            4 then { a.go_to_file() }
+            6 then { if a.any() { a.save(a.tabs.at(a.now), false) } }
+            7 then { if a.any() { a.save(a.tabs.at(a.now), true) } }
+            8 then { a.save_all() }
+            10 then { a.close_tab(a.now) }
+            11 then { a.quit() }
+            default then { }
+        }
+        edit := ui.menu("Edit", ["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find\tCtrl+F", "Replace\tCtrl+H", "Go to line...\tCtrl+G", "Find in files...\tCtrl+Shift+F", "-",
+                                 "Comment or not\tCtrl+Shift+C", "Double the line\tCtrl+D", "Line up\tAlt+Up", "Line down\tAlt+Down"])
+        if edit >= 0 && a.any() { a.edit_command(ui, edit); a.to_editor = (edit < 8 || edit > 11) }
+        code := ui.menu("Code", ["Complete\tCtrl+Space", "Quick fix\tAlt+Enter", "-", "Go to definition\tF12", "Find usages\tShift+F12", "Go to symbol...\tCtrl+F12", "Next problem\tF2", "-", "Rename...\tShift+F6", "Reformat\tCtrl+Alt+L", "-", "Back\tAlt+Left", "Forward\tAlt+Right"])
+        if code >= 0 && a.any() { a.code_command(code); a.to_editor = true }
+        match ui.menu("Run", ["Run\tShift+F10", "Build\tCtrl+F9", "Stop\tCtrl+F2"]) {
+            0 then { a.run("run") }
+            1 then { a.run("build") }
+            2 then { a.stop_run() }
+            default then { }
+        }
+        match ui.menu("View", ["Folder\tCtrl+B", "Terminal\tAlt+F12", "Problems\tAlt+6", "-", "Light", "Dark", "-", "Bigger text\tCtrl++", "Smaller text\tCtrl+-", "Usual size\tCtrl+0"]) {
+            0 then { a.show_side = !a.show_side }
+            1 then { a.toggle_bottom(3) }
+            2 then { a.toggle_bottom(0) }
+            4 then { *mut ui.theme = gui::light(); a.chosen_look = true }
+            5 then { *mut ui.theme = gui::dark(); a.chosen_look = true }
+            7 then { a.resize_text(ui, 1.0) }
+            8 then { a.resize_text(ui, -1.0) }
+            9 then { *mut ui.text_size = 14.0 }
+            default then { }
+        }
+        if ui.menu("Help", ["About Gawin Pad"]) == 0 { a.begin_ask(Ask::about) }
+        ui.new_line()
+    }
+    func code_command(n: i32) {
+        d := a.doc()
+        match n {
+            0 then { a.complete(true) }
+            1 then { a.quick_fix() }
+            3 then { a.to_definition(d.caret) }
+            4 then { a.usages() }
+            5 then { a.symbols() }
+            6 then { a.next_problem(false) }
+            8 then { a.begin_rename() }
+            9 then { a.reformat() }
+            11 then { a.travel(false) }
+            12 then { a.travel(true) }
+            default then { }
+        }
+    }
+    func begin_hunt_dialog() {
+        if a.folder.len == 0 { a.say("Open a folder first"); return }
+        if a.any() { d := a.doc(); if d.marked() && d.low().line == d.high().line { a.hunt.what = d.text(d.low(), d.high()) } }
+        a.begin_ask(Ask::hunt)
+    }
+    func resize_text(ui: &gui::Gui, by: f32) { s := ui.text_size + by; if s >= 8.0 && s <= 40.0 { *mut ui.text_size = s } }
+    func edit_command(ui: &gui::Gui, n: i32) {
+        d := a.doc()
+        match n {
+            0 then { d.step_back() }
+            1 then { d.step_again() }
+            3 then { if d.marked() { ui.window.set_clipboard(d.text(d.low(), d.high())); d.type_text("") } }
+            4 then { if d.marked() { ui.window.set_clipboard(d.text(d.low(), d.high())) } }
+            5 then { s := ui.window.clipboard().replace("\r\n", "\n").replace("\r", "\n"); if s.len > 0 { d.type_text(s) } }
+            6 then { *mut d.mark = at(0, 0); *mut d.caret = d.end() }
+            8 then { a.begin_find(false) }
+            9 then { a.begin_find(true) }
+            10 then { a.name = ""; a.begin_ask(Ask::line) }
+            11 then { a.begin_hunt_dialog() }
+            13 then { sign := comment_sign(d.kind); if sign.len > 0 { d.comment(sign) } }
+            14 then { d.double_rows() }
+            15 then { d.move_rows(false) }
+            16 then { d.move_rows(true) }
+            default then { }
+        }
+    }
+    func ask_open() { p := gui::open_file("Open", KINDS); if p { a.open(p) } }
+    func ask_folder() { p := gui::pick_folder("Open folder"); if p { a.open_folder(p) } }
+    func go_to_file() {
+        if a.folder.len == 0 { a.say("Open a folder first"); return }
+        a.files = all_files(a.folder)
+        a.name = ""
+        a.hits_for = "?"
+        a.begin_ask(Ask::file)
+    }
+    func close_tab(i: usize) { if i < a.tabs.len() { mut v: Vector[usize]; v.push_back(a.tabs.at(i)); a.leave(v) } }
+    func quit() { a.quitting = true; a.leave(a.tabs.clone()) }
+
+    func shortcuts(ui: &gui::Gui) {
+        if ui.shortcut("alt+f12") { a.toggle_bottom(3) }
+        if ui.shortcut("alt+6") { a.toggle_bottom(0) }
+        if ui.shortcut("shift+f10") || ui.shortcut("f5") { a.run("run") }
+        if ui.shortcut("ctrl+f9") { a.run("build") }
+        if ui.shortcut("ctrl+f2") { a.stop_run() }
+        if ui.shortcut("ctrl+shift+f") { a.begin_hunt_dialog() }
+        if ui.shortcut("ctrl+shift+n") { a.begin_project() }
+        if a.in_terminal { return }                                  // the other keys belong to the program in it
+        if ui.shortcut("ctrl+n") { a.fresh() }
+        if ui.shortcut("ctrl+o") { a.ask_open() }
+        if ui.shortcut("ctrl+shift+o") { a.ask_folder() }
+        if ui.shortcut("ctrl+p") { a.go_to_file() }
+        if ui.shortcut("ctrl+b") { a.show_side = !a.show_side }
+        if ui.shortcut("ctrl+plus") { a.resize_text(ui, 1.0) }
+        if ui.shortcut("ctrl+minus") { a.resize_text(ui, -1.0) }
+        if ui.shortcut("ctrl+0") { *mut ui.text_size = 14.0 }
+        if !a.any() { return }
+        if ui.shortcut("ctrl+s") { a.save(a.tabs.at(a.now), false) }
+        if ui.shortcut("ctrl+shift+s") { a.save(a.tabs.at(a.now), true) }
+        if ui.shortcut("ctrl+w") { a.close_tab(a.now); return }
+        if ui.shortcut("ctrl+f") { a.begin_find(false) }
+        if ui.shortcut("ctrl+h") { a.begin_find(true) }
+        if ui.shortcut("ctrl+g") { a.edit_command(ui, 10) }
+        if ui.shortcut("ctrl+shift+c") { a.edit_command(ui, 13) }
+        if ui.shortcut("f3") { a.find_step(false) }
+        if ui.shortcut("shift+f3") { a.find_step(true) }
+        if ui.shortcut("ctrl+space") { a.complete(true) }
+        if ui.shortcut("alt+enter") { a.quick_fix() }
+        if ui.shortcut("f12") { a.to_definition(a.doc().caret) }
+        if ui.shortcut("shift+f12") || ui.shortcut("alt+f7") { a.usages() }
+        if ui.shortcut("ctrl+f12") { a.symbols() }
+        if ui.shortcut("f2") { a.next_problem(false) }
+        if ui.shortcut("shift+f2") { a.next_problem(true) }
+        if ui.shortcut("shift+f6") { a.begin_rename() }
+        if ui.shortcut("ctrl+alt+l") || ui.shortcut("shift+alt+f") { a.reformat() }
+        if ui.shortcut("alt+left") { a.travel(false); return }
+        if ui.shortcut("alt+right") { a.travel(true); return }
+        if ui.shortcut("ctrl+tab") { a.now = (a.now + 1) % a.tabs.len(); a.to_editor = true }
+        if ui.shortcut("ctrl+shift+tab") { a.now = (a.now + a.tabs.len() - 1) % a.tabs.len(); a.to_editor = true }
+        if a.find.open && ui.shortcut("escape") { a.end_find() }
+    }
+
+    func folder_view(ui: &gui::Gui, r: canvas::Rect) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        f := &ui.font
+        size := ui.text_px()
+        rh := round(f.line_height(size) + ui.u(7))
+        c.fill_rect(r.x, r.y, r.w, r.h, t.panel)
+        head := ui.u(34)
+        if a.folder.len == 0 {
+            ui.begin_at(canvas::rect(r.x + ui.u(12), r.y + ui.u(12), r.w - ui.u(24), r.h - ui.u(24)))
+            ui.hint("No folder is open.")
+            if ui.button("Open folder") { a.ask_folder() }
+            ui.end()
+            return
+        }
+        c.text(&ui.bold, size, r.x + ui.u(14), r.y + (head - f.line_height(size)) / 2.0, fitting(&ui.bold, size, os::base_name(a.folder), r.w - ui.u(28)), t.text)
+        view := canvas::rect(r.x, r.y + head, r.w, r.h - head)
+        h := ui.widget_at(view, keyboard = false)
+        inner := rh * a.rows.len() as f32 + ui.u(8)
+        on := h.hover && h.x < view.right() - ui.u(12)
+        hot := if on && h.y - view.y + a.tree_scroll >= 0.0 then ((h.y - view.y + a.tree_scroll) / rh) as usize else 1000000
+        if h.right {
+            if hot < a.rows.len() { x := a.rows.at(hot); a.target = x.path; a.target_dir = x.dir } else { a.target = a.folder; a.target_dir = true }
+        }
+        pick := ui.context_menu(["New file", "New folder", "-", "Rename", "Delete"])
+        if pick >= 0 {
+            root := same_path(a.target, a.folder)
+            match pick {
+                0 then { a.name = ""; a.begin_ask(Ask::new_file) }
+                1 then { a.name = ""; a.begin_ask(Ask::new_folder) }
+                3 then { if !root { a.name = os::base_name(a.target); a.begin_ask(Ask::rename) } }
+                4 then { if !root { a.begin_ask(Ask::delete) } }
+                default then { }
+            }
+        }
+        a.tree_scroll = ui.scroll_bar(view, inner, a.tree_scroll)
+        before := c.clip()
+        c.set_clip(before.common(view))
+        here := if a.any() then a.doc().path else ""
+        first := (a.tree_scroll / rh) as usize
+        mut i := first
+        mut y := round(view.y + i as f32 * rh - a.tree_scroll)
+        for i < a.rows.len() && y < view.bottom() {
+            x := a.rows.at(i)
+            mine := !x.dir && here.len > 0 && same_path(x.path, here)
+            if mine { c.fill_rect(r.x, y, r.w, rh, canvas::fade(t.accent, 0.22)) } else if i == hot { c.fill_rect(r.x, y, r.w, rh, canvas::fade(t.dim, 0.14)) }
+            left := r.x + ui.u(14) + ui.u(14) * x.depth as f32
+            if x.dir { line_icon(c, left + ui.u(3), y + rh / 2.0, ui.scale_of(), x.open, t.dim) }
+            dirty := !x.dir && a.is_dirty(x.path)
+            c.text(f, size, left + ui.u(14), y + (rh - f.line_height(size)) / 2.0, fitting(f, size, x.name, r.right() - left - ui.u(30)), if x.dir || mine then t.text else canvas::mix(t.text, t.dim, 0.35))
+            if dirty { c.fill_circle(r.right() - ui.u(18), y + rh / 2.0, ui.u(3), t.accent) }
+            y += rh
+            i += 1
+        }
+        c.set_clip(before)
+        if h.clicked && hot < a.rows.len() {
+            x := a.rows.at(hot)
+            if x.dir { if x.open { a.open_dirs.remove(x.path) } else { a.open_dirs.insert(x.path) }; a.refresh() }
+            else { a.open(x.path) }
+            ui.redraw()
+        }
+    }
+    func is_dirty(path: str) -> bool {
+        for i in 0..a.tabs.len() { d := &a.docs.as_slice()[a.tabs.at(i)]; if d.path.len == path.len && d.dirty() && same_path(d.path, path) { return true } }
+        return false
+    }
+
+    func tab_bar(ui: &gui::Gui, r: canvas::Rect) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        f := &ui.font
+        size := ui.text_px()
+        h := ui.widget_at(r, keyboard = false)
+        c.fill_rect(r.x, r.y, r.w, r.h, t.back)
+        // as wide as their names, or narrower when there are many
+        mut all: f32 = 0.0
+        for i in 0..a.tabs.len() { all += f.width(size, a.docs.as_slice()[a.tabs.at(i)].name()) + ui.u(48) }
+        k := if all > r.w then r.w / all else 1.0
+        mut x := r.x
+        mut go: i32 = -1
+        mut shut: i32 = -1
+        for i in 0..a.tabs.len() {
+            d := &a.docs.as_slice()[a.tabs.at(i)]
+            name := d.name()
+            w := round((f.width(size, name) + ui.u(48)) * k)
+            b := canvas::rect(x, r.y, w, r.h)
+            over := h.hover && b.contains(h.x, h.y)
+            if i == a.now { c.fill_rect(b.x, b.y, b.w, b.h, t.field); c.fill_rect(b.x, b.y, b.w, ui.u(2), t.accent) }
+            else if over { c.fill_rect(b.x, b.y, b.w, b.h, canvas::fade(t.dim, 0.14)) }
+            c.fill_rect(b.right() - 1.0, b.y + ui.u(8), 1.0, b.h - ui.u(16), t.border)
+            c.text(f, size, b.x + ui.u(14), b.y + (b.h - f.line_height(size)) / 2.0, fitting(f, size, name, b.w - ui.u(40)), if i == a.now then t.text else t.dim)
+            cx := b.right() - ui.u(17)
+            cy := b.y + b.h / 2.0
+            on_x := over && h.x > cx - ui.u(10)
+            if d.dirty() && !on_x { c.fill_circle(cx, cy, ui.u(4), t.accent) }
+            else if over || i == a.now {
+                if on_x { c.fill_round(cx - ui.u(9), cy - ui.u(9), ui.u(18), ui.u(18), ui.u(4), canvas::fade(t.dim, 0.3)) }
+                s := 4.0 * ui.scale_of()
+                c.line(cx - s, cy - s, cx + s, cy + s, 1.4 * ui.scale_of(), t.dim)
+                c.line(cx - s, cy + s, cx + s, cy - s, 1.4 * ui.scale_of(), t.dim)
+            }
+            if h.pressed && over && !on_x { go = i as i32 }
+            if h.clicked && on_x { shut = i as i32 }
+            x += w
+        }
+        if go >= 0 { a.now = go as usize; a.to_editor = true; ui.redraw() }
+        if shut >= 0 { a.close_tab(shut as usize); ui.redraw() }
+    }
+
+    func find_bar(ui: &gui::Gui, r: canvas::Rect) {
+        ui.window.canvas.fill_rect(r.x, r.y, r.w, r.h, ui.theme.panel)
+        ui.begin_at(r.inset(ui.u(6)))
+        ui.row([0, 70, 70, 110, 115, 95, 34])
+        if a.find_focus { ui.focus_next(); a.find_focus = false }
+        if ui.text_box(&a.find.what, hint = "Find") { a.find_here() }
+        if ui.submitted() { a.find_step(ui.key_shift()) }
+        if ui.button("Back") { a.find_step(true) }
+        if ui.button("Next") { a.find_step(false) }
+        ui.checkbox("Match case", &a.find.exact)
+        ui.checkbox("Whole word", &a.find.whole)
+        ui.hint(if a.find.what.len == 0 then "" else a.find.note)
+        if ui.button("×") { a.end_find() }
+        if a.find.replacing {
+            ui.row([0, 90, 110, 34])
+            ui.text_box(&a.find.with, hint = "Replace with")
+            if ui.submitted() || ui.button("Replace") { a.replace_one() }
+            if ui.button("Replace all") { a.replace_every() }
+            ui.hint("")
+        }
+        ui.end()
+    }
+
+    func bottom(ui: &gui::Gui, r: canvas::Rect) {
+        c := &ui.window.canvas
+        t := &ui.theme
+        f := &ui.font
+        size := ui.text_px() * 0.9
+        y := r.y + (r.h - f.line_height(size)) / 2.0
+        c.fill_rect(r.x, r.y, r.w, r.h, t.back)
+        c.fill_rect(r.x, r.y, r.w, 1.0, t.border)
+        mut right := ""
+        if a.any() {
+            d := a.doc()
+            s := d.line(d.caret.line)
+            mut col := 1
+            mut i: usize = 0
+            for i < d.caret.col && i < s.len { i = letter_after(s, i); col += 1 }
+            lang := match d.kind {
+                .gawin then "Gawin"
+                default then "Text"
+            }
+            right = "Line $(d.caret.line + 1), column $(col)     $(if d.crlf then "CRLF" else "LF")     $(lang)"
+        }
+        w := f.width(size, right)
+        c.text(f, size, r.right() - w - ui.u(12), y, right, t.dim)
+        fresh := now_ms() - a.note_at < 6000 && a.note.len > 0
+        left := if fresh then a.note else if a.any() then a.doc().path else ""
+        c.text(f, size, r.x + ui.u(12), y, fitting(f, size, left, r.w - w - ui.u(40)), if fresh then t.text else t.dim)
+        if fresh { ui.redraw_in((6001 - (now_ms() - a.note_at)) as i32) }
+    }
+
+    // ------------------------------------------------------------ dialogs
+    func dialogs(ui: &gui::Gui) {
+        first := a.ask_new
+        a.ask_new = false
+        mut done := false
+        match a.ask {
+            .nothing then { return }
+            .save then {
+                ui.begin_dialog("Save the changes?", 420)
+                ui.label("$(a.docs.as_slice()[a.target_doc].name()) has changes that are not saved.")
+                ui.space()
+                ui.row([0, 0, 0])
+                no := ui.button("Cancel") || ui.shortcut("escape")
+                lose := ui.danger_button("Don't save")
+                if first { ui.focus_next() }
+                if ui.main_button("Save") {
+                    a.ask = Ask::nothing
+                    if a.save(a.target_doc, false) { a.left(); a.go_on_leaving() } else { a.stay() }       // (it may ask something else now)
+                } else if no { a.stay(); done = true }
+                else if lose { a.ask = Ask::nothing; a.left(); a.go_on_leaving() }
+                ui.end()
+            }
+            .outside then {
+                d := &a.docs.as_slice()[a.target_doc]
+                ui.begin_dialog("Another program changed this file", 460)
+                ui.label("$(d.name()) is no longer as it was when it was opened here. Which text should stay?")
+                ui.space()
+                ui.row([0, 0, 0])
+                if first { ui.focus_next() }
+                if ui.button("Cancel") || ui.shortcut("escape") { done = true }
+                else if ui.danger_button("The file's") { path := d.path; d.load(path) else { a.say(err) }; done = true }
+                else if ui.danger_button("Mine") { *mut d.asked_time = 1; done = true; a.save(a.target_doc, false) }
+                ui.end()
+            }
+            .new_file, .new_folder, .rename then {
+                ui.begin_dialog(if a.ask == Ask::rename then "Rename" else if a.ask == Ask::new_file then "New file" else "New folder", 420)
+                if first { ui.focus_next() }
+                ui.text_box(&a.name, hint = "Name")
+                enter := ui.submitted()
+                if a.problem.len > 0 { ui.colored(a.problem, ui.theme.danger) }
+                ui.space()
+                ui.row([0, 0])
+                if ui.button("Cancel") || ui.shortcut("escape") { done = true }
+                else if ui.main_button(if a.ask == Ask::rename then "Rename" else "Create") || enter { done = a.make() }
+                ui.end()
+            }
+            .delete then {
+                ui.begin_dialog("Delete for good?", 440)
+                ui.label("$(os::base_name(a.target)) will be deleted. It does not go to the recycle bin, so it cannot be brought back.")
+                if a.problem.len > 0 { ui.colored(a.problem, ui.theme.danger) }
+                ui.space()
+                ui.row([0, 0])
+                if first { ui.focus_next() }
+                if ui.button("Cancel") || ui.shortcut("escape") { done = true } else if ui.danger_button("Delete") { done = a.delete() }
+                ui.end()
+            }
+            .line then {
+                ui.begin_dialog("Go to line", 320)
+                if first { ui.focus_next() }
+                ui.text_box(&a.name, hint = "1 to $(a.doc().lines.len())")
+                enter := ui.submitted()
+                ui.space()
+                ui.row([0, 0])
+                if ui.button("Cancel") || ui.shortcut("escape") { done = true }
+                else if ui.main_button("Go") || enter {
+                    n := a.name.trim().to_int() else 0
+                    if n > 0 { d := a.doc(); d.go(d.ending_of(at(n as usize - 1, 0)), false); *mut d.middle = true; done = true }
+                }
+                ui.end()
+            }
+            .file then { done = a.file_dialog(ui, first) }
+            .project then { done = a.project_dialog(ui, first) }
+            .hunt then { done = a.hunt_dialog(ui, first) }
+            .symbol then { done = a.symbol_dialog(ui, first) }
+            .symbol_name then {
+                ui.begin_dialog("Rename everywhere", 420)
+                if first { ui.focus_next() }
+                ui.text_box(&a.name, hint = "New name")
+                enter := ui.submitted()
+                ui.space()
+                ui.row([0, 0])
+                if ui.button("Cancel") || ui.shortcut("escape") { done = true }
+                else if (ui.main_button("Rename") || enter) && a.name.trim().len > 0 { a.rename_to(a.name.trim()); done = true }
+                ui.end()
+            }
+            .about then {
+                ui.begin_dialog("Gawin Pad $(VERSION)", 400)
+                ui.label("The editor of Gawin, written in Gawin. No Electron, no web view, no library.")
+                ui.space()
+                if first { ui.focus_next() }
+                if ui.main_button("Nice") || ui.shortcut("escape") { done = true }
+                ui.end()
+            }
+        }
+        if done { a.ask = Ask::nothing; a.to_editor = true; ui.redraw() }
+    }
+    func file_dialog(ui: &gui::Gui, first: bool) -> bool {
+        if a.hits_for != a.name {
+            // the 12 that fit best
+            a.hits_for = a.name
+            mut best: Vector[str]
+            mut points: Vector[i32]
+            for i in 0..a.files.len() {
+                p := a.files.as_slice()[i]
+                n := if a.name.len == 0 then 1 else fit(p, a.name)
+                if n <= 0 || (best.len() == 12 && n <= points.at(11)) { continue }
+                if best.len() < 12 { best.push_back(p); points.push_back(n) } else { best.as_slice()[11] = p; points.as_slice()[11] = n }
+                mut k := best.len() - 1
+                for k > 0 && points.at(k) > points.at(k - 1) {
+                    x := best.at(k); y := points.at(k)
+                    best.as_slice()[k] = best.at(k - 1); points.as_slice()[k] = points.at(k - 1)
+                    best.as_slice()[k - 1] = x; points.as_slice()[k - 1] = y
+                    k -= 1
+                }
+            }
+            a.hit = if best.len() > 0 then 0 else -1
+            a.hits = best
+        }
+        mut done := false
+        ui.begin_dialog("Go to file", 560)
+        if first { ui.focus_next() }
+        n := a.hits.len() as i32
+        if ui.shortcut("down") && a.hit + 1 < n { a.hit += 1 }
+        if ui.shortcut("up") && a.hit > 0 { a.hit -= 1 }
+        ui.text_box(&a.name, hint = "Part of its name")
+        mut go := ui.submitted()
+        if ui.list(a.hits.as_slice(), &a.hit, 330) { go = true }
+        if ui.shortcut("escape") { done = true }
+        if go && a.hit >= 0 && a.hit < n { done = true; a.open(os::path_join(a.folder, a.hits.at(a.hit as usize))) }
+        ui.end()
+        return done
+    }
+
+    // ------------------------------------------------------------ what the menu of the folder does
+    func make() -> bool {
+        name := a.name.trim()
+        if name.len == 0 { return false }
+        for x in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] { if name.contains(x) { a.problem = "A name cannot have $(x) in it"; return false } }
+        dir := if a.ask == Ask::rename || !a.target_dir then os::dir_name(a.target) else a.target
+        path := os::path_join(dir, name)
+        if a.ask == Ask::rename {
+            if name == os::base_name(a.target) { return true }
+            if (os::is_file(path) || os::is_dir(path)) && !same_path(path, a.target) { a.problem = "There is a $(name) already"; return false }
+            os::rename(a.target, path) else { a.problem = err; return false }
+            for i in 0..a.tabs.len() {
+                d := &a.docs.as_slice()[a.tabs.at(i)]
+                if same_path(d.path, a.target) { *mut d.path = path; *mut d.kind = lang_of(path); *mut d.states_ok = 0 }
+                else if inside(d.path, a.target) { *mut d.path = path + part(d.path, a.target.len, d.path.len) }
+            }
+            a.refresh()
+            return true
+        }
+        if os::is_file(path) || os::is_dir(path) { a.problem = "There is a $(name) already"; return false }
+        if a.ask == Ask::new_folder { os::make_dir(path) else { a.problem = err; return false } } else { os::write_text(path, "") else { a.problem = err; return false } }
+        if !same_path(dir, a.folder) { a.open_dirs.insert(dir) }
+        a.refresh()
+        if a.ask == Ask::new_file { a.open(path) }
+        return true
+    }
+    func delete() -> bool {
+        if a.target_dir {
+            os::remove_dir(a.target) else { a.problem = "Only an empty folder can be deleted here ($(err))"; return false }
+        } else {
+            os::remove_file(a.target) else { a.problem = err; return false }
+            // its tab stays when it has changes that were not saved
+            for i in 0..a.tabs.len() { d := &a.docs.as_slice()[a.tabs.at(i)]; if same_path(d.path, a.target) && !d.dirty() { a.drop_tab(i); break } }
+        }
+        a.say("Deleted $(os::base_name(a.target))")
+        a.refresh()
+        return true
+    }
+
+    func welcome(ui: &gui::Gui, r: canvas::Rect) {
+        ui.window.canvas.fill_rect(r.x, r.y, r.w, r.h, ui.theme.field)
+        w := min(ui.u(260), r.w - ui.u(20))
+        ui.begin_at(canvas::rect(round(r.x + (r.w - w) / 2.0), round(r.y + r.h * 0.28), w, r.h))
+        if a.logo.len() > 0 { n := ui.u(64); ui.window.canvas.image_scaled(&a.logo.as_slice()[0], round(r.x + (r.w - w) / 2.0), round(r.y + r.h * 0.28) - n - ui.u(14), n, n) }
+        ui.heading("Gawin Pad")
+        ui.hint("Ready when you are.")
+        ui.space()
+        if ui.main_button("New project") { a.begin_project() }
+        if ui.button("Open folder") { a.ask_folder() }
+        ui.row([0, 0])
+        if ui.button("Open file") { a.ask_open() }
+        if ui.button("New file") { a.fresh() }
+        if a.recent.len() > 0 {
+            ui.space()
+            ui.hint("Recent")
+            mut go := ""
+            for i in 0..(if a.recent.len() > 5 then 5 as usize else a.recent.len()) { p := a.recent.at(i); if ui.selectable(os::base_name(p), false) { go = p }; ui.tooltip(p) }
+            if go.len > 0 { a.open_folder(go) }
+        }
+        ui.end()
+    }
+}
+
+pub func run(args: []str) {
+    was := load_session()
+    mut ui := gui::open("Gawin Pad", 1100, 720) else { eprintln(err); return }
+    ui.ask_before_close = true
+    if was.chosen_look { ui.theme = if was.dark then gui::dark() else gui::light() }
+    if was.text_size >= 8.0 && was.text_size <= 40.0 { ui.text_size = was.text_size as f32 }
+    mut a := App { folder: "", side: if was.side >= 120 && was.side < 900 then was.side else 240, show_side: was.show_side, find: Find { what: "", with: "", note: "", .. }, ask: Ask::nothing, target: "", name: "", problem: "", hits_for: "",
+                   note: "", found_title: "", run_dir: "", run_what: "run", project_dir: was.project_dir, recent: was.recent.clone(), release: if was.release then 1 else 0, bottom_h: if was.bottom_h >= 90 && was.bottom_h < 2000 then was.bottom_h else 220, bottom_tab: 0, server: Server { folder: "", .. }, hunt: Find { what: "", with: "", note: "", .. }, runner: Term { .. }, terminal: Term { .. },
+                   lists: Lists { card: "", call: "", .. }, chosen_look: was.chosen_look, title: "", .. }
+    for d in was.open_folders.as_slice() { a.open_dirs.insert(d) }
+    if args.len > 1 {
+        for i in 1..args.len { p := full_path(args[i]); if os::is_dir(p) { a.open_folder(p) } else { a.open(p) } }
+        if a.folder.len == 0 && was.folder.len > 0 && os::is_dir(was.folder) { a.open_folder(was.folder) }
+    } else {
+        if was.folder.len > 0 && os::is_dir(was.folder) { a.open_folder(was.folder) }
+        for f in was.files.as_slice() { if os::is_file(f) { a.open(f) } }
+        if was.now >= 0 && (was.now as usize) < a.tabs.len() { a.now = was.now as usize }
+        a.show_side = was.show_side
+    }
+    a.waker.push_back(ui.window.waker())
+    set_path()
+    a.start_server()
+    for i in 0..1 { mut logo := canvas::decode_image(ICON) else { break }; ui.window.set_icon(&logo); a.logo.push_back(logo) }
+    a.note = if a.tabs.len() > 0 then "" else a.note
+    for ui.frame() {
+        w := ui.window.canvas.width as f32
+        h := ui.window.canvas.height as f32
+        c := &ui.window.canvas
+        if a.ask == Ask::nothing { a.look_outside() }
+        a.listen_to_server()
+        a.look_at_programs()
+        ui.begin_at(canvas::rect(ui.u(6), ui.u(3), w - ui.u(12), ui.u(40)))
+        a.menus(&ui)
+        ui.end()
+        a.toolbar(&ui, w, round(ui.font.line_height(ui.text_px()) + ui.u(15)))
+        if a.ask == Ask::nothing { a.shortcuts(&ui) }
+        for f in ui.dropped() { if os::is_dir(f) { a.open_folder(f) } else { a.open(f) } }
+
+        size := ui.text_px()
+        line := ui.font.line_height(size)
+        top := round(line + ui.u(15))
+        low := round(line + ui.u(6))
+        mut left: f32 = 0.0
+        if a.show_side {
+            left = min(ui.u(a.side), w * 0.6)
+            a.folder_view(&ui, canvas::rect(0.0, top, left, h - top - low))
+            // the line that can be pulled
+            s := ui.widget_at(canvas::rect(left - ui.u(3), top, ui.u(6), h - top - low), keyboard = false)
+            if s.hover || s.held { ui.set_cursor(window::Cursor::resize_h) }
+            if s.held && !s.pressed { a.side = max(120.0, min(s.x / ui.scale_of(), w / ui.scale_of() * 0.6)) as i32; ui.redraw() }
+            c.fill_rect(left - 1.0, top, 1.0, h - top - low, if s.hover || s.held then ui.theme.accent else ui.theme.border)
+        }
+        mut floor := h - low
+        if a.show_bottom { floor = max(top + ui.u(120), h - low - ui.u(a.bottom_h)) }
+        if a.any() {
+            tabs := round(line + ui.u(14))
+            a.tab_bar(&ui, canvas::rect(left, top, w - left, tabs))
+            mut y := top + tabs
+            if a.any() {
+                if a.find.open {
+                    fh := round(line + ui.u(12)) * (if a.find.replacing then 2.0 else 1.0) + (if a.find.replacing then ui.u(20) else ui.u(12))
+                    a.find_bar(&ui, canvas::rect(left, y, w - left, fh))
+                    y += fh
+                }
+                if a.to_editor && a.ask == Ask::nothing && !a.find_focus { if ui.covered() { ui.redraw() } else { ui.focus_next(); a.to_editor = false } }
+                area := canvas::rect(left, y, w - left, floor - y)
+                before := a.doc().version
+                was_at := a.doc().caret
+                in_front := a.list_clicks(&ui)
+                if a.lists.open && a.doc().marked() { a.lists.open = false }
+                had_list := a.lists.open || a.lists.fixes.len() > 0
+                free := a.whole_name()
+                if !ui.covered() { a.list_keys(&ui) }
+                mut mine: Vector[Problem]
+                for p in a.problems.as_slice() { if p.path == a.doc().path { mine.push_back(p) } }
+                d := a.doc()
+                path := d.path
+                *mut d.list_open = had_list
+                *mut d.enter_free = free
+                e := d.edit(&ui, area, &a.find, a.no_keys, &mine)
+                ran := a.doc().run_line >= 0
+                on_letter := a.doc().mouse_on
+                a.no_keys = false
+                if (e.wheel != 0.0 || e.pressed) && !in_front { a.close_lists() }
+                if e.pressed && e.ctrl && on_letter { a.to_definition(a.doc().caret) }
+                if e.right { a.close_lists(); a.look_under_mouse() }
+                a.text_menu(&ui, &e)
+                if a.any() && a.doc().path == path {
+                    a.after_typing(&ui, &e, before, was_at)
+                    if !ui.covered() && !in_front { a.watch_mouse(&ui, &e) }
+                    a.sync_docs()
+                    a.draw_lists(&ui, area)
+                    a.draw_card(&ui, area)
+                }
+                if ran { a.run("run", path) }
+            }
+        } else { a.find.open = false; a.close_lists(); a.welcome(&ui, canvas::rect(left, top, w - left, floor - top)) }
+        if a.show_bottom { a.bottom_panel(&ui, canvas::rect(left, floor, w - left, h - low - floor)) } else { a.in_terminal = false }
+        a.bottom(&ui, canvas::rect(0.0, h - low, w, low))
+        a.dialogs(&ui)
+
+        if ui.closing() && a.ask == Ask::nothing { a.quit() }
+        if a.quitting && a.leaving.len() == 0 && a.ask == Ask::nothing { break }
+        t := if a.any() then "$(if a.doc().dirty() then "• " else "")$(a.doc().name()) - Gawin Pad" else "Gawin Pad"
+        if t != a.title { a.title = t; ui.window.set_title(t) }
+    }
+    a.server.stop()
+    a.runner.stop()
+    a.terminal.stop()
+    a.end_hunt()
+    mut s := Session { recent: a.recent.clone(), release: a.release == 1, bottom_h: a.bottom_h, project_dir: a.project_dir, folder: a.folder, now: a.now as i32, dark: is_dark(&ui.theme), chosen_look: a.chosen_look, text_size: ui.text_size as f64, side: a.side, show_side: a.show_side, .. }
+    for i in 0..a.tabs.len() { p := a.docs.as_slice()[a.tabs.at(i)].path; if p.len > 0 { s.files.push_back(p) } }
+    for k in a.open_dirs.iter() { s.open_folders.push_back(*k) }
+    save_session(&s)
+}

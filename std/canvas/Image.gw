@@ -1,0 +1,354 @@
+module std::canvas, canvas
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Pictures from files:   img := canvas::load("logo.png") else { println(err); return }     // PNG and BMP
+//                        c.image(&img, 10, 10)        c.image_scaled(&img, 10.0, 10.0, 64.0, 64.0)
+//                        c.save_png("out.png") else { println(err) }
+
+import core::vector
+import os
+//import "Canvas.gw"
+
+pub func load(path: str) -> Canvas, !!str {
+    raw := os::read_file(path) else { return !!Error("$(path): $(err)") }
+    data := raw.to_own()
+    grt::free(raw.ptr)
+    return decode_image(data.as_slice()) else { return !!Error("$(path): $(err)") }
+}
+// a picture that is in memory already (the bytes of a .png or .bmp file)
+pub func decode_image(d: []u8) -> Canvas, !!str {
+    if d.len > 8 && d[0] == 0x89 && d[1] == 0x50 && d[2] == 0x4E && d[3] == 0x47 { return #png(d) }
+    if d.len > 54 && d[0] == 0x42 && d[1] == 0x4D { return #bmp(d) }
+    return !!Error("not a PNG or BMP picture")
+}
+
+func #be32(d: []u8, i: usize) -> u32 { return (d[i] as u32 << 24) | (d[i + 1] as u32 << 16) | (d[i + 2] as u32 << 8) | d[i + 3] as u32 }
+func #le32(d: []u8, i: usize) -> u32 { return (d[i + 3] as u32 << 24) | (d[i + 2] as u32 << 16) | (d[i + 1] as u32 << 8) | d[i] as u32 }
+func #part(d: []u8, from: usize, to: usize) -> []u8 { return unsafe { []u8 { data: d.ptr + from, len: to - from } } }
+const #MOST: u32 = 32768                                  // a side of a picture (a damaged file asks for more)
+const #MOST_PIXELS: u64 = 268435456
+
+// ---------------------------------------------------------------- BMP (24 and 32 bits, not compressed)
+func #bmp(d: []u8) -> Canvas, !!str {
+    at := #le32(d, 10) as usize
+    w := #le32(d, 18)
+    h0 := #le32(d, 22)
+    down := h0 >= 0x80000000                               // rows from the top
+    h := if down then 0 -% h0 else h0
+    bits := (d[28] as u32 | (d[29] as u32 << 8)) as usize
+    if w == 0 || h == 0 || w > #MOST || h > #MOST || w as u64 * h as u64 > #MOST_PIXELS { return !!Error("damaged BMP picture") }
+    if (bits != 24 && bits != 32) || (#le32(d, 30) != 0 && #le32(d, 30) != 3) { return !!Error("BMP pictures need 24 or 32 bits per pixel") }
+    stride := (w as usize * bits / 8 + 3) / 4 * 4
+    if at + stride * h as usize > d.len { return !!Error("damaged BMP picture") }
+    mut c := Canvas::new(w as i32, h as i32)
+    out := c.pixels.as_slice()
+    for y in 0..h as usize {
+        row := at + (if down then y else h as usize - 1 - y) * stride
+        for x in 0..w as usize {
+            p := row + x * bits / 8
+            out[y * w as usize + x] = 0xFF000000 | (d[p + 2] as u32 << 16) | (d[p + 1] as u32 << 8) | d[p] as u32
+        }
+    }
+    return c
+}
+
+// ---------------------------------------------------------------- inflate (RFC 1951)
+struct Bits { d: []u8  at: usize  hold: u32  n: u32  short: bool }
+for *mut b: Bits => {
+    func take(n: u32) -> u32 {
+        for b.n < n {
+            if b.at < b.d.len { b.hold = b.hold | (b.d[b.at] as u32 << b.n); b.at += 1 } else { b.short = true }
+            b.n += 8
+        }
+        v := b.hold & ((1 as u32 << n) - 1)
+        b.hold = b.hold >> n
+        b.n -= n
+        return v
+    }
+}
+struct Codes { count: [16]u16  symbol: [288]u16 }
+func #codes(lens: []u8) -> Codes {
+    mut c := Codes { .. }
+    for l in lens { c.count[l as usize] += 1 }
+    c.count[0] = 0
+    mut at: [16]u16
+    for i in 1..15 as usize { at[i + 1] = at[i] + c.count[i] }
+    for i in 0..lens.len { if lens[i] != 0 { c.symbol[at[lens[i] as usize] as usize] = i as u16; at[lens[i] as usize] += 1 } }
+    return c
+}
+for c: Codes => {
+    func read(b: &Bits) -> i32 {
+        mut code: i32 = 0
+        mut first: i32 = 0
+        mut index: i32 = 0
+        for len in 1..16 as usize {
+            code = code | b.take(1) as i32
+            n := c.count[len] as i32
+            if code - n < first { return c.symbol[(index + code - first) as usize] as i32 }
+            index += n
+            first = (first + n) * 2
+            code = code * 2
+        }
+        return -1
+    }
+}
+const #LEN_BASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const #LEN_MORE: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const #DIST_BASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const #DIST_MORE: [30]u8 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const #ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+func #inflate(d: []u8, most: usize) -> Vector[u8], !!str {
+    bad := "damaged PNG picture"
+    mut out := Vector[u8]::new(most + 1) else { return !!Error("no memory for the picture") }
+    mut b := Bits { d: d, at: 0, hold: 0, n: 0, short: false }
+    for {
+        last := b.take(1)
+        kind := b.take(2)
+        if kind == 0 {
+            b.hold = 0
+            b.n = 0
+            n := b.take(16) as usize
+            b.take(16)
+            if b.at + n > d.len || out.len() + n > most { return !!Error(bad) }
+            for i in 0..n { out.push_back(d[b.at + i]) }
+            b.at += n
+        } else if kind == 3 { return !!Error(bad) }
+        else {
+            mut lens: [320]u8
+            mut nl: usize = 288
+            mut nd: usize = 30
+            if kind == 1 {
+                for i in 0..288 as usize { lens[i] = if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else 8 }
+                for i in 0..30 as usize { lens[288 + i] = 5 }
+            } else {
+                nl = b.take(5) as usize + 257
+                nd = b.take(5) as usize + 1
+                nc := b.take(4) as usize + 4
+                if nl > 286 || nd > 30 { return !!Error(bad) }
+                mut cl: [19]u8
+                for i in 0..nc { cl[#ORDER[i] as usize] = b.take(3) as u8 }
+                cc := #codes(cl)
+                mut i: usize = 0
+                for i < nl + nd {
+                    s := cc.read(&b)
+                    if s < 0 || b.short { return !!Error(bad) }
+                    if s < 16 { lens[i] = s as u8; i += 1; continue }
+                    if s == 16 && i == 0 { return !!Error(bad) }
+                    v: u8 = if s == 16 then lens[i - 1] else 0
+                    times := if s == 16 then b.take(2) + 3 else if s == 17 then b.take(3) + 3 else b.take(7) + 11
+                    if i + times as usize > nl + nd { return !!Error(bad) }
+                    for k in 0..times { lens[i] = v; i += 1 }
+                }
+            }
+                        lit := #codes(#part(lens, 0, nl))
+            dist := #codes(#part(lens, nl, nl + nd))
+            for {
+                s := lit.read(&b)
+                if s < 0 || b.short { return !!Error(bad) }
+                if s < 256 { if out.len() >= most { return !!Error(bad) }; out.push_back(s as u8); continue }
+                if s == 256 { break }
+                k := s as usize - 257
+                if k >= 29 { return !!Error(bad) }
+                n := #LEN_BASE[k] as usize + b.take(#LEN_MORE[k] as u32) as usize
+                ds := dist.read(&b)
+                if ds < 0 || ds >= 30 { return !!Error(bad) }
+                back := #DIST_BASE[ds as usize] as usize + b.take(#DIST_MORE[ds as usize] as u32) as usize
+                if back > out.len() || out.len() + n > most { return !!Error(bad) }
+                for i in 0..n { out.push_back(out.at(out.len() - back)) }
+            }
+        }
+        if last == 1 { return out }
+        if b.short { return !!Error(bad) }
+    }
+}
+
+// ---------------------------------------------------------------- PNG: every colour type and depth, interlaced ones not
+func #png(d: []u8) -> Canvas, !!str {
+    bad := "damaged PNG picture"
+    if d.len < 45 { return !!Error(bad) }
+    w := #be32(d, 16)
+    h := #be32(d, 20)
+    depth := d[24] as usize
+    kind := d[25]
+    if w == 0 || h == 0 || w > #MOST || h > #MOST || w as u64 * h as u64 > #MOST_PIXELS { return !!Error(bad) }
+    if d[28] != 0 { return !!Error("interlaced PNG pictures are not supported") }
+    parts: usize = match kind { 0, 3 then 1  2 then 3  4 then 2  6 then 4  default then 0 }
+    if parts == 0 || (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) { return !!Error(bad) }
+    mut packed: Vector[u8]
+    mut palette: [256]u32
+    mut clear: i64 = -1                                    // the grey or colour that means "nothing"
+    for i in 0..256 as usize { palette[i] = 0xFF000000 }
+    mut at: usize = 8
+    for at + 12 <= d.len {
+        n := #be32(d, at) as usize
+        name := #be32(d, at + 4)
+        from := at + 8
+        if n > d.len || from + n + 4 > d.len { return !!Error(bad) }
+        if name == 0x49444154 { for i in from..from + n { packed.push_back(d[i]) } }                                   // IDAT
+        else if name == 0x504C5445 { for i in 0..(if n / 3 < 256 then n / 3 else 256) { palette[i] = 0xFF000000 | (d[from + i * 3] as u32 << 16) | (d[from + i * 3 + 1] as u32 << 8) | d[from + i * 3 + 2] as u32 } }
+        else if name == 0x74524E53 {                       // tRNS
+            if kind == 3 { for i in 0..(if n < 256 then n else 256) { palette[i] = (palette[i] & 0xFFFFFF) | (d[from + i] as u32 << 24) } }
+            else if kind == 0 && n >= 2 { clear = (d[from] as i64 << 8) | d[from + 1] as i64 }
+            else if kind == 2 && n >= 6 { clear = 0; for i in 0..6 as usize { clear = (clear << 8) | d[from + i] as i64 } }
+        }
+        else if name == 0x49454E44 { break }               // IEND
+        at = from + n + 4
+    }
+    if packed.len() < 6 { return !!Error(bad) }
+    bits := parts * depth
+    step := if bits < 8 then 1 as usize else bits / 8
+    stride := (w as usize * bits + 7) / 8
+    z := packed.as_slice()
+    raw := #inflate(#part(z, 2, z.len), (stride + 1) * h as usize) else { return !!Error(err) }
+    if raw.len() < (stride + 1) * h as usize { return !!Error(bad) }
+    r := raw.as_slice()
+    mut c := Canvas::new(w as i32, h as i32)
+    out := c.pixels.as_slice()
+    for y in 0..h as usize {
+        row := y * (stride + 1) + 1
+        filter := r[row - 1]
+        if filter > 4 { return !!Error(bad) }
+        for i in 0..stride {
+            a: i32 = if i >= step then r[row + i - step] as i32 else 0
+            b: i32 = if y > 0 then r[row + i - stride - 1] as i32 else 0
+            add: i32 = match filter {
+                0 then 0
+                1 then a
+                2 then b
+                3 then (a + b) / 2
+                default then #paeth(a, b, if i >= step && y > 0 then r[row + i - stride - 1 - step] as i32 else 0)
+            }
+            r[row + i] = r[row + i] +% add as u8
+        }
+        for x in 0..w as usize {
+            color: u32 = if depth < 8 then {
+                shift := (8 - depth - (x * depth) % 8) as u8
+                v := (r[row + x * depth / 8] >> shift) as u32 & ((1 as u32 << depth as u32) - 1)
+                (if kind == 3 then palette[v as usize] else if v as i64 == clear then 0 else #gray(v * 255 / ((1 as u32 << depth as u32) - 1), 255))
+            } else {
+                p := row + x * step
+                e := depth / 8                             // 16 bits: the upper 8 are enough
+                match kind {
+                    3 then palette[r[p] as usize]
+                    0 then if #is_clear(r, p, step, clear) then 0 else #gray(r[p] as u32, 255)
+                    4 then #gray(r[p] as u32, r[p + e] as u32)
+                    2 then if #is_clear(r, p, step, clear) then 0 else 0xFF000000 | (r[p] as u32 << 16) | (r[p + e] as u32 << 8) | r[p + 2 * e] as u32
+                    default then (r[p + 3 * e] as u32 << 24) | (r[p] as u32 << 16) | (r[p + e] as u32 << 8) | r[p + 2 * e] as u32
+                }
+            }
+            out[y * w as usize + x] = color
+        }
+    }
+    return c
+}
+func #gray(v: u32, a: u32) -> u32 { return (a << 24) | (v << 16) | (v << 8) | v }
+func #is_clear(r: []u8, p: usize, step: usize, clear: i64) -> bool {
+    if clear < 0 { return false }
+    mut v: i64 = 0
+    for i in 0..step {
+        if step == 1 || step == 3 { v = v << 8 }            // (tRNS always has 16 bits for each part)
+        v = (v << 8) | r[p + i] as i64
+    }
+    return v == clear
+}
+func #paeth(a: i32, b: i32, c: i32) -> i32 {
+    p := a + b - c
+    pa := if p > a then p - a else a - p
+    pb := if p > b then p - b else b - p
+    pc := if p > c then p - c else c - p
+    return if pa <= pb && pa <= pc then a else if pb <= pc then b else c
+}
+
+func #crc_table() -> [256]u32 {
+    mut t: [256]u32
+    for n in 0..256 as usize { mut c := n as u32; for k in 0..8 { c = if (c & 1) != 0 then 0xEDB88320 ^ (c >> 1) else c >> 1 }; t[n] = c }
+    return t
+}
+const #CRC := #crc_table()
+
+func #put32(v: &Vector[u8], n: u32) { for i in 0..4 as u32 { v.push_back(((n >> (24 - i * 8)) & 255) as u8) } }
+func #chunk(out: &Vector[u8], name: str[u8], body: []u8) {
+    #put32(out, body.len as u32)
+    from := out.len()
+    for u in name.units() { out.push_back(u) }
+    for b in body { out.push_back(b) }
+    mut crc: u32 = 0xFFFFFFFF
+    for b in #part(out.as_slice(), from, out.len()) { crc = #CRC[((crc ^ b as u32) & 255) as usize] ^ (crc >> 8) }
+    #put32(out, crc ^ 0xFFFFFFFF)
+}
+for c: Canvas => {
+    // the bytes of a .png file
+    pub func to_png() -> Vector[u8] {
+        mut out: Vector[u8]
+        for b in [0x89 as u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { out.push_back(b) }
+        mut head: Vector[u8]
+        #put32(&head, c.width as u32)
+        #put32(&head, c.height as u32)
+        for b in [8 as u8, 6, 0, 0, 0] { head.push_back(b) }
+        #chunk(&out, "IHDR", head.as_slice())
+        // rows as they are, packed by runs of the same byte (enough for windows and drawings)
+        mut raw := Vector[u8]::new((c.width as usize * 4 + 1) * c.height as usize + 1) else { panic("no memory for the picture") }
+        px := c.pixels.as_slice()
+        for y in 0..c.height as usize {
+            raw.push_back(if y == 0 then 0 else 2)          // the difference to the row above: mostly zeros
+            for x in 0..c.width as usize {
+                p := px[y * c.width as usize + x]
+                q := if y == 0 then 0 as u32 else px[(y - 1) * c.width as usize + x]
+                raw.push_back(((p >> 16) & 255) as u8 -% ((q >> 16) & 255) as u8)
+                raw.push_back(((p >> 8) & 255) as u8 -% ((q >> 8) & 255) as u8)
+                raw.push_back((p & 255) as u8 -% (q & 255) as u8)
+                raw.push_back((p >> 24) as u8 -% (q >> 24) as u8)
+            }
+        }
+        z := #deflate(raw.as_slice())
+        #chunk(&out, "IDAT", z.as_slice())
+        mut nothing: Vector[u8]
+        #chunk(&out, "IEND", nothing.as_slice())
+        return out
+    }
+    pub func save_png(path: str) -> !!str {
+        d := c.to_png()
+        os::write_file(path, d.as_slice()) else { return !!Error("$(path): $(err)") }
+    }
+}
+
+struct Out { v: Vector[u8]  hold: u32  n: u32 }
+for *mut o: Out => {
+    func bits(v: u32, n: u32) {
+        o.hold = o.hold | (v << o.n)
+        o.n += n
+        for o.n >= 8 { o.v.push_back((o.hold & 255) as u8); o.hold = o.hold >> 8; o.n -= 8 }
+    }
+    func huff(code: u32, n: u32) { for i in 0..n { o.bits((code >> (n - 1 - i)) & 1, 1) } }        // codes go in from their first bit
+    func literal(s: u32) {
+        if s < 144 { o.huff(48 + s, 8) } else if s < 256 { o.huff(400 + s - 144, 9) } else if s < 280 { o.huff(s - 256, 7) } else { o.huff(192 + s - 280, 8) }
+    }
+}
+// zlib data with the fixed codes; repeats are looked for one pixel back only
+func #deflate(d: []u8) -> Vector[u8] {
+    mut o := Out { hold: 0, n: 0, .. }
+    o.v.push_back(0x78)
+    o.v.push_back(0x01)
+    o.bits(1, 1)
+    o.bits(1, 2)
+    mut i: usize = 0
+    for i < d.len {
+        mut n: usize = 0
+        if i >= 4 { for n < 258 && i + n < d.len && d[i + n] == d[i + n - 4] { n += 1 } }
+        if n >= 3 {
+            mut k: usize = 28
+            for #LEN_BASE[k] as usize > n { k -= 1 }
+            o.literal(257 + k as u32)
+            o.bits((n - #LEN_BASE[k] as usize) as u32, #LEN_MORE[k] as u32)
+            o.huff(3, 5)                                    // distance 4
+            i += n
+        } else { o.literal(d[i] as u32); i += 1 }
+    }
+    o.literal(256)
+    if o.n > 0 { o.bits(0, 8 - o.n) }
+    mut a: u32 = 1
+    mut b: u32 = 0
+    for x in d { a = (a + x as u32) % 65521; b = (b + a) % 65521 }
+    #put32(&o.v, (b << 16) | a)
+    return o.v.clone()
+}

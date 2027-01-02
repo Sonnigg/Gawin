@@ -1,0 +1,392 @@
+module std::http, http
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Web pages and web services:  import http
+//
+//     r := http::get("https://example.com") else { println(err); return }
+//     println(r.status, " ", r.text())
+//
+//     mut q := http::request("POST", "https://example.com/api")
+//     q.header("Authorization", "Bearer ...")
+//     q.json(user.to_json())
+//     r := q.send() else { println(err); return }
+//     if r.ok() { user := json::decode[User](r.text()) else { ... } }
+//
+// An error is when there was no answer; an answer like 404 is a Response with that status. send() waits for the whole answer (in a
+// program with windows: in a `thread`). Redirects are followed. A server for small things and for tests: serve().
+//
+// Windows: WinHTTP. The browser: fetch (only what the other site allows). Linux, Android, macOS: `net` and `tls`; there the variables
+// http_proxy, https_proxy and no_proxy are respected.
+
+import core::vector
+import os
+const if __MYOS != "Browser" && __MYOS != "None" { import net }
+const if __MYOS == "Linux" || __MYOS == "MacOS" { import tls }
+
+pub struct Header { pub: name: str  value: str }
+
+pub struct Request {
+    pub:
+    method: str
+    url: str                    // for serve(): the path, "/users?page=2"
+    headers: Vector[Header]
+    body: Vector[u8]
+    timeout: i32                // milliseconds, for every step
+    follow: i32                 // how many redirects are followed
+    most: usize                 // a longer answer is an error (256 MiB)
+}
+pub struct Response {
+    pub:
+    status: i32
+    headers: Vector[Header]
+    body: Vector[u8]
+    url: str                    // where the answer came from, after redirects
+}
+
+pub func request(method: str, url: str) -> Request { return Request { method: method.to_upper(), url: url.to_own(), timeout: 30000, follow: 10, most: 268435456, .. } }
+pub func get(url: str) -> Response, !!str { mut r := request("GET", url); return r.send() else { return !!Error(err) } }
+pub func post(url: str, body: str, kind: str = "application/json") -> Response, !!str {
+    mut r := request("POST", url)
+    r.header("Content-Type", kind)
+    r.text(body)
+    return r.send() else { return !!Error(err) }
+}
+// text for a url:  "a b&c" -> "a%20b%26c"
+pub func escape(s: str) -> str {
+    mut r: str = ""
+    for b in s.to_utf8().units() {
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 { r = "$(r)$(b as char)" }
+        else { r = "$(r)%$(digit(b >> 4))$(digit(b & 15))" }
+    }
+    return r
+}
+func digit(x: u8) -> char { return (if x < 10 then 48 + x else 55 + x) as char }
+pub func unescape(s: str) -> str {
+    t := s.to_utf8()
+    u := t.units()
+    mut v: Vector[u8]
+    mut i: usize = 0
+    for i < u.len {
+        if u[i] == 37 && i + 2 < u.len && hex(u[i + 1]) < 16 && hex(u[i + 2]) < 16 { v.push_back(hex(u[i + 1]) * 16 + hex(u[i + 2])); i += 3; continue }
+        v.push_back(if u[i] == 43 then 32 else u[i])
+        i += 1
+    }
+    return as_text(v.as_slice())
+}
+func hex(c: u8) -> u8 { return if c >= 48 && c <= 57 then c - 48 else if c >= 97 && c <= 102 then c - 87 else if c >= 65 && c <= 70 then c - 55 else 99 }
+func as_text(d: []u8) -> str { return (d as str[u8]).to_own().to_str() }
+func find(h: &Vector[Header], name: str) -> ?str { n := name.to_lower(); for x in h.as_slice() { if x.name.to_lower() == n { return x.value } }; return none }
+
+for *mut r: Request => {
+    // replaces a header of the same name
+    pub func header(name: str, value: str) {
+        for i in 0..r.headers.len() { if r.headers.as_slice()[i].name.to_lower() == name.to_lower() { r.headers.as_slice()[i].value = value.to_own(); return } }
+        r.headers.push_back(Header { name: name.to_own(), value: value.to_own() })
+    }
+    // what is sent, as UTF-8
+    pub func text(s: str) { mut v: Vector[u8]; for b in s.to_utf8().units() { v.push_back(b) }; r.body = v }
+    pub func json(s: str) { r.header("Content-Type", "application/json"); r.text(s) }
+    pub func send() -> Response, !!str {
+        for h in r.headers.as_slice() { if bad(h.name) || bad(h.value) || h.name.len == 0 || h.name.contains(":") { return !!Error("the header '$(h.name)' has characters that are not allowed") } }
+        if bad(r.method) || r.method.contains(" ") { return !!Error("'$(r.method)' is no method") }
+        const if __MYOS == "Browser" { return sys_send(&r) else { return !!Error(err) } }
+        else { return r.send_on() else { return !!Error(err) } }
+    }
+}
+const if __MYOS != "Browser" { for *mut r: Request => {
+    func send_on() -> Response, !!str {
+        mut left := r.follow
+        for {
+            a := sys_send(&r) else { return !!Error(err) }
+            if left <= 0 || (a.status != 301 && a.status != 302 && a.status != 303 && a.status != 307 && a.status != 308) { return a }
+            to := find(&a.headers, "Location") else { return a }
+            old := parse_url(r.url) else { return !!Error(err) }
+            next := join(&old, to)
+            new := parse_url(next) else { return !!Error(err) }
+            if old.secure && !new.secure { return !!Error("$(r.url) leads to $(next), which is not encrypted") }
+            if new.host != old.host || new.port != old.port {                // secrets are for the one they were meant for
+                mut keep: Vector[Header]
+                for h in r.headers.as_slice() { n := h.name.to_lower(); if n != "authorization" && n != "cookie" { keep.push_back(h) } }
+                r.headers = keep
+            }
+            if a.status == 303 || (a.status <= 302 && r.method == "POST") { r.method = "GET"; mut nothing: Vector[u8]; r.body = nothing }
+            r.url = next
+            left -= 1
+        }
+    }
+} }
+func bad(s: str) -> bool { for u in s.units() { if u < 32 || u == 127 { return true } }; return false }
+
+for r: Response => {
+    pub func ok() -> bool { return r.status >= 200 && r.status < 300 }
+    pub func text() -> str { return as_text(r.body.as_slice()) }
+    pub func header(name: str) -> ?str { return find(&r.headers, name) }
+}
+for r: Request => {
+    // for serve(): the path without what follows `?`, and a value of that
+    pub func path() -> str { q := r.url.find("?") else { return unescape(r.url.replace("+", "%2B")) }; return unescape(r.url.substr(0, q as isize).replace("+", "%2B")) }
+    pub func query(name: str) -> ?str {
+        q := r.url.find("?") else { return none }
+        for part in r.url.substr(q + 1, r.url.len as isize).split('&').as_slice() {
+            eq := part.find("=") else part.len
+            if unescape(part.substr(0, eq as isize)) == name { return if eq < part.len then unescape(part.substr(eq + 1, part.len as isize)) else "" }
+        }
+        return none
+    }
+    pub func content() -> str { return as_text(r.body.as_slice()) }
+}
+
+// ================================================================ urls
+struct Url { secure: bool  host: str  port: u16  path: str }
+func parse_url(url: str) -> Url, !!str {
+    low := url.to_lower()
+    secure := low.starts_with("https://")
+    if !secure && !low.starts_with("http://") { return !!Error("'$(url)' does not begin with http:// or https://") }
+    if bad(url) || url.contains(" ") { return !!Error("'$(url)' has characters that are not allowed (http::escape)") }
+    rest := url.substr(if secure then 8 else 7, url.len as isize)
+    mut end := rest.len
+    for c in ["/", "?", "#"] { at := rest.find(c) else { continue }; if at < end { end = at } }
+    mut host := rest.substr(0, end as isize)
+    if host.contains("@") { return !!Error("a name and password in the url are not supported: use the header Authorization") }
+    mut port: u16 = if secure then 443 else 80
+    colon := host.rfind(":")
+    if colon != none {
+        n := host.substr(colon + 1, host.len as isize).to_int() else { return !!Error("'$(url)': the port is no number") }
+        if n < 1 || n > 65535 { return !!Error("'$(url)': there is no port $(n)") }
+        port = n as u16
+        host = host.substr(0, colon as isize)
+    }
+    if host.len == 0 { return !!Error("'$(url)' names no computer") }
+    mut path := rest.substr(end, rest.len as isize)
+    hash := path.find("#")
+    if hash != none { path = path.substr(0, hash as isize) }
+    if !path.starts_with("/") { path = "/" + path }
+    mut plain: str = ""                                                     // ä in a path is sent as %C3%A4
+    for b in path.to_utf8().units() { plain = if b < 128 then "$(plain)$(b as char)" else "$(plain)%$(digit(b >> 4))$(digit(b & 15))" }
+    return Url { secure: secure, host: host.to_lower(), port: port, path: plain }
+}
+func join(old: &Url, to: str) -> str {
+    if to.to_lower().starts_with("http://") || to.to_lower().starts_with("https://") { return to }
+    scheme := if old.secure then "https:" else "http:"
+    if to.starts_with("//") { return "$(scheme)$(to)" }
+    root := "$(scheme)//$(old.host):$(old.port)"
+    if to.starts_with("/") { return "$(root)$(to)" }
+    q := old.path.find("?") else old.path.len
+    path := old.path.substr(0, q as isize)
+    slash := path.rfind("/") else 0
+    // a/b/../c -> a/c
+    end := to.find("?") else to.len
+    mut parts: Vector[str]
+    for x in "$(path.substr(1, slash as isize + 1))$(to.substr(0, end as isize))".split('/').as_slice() {
+        if x == "." { continue }
+        if x != ".." { parts.push_back(x); continue }
+        mut fewer: Vector[str]
+        for i in 0..(if parts.len() > 0 then parts.len() - 1 else 0) { fewer.push_back(parts.at(i)) }
+        parts = fewer
+    }
+    mut r: str = root
+    for x in parts.as_slice() { r = "$(r)/$(x)" }
+    return "$(r)$(to.substr(end, to.len as isize))"
+}
+
+// ================================================================ the protocol (HTTP/1.1)
+const if __MYOS != "Browser" && __MYOS != "None" {
+    struct Wire {
+        plain: Vector[net::Stream]              // one of the two has one
+        safe: Vector[Safe]
+        buf: Vector[u8]
+        at: usize
+    }
+    const if __MYOS == "Linux" || __MYOS == "MacOS" { type Safe = tls::Secure } const else { type Safe = net::Stream }
+
+    for *mut w: Wire => {
+        func fill() -> bool, !!str {                                        // false: the end
+            mut b: [16384]u8
+            mut n: usize = 0
+            if w.safe.len() > 0 { n = w.safe.as_slice()[0].read(b) else { return !!Error(err) } }
+            else if w.plain.len() > 0 { n = w.plain.as_slice()[0].read(b) else { return !!Error(err) } }
+            if w.at > 0 && w.at == w.buf.len() { mut fresh: Vector[u8]; w.buf = fresh; w.at = 0 }
+            for i in 0..n { w.buf.push_back(b[i]) }
+            return n > 0
+        }
+        func write(d: []u8) -> !!str {
+            if w.safe.len() > 0 { w.safe.as_slice()[0].write(d) else { return !!Error(err) } }
+            else if w.plain.len() > 0 { w.plain.as_slice()[0].write(d) else { return !!Error(err) } }
+        }
+        func line() -> str, !!str {
+            mut v: Vector[u8]
+            for {
+                if w.at >= w.buf.len() { more := w.fill() else { return !!Error(err) }; if !more { return !!Error("the connection was cut off") } }
+                b := w.buf.as_slice()[w.at]
+                w.at += 1
+                if b == 10 { break }
+                if v.len() > 65536 { return !!Error("a header that is too long") }
+                if b != 13 { v.push_back(b) }
+            }
+            return as_text(v.as_slice())
+        }
+        func take(n: usize, out: &Vector[u8]) -> !!str {
+            mut left := n
+            for left > 0 {
+                if w.at >= w.buf.len() { more := w.fill() else { return !!Error(err) }; if !more { return !!Error("the answer was cut off") } }
+                b := w.buf.as_slice()
+                k := if b.len - w.at < left then b.len - w.at else left
+                for i in 0..k { out.push_back(b[w.at + i]) }
+                w.at += k
+                left -= k
+            }
+        }
+        func headers() -> Vector[Header], !!str {
+            mut v: Vector[Header]
+            for {
+                l := w.line() else { return !!Error(err) }
+                if l.len == 0 { return v }
+                if v.len() > 500 { return !!Error("too many headers") }
+                c := l.find(":") else { continue }
+                v.push_back(Header { name: l.substr(0, c as isize).trim().to_own(), value: l.substr(c + 1, l.len as isize).trim().to_own() })
+            }
+        }
+        func body(h: &Vector[Header], to_the_end: bool, most: usize) -> Vector[u8], !!str {
+            mut out: Vector[u8]
+            coding := find(h, "Transfer-Encoding") else ""
+            if coding.to_lower().contains("chunked") {
+                for {
+                    l := w.line() else { return !!Error(err) }
+                    mut n: usize = 0
+                    mut digits := 0
+                    for u in l.to_utf8().units() { x := hex(u); if x > 15 { break }; n = n * 16 + x as usize; digits += 1; if n > most { return !!Error("the answer is too long") } }
+                    if digits == 0 { return !!Error("a damaged answer") }
+                    if n == 0 { w.headers() else { return !!Error(err) }; return out }
+                    if out.len() + n > most { return !!Error("the answer is too long") }
+                    w.take(n, &out) else { return !!Error(err) }
+                    w.line() else { return !!Error(err) }
+                }
+            }
+            length := find(h, "Content-Length")
+            if length != none {
+                n := length.to_int() else { return !!Error("a damaged answer") }
+                if n < 0 { return !!Error("a damaged answer") }
+                if n as u64 > most as u64 { return !!Error("the answer is too long ($(n) bytes)") }
+                w.take(n as usize, &out) else { return !!Error(err) }
+                return out
+            }
+            if !to_the_end { return out }
+            for {
+                b := w.buf.as_slice()
+                for i in w.at..b.len { out.push_back(b[i]) }
+                w.at = b.len
+                if out.len() > most { return !!Error("the answer is too long") }
+                more := w.fill() else { return !!Error(err) }
+                if !more { return out }
+            }
+        }
+    }
+    func add(v: &Vector[u8], s: str) { for b in s.to_utf8().units() { v.push_back(b) } }
+
+    // ================================================================ a server
+    // `answer` is called for every request, one after the other. Only programs of this computer can ask, unless everyone is true.
+    //     func answer(r: &http::Request) -> http::Response {
+    //         if r.path() == "/hello" { return http::reply("Hello $(r.query("name") else "you")!") }
+    //         return http::reply("not found", status = 404)
+    //     }
+    //     func main() { http::serve(8080, answer) else { println(err) } }
+    pub func serve(port: u16, answer: func(&Request) -> Response, everyone: bool = false) -> !!str {
+        mut l := net::listen(port, everyone) else { return !!Error(err) }
+        for { serve_one(&l, answer) else { continue } }
+    }
+    // the same for a port that you opened: answers one request
+    pub func serve_one(l: &net::Listener, answer: func(&Request) -> Response) -> !!str {
+        s := l.accept(5000) else { return !!Error(err) }
+        mut w := Wire { at: 0, .. }
+        w.plain.push_back(s)
+        first := w.line() else { return !!Error(err) }
+        parts := first.split(' ')
+        if parts.len() != 3 || !parts.at(2).starts_with("HTTP/1") { return !!Error("no request") }
+        mut r := request(parts.at(0), parts.at(1))
+        r.headers = w.headers() else { return !!Error(err) }
+        mut a := Response { status: 400, url: "", .. }
+        mut good := true
+        r.body = w.body(&r.headers, false, 67108864) else { good = false; mut nothing: Vector[u8]; nothing }
+        if good { a = answer(&r) }
+        mut out: Vector[u8]
+        add(&out, "HTTP/1.1 $(a.status) $(reason(a.status))\r\n")
+        for h in a.headers.as_slice() { if !bad(h.name) && !bad(h.value) { add(&out, "$(h.name): $(h.value)\r\n") } }
+        add(&out, "Content-Length: $(a.body.len())\r\nConnection: close\r\n\r\n")
+        if r.method != "HEAD" { for b in a.body.as_slice() { out.push_back(b) } }
+        w.write(out.as_slice()) else { return !!Error(err) }
+    }
+    func reason(n: i32) -> str { return match n { 200 then "OK"  201 then "Created"  204 then "No Content"  301 then "Moved Permanently"  302 then "Found"  400 then "Bad Request"  401 then "Unauthorized"  403 then "Forbidden"  404 then "Not Found"  405 then "Method Not Allowed"  500 then "Internal Server Error"  default then "Status" } }
+}
+pub func reply(text: str, kind: str = "text/plain; charset=utf-8", status: i32 = 200) -> Response {
+    mut r := Response { status: status, url: "", .. }
+    r.headers.push_back(Header { name: "Content-Type", value: kind })
+    for b in text.to_utf8().units() { r.body.push_back(b) }
+    return r
+}
+
+// ================================================================ Linux, Android and macOS
+const if __MYOS == "Linux" || __MYOS == "MacOS" {
+    func proxy_for(u: &Url) -> str {
+        name := if u.secure then "https_proxy" else "http_proxy"
+        p := os::getenv(name) else { os::getenv(name.to_upper()) else "" }
+        if p.len == 0 || u.host == "localhost" || u.host == "127.0.0.1" { return "" }
+        not := os::getenv("no_proxy") else { os::getenv("NO_PROXY") else "" }
+        for x in not.split(',').as_slice() {
+            mut n := x.trim().to_lower()
+            if n == "*" { return "" }
+            if n.starts_with("*") { n = n.substr(1, n.len as isize) }
+            if n.len > 0 && (u.host == n || u.host.ends_with(if n.starts_with(".") then n else "." + n)) { return "" }
+        }
+        return p
+    }
+    func sys_send(r: &Request) -> Response, !!str {
+        u := parse_url(r.url) else { return !!Error(err) }
+        proxy := proxy_for(&u)
+        mut w := Wire { at: 0, .. }
+        mut target := u.path
+        if proxy.len > 0 {
+            p := parse_url(if proxy.contains("://") then proxy else "http://$(proxy)") else { return !!Error("the proxy: $(err)") }
+            mut s := net::connect(p.host, p.port, r.timeout) else { return !!Error("the proxy: $(err)") }
+            if u.secure {
+                s.write_text("CONNECT $(u.host):$(u.port) HTTP/1.1\r\nHost: $(u.host):$(u.port)\r\n\r\n") else { return !!Error(err) }
+                mut line: Vector[u8]                                        // byte by byte: what follows belongs to TLS
+                mut b: [1]u8
+                for {
+                    n := s.read(b) else { return !!Error("the proxy: $(err)") }
+                    if n == 0 || line.len() > 16384 { return !!Error("the proxy broke off") }
+                    line.push_back(b[0])
+                    k := line.len()
+                    if k > 3 && b[0] == 10 && line.at(k - 3) == 10 { break }
+                }
+                head := as_text(line.as_slice())
+                if !head.starts_with("HTTP/1.") || head.substr(8, 10) != " 2" { return !!Error("the proxy refuses: $(head.split('\n').at(0).trim())") }
+                w.safe.push_back(tls::wrap(s, u.host) else { return !!Error("$(u.host): $(err)") })
+            } else { target = "http://$(u.host):$(u.port)$(u.path)"; w.plain.push_back(s) }
+        }
+        else if u.secure { w.safe.push_back(tls::connect(u.host, u.port, r.timeout) else { return !!Error("$(u.host): $(err)") }) }
+        else { w.plain.push_back(net::connect(u.host, u.port, r.timeout) else { return !!Error(err) }) }
+
+        mut out: Vector[u8]
+        normal := u.port == (if u.secure then 443 as u16 else 80)
+        add(&out, "$(r.method) $(target) HTTP/1.1\r\n")
+        if find(&r.headers, "Host") == none { add(&out, "Host: $(u.host)$(if normal then "" else ":$(u.port)")\r\n") }
+        if find(&r.headers, "User-Agent") == none { add(&out, "User-Agent: gawin\r\n") }
+        if find(&r.headers, "Accept") == none { add(&out, "Accept: */*\r\n") }
+        for h in r.headers.as_slice() { add(&out, "$(h.name): $(h.value)\r\n") }
+        if r.body.len() > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" { add(&out, "Content-Length: $(r.body.len())\r\n") }
+        add(&out, "Connection: close\r\n\r\n")
+        for b in r.body.as_slice() { out.push_back(b) }
+        w.write(out.as_slice()) else { return !!Error(err) }
+
+        mut a := Response { status: 0, url: r.url, .. }
+        for a.status < 200 {                                               // 100 Continue and the like come before the answer
+            first := w.line() else { return !!Error(err) }
+            parts := first.split(' ')
+            if !first.starts_with("HTTP/1.") || parts.len() < 2 { return !!Error("$(u.host) does not speak HTTP here") }
+            a.status = (parts.at(1).to_int() else { return !!Error("a damaged answer") }) as i32
+            a.headers = w.headers() else { return !!Error(err) }
+        }
+        if r.method != "HEAD" && a.status != 204 && a.status != 304 { a.body = w.body(&a.headers, true, r.most) else { return !!Error(err) } }
+        return a
+    }
+}
+const if __MYOS == "None" { func sys_send(_r: &Request) -> Response, !!str { return !!Error("there is no network on this system") } }

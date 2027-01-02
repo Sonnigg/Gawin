@@ -223,7 +223,7 @@ for *mut s: Server => {
         line := l.line(w.line)
         col := if w.col as usize > line.len then line.len else w.col as usize
         off := l.offset(w.line, col as i32)
-        cls := classify(t)
+        cls := classify(t, true)
         if !s.plain && off > 0 && cls.as_slice()[off - 1] != CODE {          // //@win64
             head := cut(line, 0, col)
             at := head.rfind("@") else head.len
@@ -292,7 +292,7 @@ for *mut s: Server => {
         t := s.text(w.path)
         l := s.lines(w.path)
         off := l.offset(w.line, w.col)
-        cls := classify(t)
+        cls := classify(t, true)
         kinds := cls.as_slice()
         mut depth := 0
         mut active := 0
@@ -302,6 +302,7 @@ for *mut s: Server => {
             i -= 1
             if kinds[i] != CODE { continue }
             x := t.data[i]
+            if x == '(' && i > 0 && t.data[i - 1] == '$' && kinds[i - 1] == STRING { continue }        // "$(
             if x == ')' || x == ']' || x == '}' { depth += 1 }
             else if x == '(' || x == '[' || x == '{' { if depth == 0 { if x == '(' { open = i }; break }; depth -= 1 }
             else if x == ',' && depth == 0 { active += 1 }

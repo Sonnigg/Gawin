@@ -14,7 +14,7 @@
 
 While Gawin is a new and growing language, it offers a robust ecosystem focused on developer convenience:
 
-1. **Extensive Toolchain:** Driven by `gwpm` (the package manager), the ecosystem includes `gawinc` (Gawin Compiler), `gawinls` (language server), and `timer` (benchmarking utility `deprecated for its intended use, still part of the toolchain`).
+1. **Extensive Toolchain:** Driven by `gwpm` (the package manager), the ecosystem includes `gawinc` (Gawin Compiler), `gawinls` (language server), `gawinpad` (editor), and `timer` (benchmarking utility `deprecated for its intended use, still part of the toolchain`).
 2. **Readability First:** Features "one way to write things," recognizing that code is read far more often than it is written.
 3. **Transparent Codebase:** An easy-to-inspect source codebase for quick scanning of logic and definitions.
 4. **First-Class Windows Support:** Excellent Windows compatibility, making modern systems development on Windows seamless.
@@ -95,6 +95,35 @@ builds reproducible. See [gwpm/README.md](./gwpm/README.md).
 definition, references, rename, completion, signature help, outline, formatting, inlay hints and quick fixes in
 VS Code (extension in `others/g_syntax_highlighting`), Neovim, Helix, Emacs, Sublime Text, Kate and other LSP
 editors. See [gawinls/README.md](./gawinls/README.md).
+
+## Gawin Pad
+
+![Gawin Pad](./docs/gawinpad.png)
+
+`gawinpad` is the editor of Gawin, and written in Gawin: a folder, tabs, colours, completion, errors while you type, a terminal and projects, in one small program. No Electron, no web
+view. Setup puts it into `bin` beside the compiler. See [gawinpad/README.md](./gawinpad/README.md).
+
+## Applications with windows
+
+```gawin
+import gui
+
+func main() {
+    mut ui := gui::open("Counter", 320, 210) else { println(err); return }
+    mut count := 0
+    for ui.frame() {
+        ui.row([0, 0])                          // the next two beside each other
+        if ui.main_button("+1") { count += 1 }
+        if ui.button("Reset") { count = 0 }
+        ui.label("Count: $(count)")
+    }
+}
+```
+
+![gui on a dark desktop](./docs/gui.png)
+
+`gui` is part of std and written in Gawin down to the letters: no other library, about 200 KB for a whole program. The same file runs on
+Windows, Linux, macOS, as an Android app and as a page in the browser. With `http` and `json` in std as well, an application needs no package at all. See [docs/GUI.md](./docs/GUI.md) and [examples/gui](./examples/gui): a counter, a text editor, a client for a web service, and a window with everything.
 
 ## Kernels
 

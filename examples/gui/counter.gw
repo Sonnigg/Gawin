@@ -1,0 +1,16 @@
+// The smallest application:  gawinc run counter.gw        (gawinc build --windowed counter.gw: without a console)
+import gui
+
+func main() {
+    mut ui := gui::open("Counter", 320, 210) else { println(err); return }
+    mut count := 0
+    mut name: str = "you"
+    for ui.frame() {
+        ui.heading("Hello $(name)!")
+        ui.text_box(&name, hint = "Your name")
+        ui.row([0, 0])                              // the next two beside each other
+        if ui.main_button("+1") { count += 1 }
+        if ui.button("Reset") { count = 0 }
+        ui.label("Count: $(count)")
+    }
+}

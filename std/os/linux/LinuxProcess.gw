@@ -1,0 +1,147 @@
+module os
+//@CHECKED
+// start() of Linux: see ../Process.gw
+const if __ARCH == "x86_64" { const #SETSID: usize = 112  const #KILL: usize = 62  const #FCNTL: usize = 72 }
+const if __ARCH == "x86" { const #SETSID: usize = 66  const #KILL: usize = 37  const #FCNTL: usize = 55 }
+const if __ARCH == "aarch64" { const #SETSID: usize = 157  const #KILL: usize = 129  const #FCNTL: usize = 25 }
+const if __ARCH == "arm" { const #SETSID: usize = 66  const #KILL: usize = 37  const #FCNTL: usize = 55 }
+
+unsafe {
+    func #sys(nr: usize, a: usize = 0, b: usize = 0, c: usize = 0, d: usize = 0) -> usize { return grt::__gw_sys6(nr, a, b, c, d, 0, 0) }
+    func #close(fd: isize) { #sys(NR_CLOSE as usize, fd as usize) }
+
+    func os_start(argv: []str, dir: str, columns: i32, rows: i32, errors: bool) -> Process, !!str {
+        prog := os_find_program(argv[0]) else { return !!Error("cannot find the program '$(argv[0])' (not in PATH)") }
+        in_terminal := columns > 0 && rows > 0
+        // ---- the terminal, or two pipes
+        mut master: usize = 0
+        mut slave: ptr[u8] = 0 as usize as ptr[u8]
+        mut inp: [2]i32
+        mut outp: [2]i32
+        mut statp: [2]i32                                            // the child writes here why it could not start
+        if in_terminal {
+            name := os_cstr("/dev/ptmx")
+            master = #sys(NR_OPENAT as usize, AT_FDCWD as usize, name as usize, 2 | 256 | O_CLOEXEC)
+            grt::free(name)
+            if os_is_err(master) { return !!Error("there is no terminal: $(os_errmsg(master))") }
+            mut n: i32 = 0
+            #sys(NR_IOCTL as usize, master, 0x40045431, &n as usize)      // TIOCSPTLCK: it may be used
+            #sys(NR_IOCTL as usize, master, 0x80045430, &n as usize)      // TIOCGPTN: its number
+            slave = os_cstr("/dev/pts/$(n)")
+            os_resize(master as isize, columns, rows)
+        } else {
+            #sys(NR_PIPE2 as usize, &inp as usize, O_CLOEXEC)
+            #sys(NR_PIPE2 as usize, &outp as usize, O_CLOEXEC)
+        }
+        #sys(NR_PIPE2 as usize, &statp as usize, O_CLOEXEC)
+        // ---- the program, its arguments, the environment (with set_env's changes)
+        cprog := os_cstr(prog)
+        cargv := grt::alloc((argv.len + 1) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+        for i in 0..argv.len { cargv[i] = os_cstr(argv[i]) }
+        cargv[argv.len] = 0 as usize as ptr[u8]
+        cdir := if dir.len > 0 then os_cstr(dir) else 0 as usize as ptr[u8]
+        term := os_cstr("TERM=xterm-256color")
+        null := os_cstr("/dev/null")
+        os_lock_all()
+        mut nenv: usize = 0
+        if grt_envp as usize != 0 { for grt_envp[nenv] as usize != 0 { nenv += 1 } }
+        cenv := grt::alloc((nenv + os_env_count + 2) * sizeof(ptr[u8])) as ptr[ptr[u8]]
+        mut ne: usize = 0
+        for i in 0..nenv {
+            mut there := in_terminal && #same_name(term, grt_envp[i])
+            for k in 0..os_env_count { if #same_name(os_env_set[k], grt_envp[i]) { there = true } }
+            if !there { cenv[ne] = grt_envp[i]; ne += 1 }
+        }
+        for k in 0..os_env_count { if !(in_terminal && #same_name(term, os_env_set[k])) { cenv[ne] = os_env_set[k]; ne += 1 } }
+        if in_terminal { cenv[ne] = term; ne += 1 }
+        cenv[ne] = 0 as usize as ptr[u8]
+
+        pid := #sys(NR_CLONE as usize, 17)                               // fork
+        if pid == 0 {
+            mut e: usize = 0
+            #sys(#SETSID)                                                // a group of its own, so that all of it can be stopped
+            if in_terminal {
+                t := #sys(NR_OPENAT as usize, AT_FDCWD as usize, slave as usize, 2)
+                if os_is_err(t) { e = t }
+                #sys(NR_IOCTL as usize, t, 0x540E, 0)                     // TIOCSCTTY
+                for k in 0..3 as usize { if t != k { #sys(NR_DUP3 as usize, t, k, 0) } }
+                if t > 2 { #sys(NR_CLOSE as usize, t) }
+            } else {
+                #sys(NR_DUP3 as usize, inp[0] as usize, 0, 0)
+                #sys(NR_DUP3 as usize, outp[1] as usize, 1, 0)
+                if errors { #sys(NR_DUP3 as usize, outp[1] as usize, 2, 0) }
+                else { #sys(NR_DUP3 as usize, #sys(NR_OPENAT as usize, AT_FDCWD as usize, null as usize, 2), 2, 0) }
+            }
+            if e == 0 && cdir as usize != 0 { r := #sys(NR_CHDIR as usize, cdir as usize); if os_is_err(r) { e = r } }
+            if e == 0 { e = #sys(NR_EXECVE as usize, cprog as usize, cargv as usize, cenv as usize) }
+            mut code: u32 = (0 as usize -% e) as u32
+            #sys(NR_WRITE as usize, statp[1] as usize, &code as usize, 4)
+            #sys(NR_EXIT_GROUP as usize, 127)
+        }
+        os_unlock_all()
+        #close(statp[1] as isize)
+        if !in_terminal { #close(inp[0] as isize); #close(outp[1] as isize) }
+        mut p := Process { id: pid as isize, job: 0, into: if in_terminal then #sys(#FCNTL, master, 1030, 3) as isize else inp[1] as isize, from: if in_terminal then #sys(#FCNTL, master, 1030, 3) as isize else outp[0] as isize,
+                           screen: if in_terminal then master as isize else -1, over: false, code: 0, free: false }
+        // (the pipe is closed when the program has started)
+        mut why: u32 = 0
+        got := if os_is_err(pid) then 0 as usize else #sys(NR_READ as usize, statp[0] as usize, &why as usize, 4)
+        #close(statp[0] as isize)
+        for i in 0..argv.len { grt::free(cargv[i]) }
+        grt::free(cargv as ptr[u8])
+        grt::free(cenv as ptr[u8])
+        grt::free(cprog)
+        grt::free(term)
+        grt::free(null)
+        if cdir as usize != 0 { grt::free(cdir) }
+        if slave as usize != 0 { grt::free(slave) }
+        if os_is_err(pid) { p.over = true; return !!Error("cannot start '$(argv[0])': $(os_errmsg(pid))") }
+        if got == 4 {
+            os_look(&p, true)
+            if dir.len > 0 && !is_dir(dir) { return !!Error("cannot run '$(argv[0])' in $(dir): no such folder") }
+            return !!Error("cannot start '$(argv[0])': $(os_errmsg(0 as usize -% why as usize))")
+        }
+        return p
+    }
+    func #same_name(a: ptr[u8], b: ptr[u8]) -> bool {
+        mut j: usize = 0
+        for a[j] != 61 && a[j] != 0 && a[j] == b[j] { j += 1 }
+        return a[j] == 61 && b[j] == 61
+    }
+    func os_read_from(fd: isize, buf: []u8) -> usize {
+        for {
+            n := #sys(NR_READ as usize, fd as usize, buf.ptr as usize, buf.len)
+            if n as isize == -4 { continue }
+            return if os_is_err(n) then 0 else n                        // (a terminal without a program gives an error)
+        }
+    }
+    func os_write_to(fd: isize, data: []u8) -> usize {
+        for {
+            n := #sys(NR_WRITE as usize, fd as usize, data.ptr as usize, data.len)
+            if n as isize == -4 { continue }
+            return if os_is_err(n) then 0 else n
+        }
+    }
+    func os_end_reading(fd: isize) { #close(fd) }
+    func os_end_writing(fd: isize) { #close(fd) }
+    func os_resize(fd: isize, columns: i32, rows: i32) {
+        mut s: [4]u16
+        s[0] = rows as u16
+        s[1] = columns as u16
+        #sys(NR_IOCTL as usize, fd as usize, 0x5414, &s as usize)        // TIOCSWINSZ
+    }
+    func os_look(p: &Process, wait: bool) {
+        mut status: i32 = 0
+        for {
+            r := #sys(NR_WAIT4 as usize, p.id as usize, &status as usize, if wait then 0 else 1, 0)
+            if r as isize == -4 { continue }
+            if r == 0 { return }
+            *mut p.over = true
+            *mut p.code = if os_is_err(r) then -1 else if status & 127 == 0 then (status >> 8) & 255 else 128 + (status & 127)
+            return
+        }
+    }
+    func os_stop(p: &Process) { #sys(#KILL, 0 as usize -% p.id as usize, 9); #sys(#KILL, p.id as usize, 9) }
+    func os_let_go(_p: &Process) { }
+    func os_forget(p: &Process) { if p.screen != -1 { #close(p.screen); *mut p.screen = -1 } }
+}

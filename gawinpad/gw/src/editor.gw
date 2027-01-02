@@ -1,0 +1,304 @@
+// The widget in which a Doc is written. Only the lines that can be seen cost time.
+module pad
+import core::vector
+import canvas
+import gui
+import window
+import os
+
+struct Find { open: bool  replacing: bool  what: str  with: str  exact: bool  whole: bool  note: str }
+
+func round(x: f32) -> f32 { return ((x + 0.5) as i64) as f32 }
+func max(a: f32, b: f32) -> f32 { return if a > b then a else b }
+func min(a: f32, b: f32) -> f32 { return if a < b then a else b }
+func is_dark(t: &gui::Theme) -> bool { return (t.back & 255) < 128 }
+
+func ink_color(k: Ink, t: &gui::Theme) -> u32 {
+    dark := is_dark(t)
+    return match k {
+        .text then t.text
+        .comment then if dark then 0xFF7F8896 else 0xFF6B7480
+        .string then if dark then 0xFF8FCB7B else 0xFF2C7A3B
+        .number then if dark then 0xFFE5A663 else 0xFFB25A00
+        .keyword then if dark then 0xFFC792EA else 0xFF8A3FC2
+        .kind then if dark then 0xFF5CC8D7 else 0xFF1A7F93
+        .call then if dark then 0xFF7AB0FF else 0xFF1D5FD0
+        .constant then if dark then 0xFFF0907F else 0xFFC0392B
+    }
+}
+
+func wave(c: &canvas::Canvas, x1: f32, x2: f32, y: f32, k: f32, color: u32) {
+    mut x := x1
+    mut up := false
+    for x < x2 {
+        next := min(x + 2.5 * k, x2)
+        c.line(x, if up then y - 1.8 * k else y, next, if up then y else y - 1.8 * k, 1.1 * k, color)
+        up = !up
+        x = next
+    }
+}
+
+for *mut d: Doc => {
+    func spot(f: &canvas::Font, size: f32, x: f32, y: f32, lh: f32) -> Pos {
+        k := if y < 0.0 then 0 as usize else (y / lh) as usize
+        line := if k >= d.lines.len() then d.lines.len() - 1 else k
+        return at(line, f.index_at(size, d.line(line), x))
+    }
+    func keys(h: &gui::Hands, w: &window::Window, f: &canvas::Font, size: f32, page: usize) {
+        for k in h.keys.as_slice() {
+            if d.list_open && !(d.enter_free && k.key == window::Key::enter) && !k.ctrl && !k.alt && (k.key == window::Key::up || k.key == window::Key::down || k.key == window::Key::enter || k.key == window::Key::tab || k.key == window::Key::escape || k.key == window::Key::page_up || k.key == window::Key::page_down) { continue }
+            if k.alt {
+                if k.key == window::Key::up { d.move_rows(false) }
+                if k.key == window::Key::down { d.move_rows(true) }
+                continue
+            }
+            p := d.caret
+            match k.key {
+                .left then { d.go(if d.marked() && !k.shift && !k.ctrl then d.low() else if k.ctrl then d.word_left(p) else d.left(p), k.shift) }
+                .right then { d.go(if d.marked() && !k.shift && !k.ctrl then d.high() else if k.ctrl then d.word_right(p) else d.right(p), k.shift) }
+                .home then { d.go(if k.ctrl then at(0, 0) else d.home(p), k.shift) }
+                .end then { d.go(if k.ctrl then d.end() else at(p.line, d.line(p.line).len), k.shift) }
+                .up, .down, .page_up, .page_down then {
+                    goal := if d.goal >= 0.0 then d.goal else f.width_of(size, d.line(p.line), 0, p.col)
+                    step := if k.key == window::Key::page_up || k.key == window::Key::page_down then page else 1
+                    back := k.key == window::Key::up || k.key == window::Key::page_up
+                    last := d.lines.len() - 1
+                    if back && p.line == 0 { d.go(at(0, 0), k.shift) }
+                    else if !back && p.line == last { d.go(d.end(), k.shift) }
+                    else {
+                        to := if back then (if p.line > step then p.line - step else 0) else if p.line + step < last then p.line + step else last
+                        d.go(at(to, f.index_at(size, d.line(to), goal)), k.shift)
+                        d.goal = goal
+                    }
+                }
+                .backspace, .delete then {
+                    if d.marked() { d.type_text("") }
+                    else if k.key == window::Key::delete { d.change(p, if k.ctrl then d.word_right(p) else d.right(p), "") }
+                    else if k.ctrl || !d.empty_pair() {
+                        s := d.line(p.line)
+                        // in the space at the beginning of a line: one step of it
+                        mut to := if k.ctrl then d.word_left(p) else d.left(p)
+                        if !k.ctrl && !d.tabs && p.col > 0 && p.col <= blanks(s) && s.find("\t") == none { to = at(p.line, (p.col - 1) / 4 * 4) }
+                        d.change(to, p, "")
+                    }
+                }
+                .enter then { if !k.ctrl && !k.alt { d.enter() } }
+                .tab then { if !k.ctrl { d.indent(k.shift) } }
+                .escape then { d.go(p, false) }
+                .a then { if k.ctrl { d.mark = at(0, 0); d.caret = d.end(); d.typing = false } }
+                .c, .x then {
+                    if k.ctrl && !k.shift {
+                        if d.marked() { w.set_clipboard(d.text(d.low(), d.high())); if k.key == window::Key::x { d.type_text("") } }
+                        else {                                                     // nothing is marked: the line
+                            w.set_clipboard(d.line(p.line) + "\n")
+                            if k.key == window::Key::x { d.cut_line() }
+                        }
+                    }
+                }
+                .v then { if k.ctrl { s := w.clipboard().replace("\r\n", "\n").replace("\r", "\n"); if s.len > 0 { d.type_text(s) } } }
+                .z then { if k.ctrl { if k.shift { d.step_again() } else { d.step_back() } } }
+                .y then { if k.ctrl { d.step_again() } }
+                .d then { if k.ctrl { d.double_rows() } }
+                default then { }
+            }
+        }
+        // (when a picture took long, there are several)
+        mut simple := h.typed.len < 200
+        for u in h.typed.units() { if u as u32 > 126 { simple = false } }
+        if simple { for i in 0..h.typed.len { d.letter(part(h.typed, i, i + 1)) } } else { d.letter(h.typed) }
+    }
+    func cut_line() {
+        l := d.caret.line
+        if l + 1 < d.lines.len() { d.change(at(l, 0), at(l + 1, 0), "") }
+        else if l > 0 { d.change(at(l - 1, d.line(l - 1).len), at(l, d.line(l).len), "") }
+        else { d.change(at(0, 0), d.end(), "") }
+    }
+
+    // the bracket beside the caret and the one that belongs to it
+    func pair() -> ?Range {
+        p := d.caret
+        s := d.line(p.line)
+        for back in 0..2 as usize {
+            if back > p.col || p.col - back >= s.len { continue }
+            c := unit(s, p.col - back)
+            here := at(p.line, p.col - back)
+            other := match c {
+                123 then d.closing(at(p.line, here.col + 1), 123, 125)
+                91 then d.closing(at(p.line, here.col + 1), 91, 93)
+                40 then d.closing(at(p.line, here.col + 1), 40, 41)
+                125 then d.opening(here, 123, 125)
+                93 then d.opening(here, 91, 93)
+                41 then d.opening(here, 40, 41)
+                default then none
+            }
+            if other { return Range { from: here, to: other } }
+        }
+        return none
+    }
+
+    func edit(ui: &gui::Gui, r: canvas::Rect, find: &Find, no_keys: bool, problems: &Vector[Problem]) -> gui::Hands {
+        size := ui.text_px()
+        f := &ui.mono
+        lh := round(f.line_height(size) * 1.25)
+        c := &ui.window.canvas
+        t := &ui.theme
+        digits := "$(d.lines.len())".len
+        gutter := f.width(size, "0") * (if digits < 3 then 3 else digits) as f32 + ui.u(36)
+        bar := ui.u(14)
+        left := r.x + gutter
+        wide := r.w - gutter - bar
+        top := r.y + ui.u(4)
+        tall := r.h - ui.u(4)
+
+        // from side to side (first, because it lies in front)
+        all := max(d.longest + ui.u(40), d.scroll_x + wide)
+        sideways := d.longest > wide || d.scroll_x > 0.0
+        track := canvas::rect(left, r.bottom() - ui.u(9), wide, ui.u(6))
+        knob := max(ui.u(24), track.w * wide / all)
+        b := ui.widget_at(canvas::rect(track.x, track.y - ui.u(3), if sideways then track.w else 0.0, ui.u(12)), keyboard = false)
+        if b.held { d.scroll_x = max(0.0, min(1.0, (b.x - track.x - knob / 2.0) / max(1.0, track.w - knob))) * (all - wide); ui.redraw() }
+        h := ui.widget_at(r, takes_tab = true)
+
+        // ---- the mouse
+        on_text := h.x < r.right() - bar
+        if h.hover && on_text { ui.set_cursor(window::Cursor::text) }
+        // (the right button leaves what is marked as it is, when it is on that)
+        under := d.spot(f, size, h.x - left + d.scroll_x, h.y - top + d.scroll, lh)
+        if on_text && (h.pressed || (h.right && (!d.marked() || less(under, d.low()) || less(d.high(), under)))) {
+            p := under
+            d.go(p, h.shift && h.pressed && h.clicks == 1)
+            if h.pressed && h.clicks == 2 { w := d.word_at(p); d.mark = w.from; d.caret = w.to }
+            if h.pressed && h.clicks >= 3 { d.mark = at(p.line, 0); d.caret = if p.line + 1 < d.lines.len() then at(p.line + 1, 0) else at(p.line, d.line(p.line).len) }
+            d.show = false
+        } else if h.held && !h.pressed && h.clicks == 1 {
+            p := d.spot(f, size, h.x - left + d.scroll_x, h.y - top + d.scroll, lh)
+            if !same(p, d.caret) { d.go(p, true) }
+            if h.y < r.y || h.y > r.bottom() { d.show = true; ui.redraw_in(40) }          // it goes on scrolling
+        }
+        if h.focused && !no_keys { d.keys(&h, &ui.window, f, size, (max(1.0, tall / lh - 1.0)) as usize) }
+
+        d.line_h = lh
+        d.left = left
+        d.mouse_on = h.hover && !h.held && on_text && h.x >= left && h.y >= top
+        if d.mouse_on {
+            k := ((h.y - top + d.scroll) / lh) as usize
+            d.mouse_on = k < d.lines.len()
+            if d.mouse_on { s := d.line(k); x := h.x - left + d.scroll_x; d.mouse_on = x < f.width(size, s); d.mouse = at(k, f.index_at(size, s, x - f.width(size, " ") / 2.0)) }
+        }
+        d.run_line = -1
+
+        // ---- what can be seen
+        all_lines := lh * d.lines.len() as f32
+        inner := if all_lines <= tall then 0.0 else all_lines + tall - lh * 3.0                // the last lines can go up to the top
+        if h.wheel != 0.0 { d.show = false }
+        if d.show || d.middle {
+            y := d.caret.line as f32 * lh
+            if d.middle && (y < d.scroll + lh || y + lh * 2.0 > d.scroll + tall) { d.scroll = max(0.0, y - tall / 2.5) }
+            if y < d.scroll { d.scroll = y }
+            if y + lh > d.scroll + tall { d.scroll = y + lh - tall }
+            x := f.width_of(size, d.line(d.caret.line), 0, d.caret.col)
+            if x - d.scroll_x > wide - ui.u(20) { d.scroll_x = x - wide + ui.u(60) }
+            if x < d.scroll_x { d.scroll_x = max(0.0, x - ui.u(60)) }
+            d.show = false
+            d.middle = false
+        }
+        d.scroll = ui.scroll_bar(r, inner, d.scroll)
+        first := (d.scroll / lh) as usize
+        end := first + (r.h / lh) as usize + 2
+        last := if end < d.lines.len() then end else d.lines.len()
+        d.prepare_states(last)
+
+        before := c.clip()
+        c.set_clip(before.common(r))
+        c.fill_rect(r.x, r.y, r.w, r.h, t.field)
+        pair := if h.focused then d.pair() else none
+        lo := d.low()
+        hi := d.high()
+        space := f.width(size, " ")
+        mut longest: f32 = 0.0
+        text_area := canvas::rect(left - 2.0, r.y, r.right() - left + 2.0, r.h)
+        for i in first..last {
+            y := round(top + i as f32 * lh - d.scroll)
+            s := d.line(i)
+            x0 := left - d.scroll_x
+            here := i == d.caret.line
+            c.set_clip(before.common(r))
+            if here && !d.marked() { c.fill_rect(r.x, y, r.w, lh, canvas::fade(t.dim, 0.10)) }
+            n := "$(i + 1)"
+            c.text(f, size, left - ui.u(16) - f.width(size, n), y + (lh - f.line_height(size)) / 2.0, n, canvas::fade(if here then t.text else t.dim, if here then 0.9 else 0.65))
+            // what the line has: an arrow to start the program, or a problem
+            mut bad := 0
+            for p in problems.as_slice() { if p.from.line == i { bad = if p.warning && bad != 2 then 1 else 2 } }
+            gy := y + lh / 2.0
+            k := ui.scale_of()
+            if d.kind == Lang::gawin && s.starts_with("func main(") {
+                over := h.hover && h.x < left - ui.u(14) && h.y >= y && h.y < y + lh
+                green := if is_dark(t) then 0xFF6CC070 as u32 else 0xFF2C8A3B
+                mut j: f32 = 0.0
+                for j < 9.0 * k { c.fill_rect(r.x + ui.u(6) + j, gy - (9.0 * k - j) * 0.55, 1.0, (9.0 * k - j) * 1.1, if over then t.accent else green); j += 1.0 }
+                if over { ui.set_cursor(window::Cursor::hand); if h.pressed { d.run_line = i as isize } }
+            } else if bad > 0 { c.fill_circle(r.x + ui.u(10), gy, 3.5 * k, if bad == 2 then t.danger else 0xFFE0A030) }
+            c.set_clip(before.common(text_area))
+            if find.open && find.what.len > 0 {
+                mut from: usize = 0
+                for {
+                    k := find_in(s, find.what, from, find.exact, find.whole) else { break }
+                    xa := f.width_of(size, s, 0, k)
+                    c.fill_round(x0 + xa, y + 1.0, f.width_of(size, s, 0, k + find.what.len) - xa, lh - 2.0, ui.u(3), if is_dark(t) then 0xFF6A5420 else 0xFFFFE08A)
+                    from = k + find.what.len
+                }
+            }
+            if d.marked() && i >= lo.line && i <= hi.line {
+                xa := if i == lo.line then f.width_of(size, s, 0, lo.col) else 0.0
+                xb := if i == hi.line then f.width_of(size, s, 0, hi.col) else f.width(size, s) + space
+                c.fill_rect(round(x0 + xa), y, round(xb - xa), lh, canvas::fade(t.select, if find.open then 0.75 else 1.0))
+            }
+            if pair {
+                for p in [pair.from, pair.to] {
+                    if p.line != i { continue }
+                    xa := f.width_of(size, s, 0, p.col)
+                    c.stroke_rect(round(x0 + xa), y + 1.0, round(space), lh - 2.0, max(1.0, ui.scale_of()), canvas::fade(t.accent, 0.8))
+                }
+            }
+            ty := y + (lh - f.line_height(size)) / 2.0
+            line := color_line(s, d.kind, d.states.at(i) == 1)
+            has_tab := s.find("\t") != none
+            mut x: f32 = 0.0
+            mut from: usize = 0
+            for p in line.pieces.as_slice() {
+                word := part(s, from, from + p.len)
+                next := if has_tab then f.width_of(size, s, 0, from + p.len) else x + f.width(size, word)
+                if x0 + next > left && x0 + x < r.right() && blanks(word) < word.len {
+                    // (spaces and tabs before it are not drawn; where it begins is known)
+                    skip := blanks(word)
+                    at_x := if skip == 0 then x else f.width_of(size, s, 0, from + skip)
+                    c.text(f, size, x0 + at_x, ty, part(word, skip, word.len), ink_color(p.ink, t))
+                }
+                x = next
+                from += p.len
+            }
+            if from < s.len { c.text(f, size, x0 + x, ty, part(s, from, s.len), t.text); x = f.width(size, s) }
+            longest = max(longest, x)
+            for p in problems.as_slice() {
+                if i < p.from.line || i > p.to.line { continue }
+                a := if i == p.from.line then p.from.col else blanks(s)
+                b := if i == p.to.line then p.to.col else s.len
+                x1 := x0 + f.width_of(size, s, 0, if a < s.len then a else s.len)
+                x2 := max(x1 + space, x0 + f.width_of(size, s, 0, if b < s.len then b else s.len))
+                wave(c, x1, min(x2, r.right()), y + lh - 3.0 * ui.scale_of(), ui.scale_of(), if p.warning then 0xFFE0A030 else t.danger)
+            }
+            if here && (h.focused || d.list_open) { d.caret_x = round(x0 + f.width_of(size, s, 0, d.caret.col)); d.caret_y = y; ui.draw_caret(round(x0 + f.width_of(size, s, 0, d.caret.col)), y, lh, d.blink) }
+        }
+        c.set_clip(before.common(r))
+        d.scroll = ui.scroll_bar(r, inner, d.scroll)                                       // above the text
+        for p in problems.as_slice() {
+            y := r.y + ui.u(4) + (r.h - ui.u(12)) * p.from.line as f32 / d.lines.len() as f32
+            c.fill_rect(r.right() - ui.u(4), y, ui.u(4), ui.u(3), if p.warning then 0xFFE0A030 else t.danger)
+        }
+
+        if longest != d.longest { d.longest = longest; ui.redraw() }
+        if sideways { c.fill_round(track.x + (track.w - knob) * d.scroll_x / max(1.0, all - wide), track.y, knob, track.h, ui.u(3), canvas::fade(t.dim, if b.held || b.hover then 0.8 else 0.4)) }
+        c.set_clip(before)
+        return h
+    }
+}

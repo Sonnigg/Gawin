@@ -1,0 +1,206 @@
+module std::window, window
+//@CHECKED
+// The window of an Android app: the screen. An APK of gawinc has a small Java part (tools/android/GawinActivity.java), which starts the
+// program; the two talk through a local socket. Pixels go through a file that both have in memory, so that nothing is copied twice.
+const if __TARGET == "android-arm64" || __TARGET == "android-arm32" || __TARGET == "android-x64" {
+
+import core::vector
+import canvas
+import os
+
+const if __ARCH == "x86_64" { const #READ: usize = 0  const #WRITE: usize = 1  const #CLOSE: usize = 3  const #SOCKET: usize = 41  const #CONNECT: usize = 42  const #OPENAT: usize = 257  const #MMAP: usize = 9  const #MUNMAP: usize = 11  const #EVENTFD: usize = 290 }
+const if __ARCH == "aarch64" { const #READ: usize = 63  const #WRITE: usize = 64  const #CLOSE: usize = 57  const #SOCKET: usize = 198  const #CONNECT: usize = 203  const #OPENAT: usize = 56  const #MMAP: usize = 222  const #MUNMAP: usize = 215  const #EVENTFD: usize = 19 }
+const if __ARCH == "arm" { const #READ: usize = 3  const #WRITE: usize = 4  const #CLOSE: usize = 6  const #SOCKET: usize = 281  const #CONNECT: usize = 283  const #OPENAT: usize = 322  const #MMAP: usize = 192  const #MUNMAP: usize = 91  const #EVENTFD: usize = 356 }
+func #sys(nr: usize, a: usize, b: usize = 0, c: usize = 0, d: usize = 0, e: usize = 0, f: usize = 0) -> isize { return grt::__gw_sys6(nr, a, b, c, d, e, f) as isize }
+
+struct #PollFd { fd: i32  events: i16  got: i16 }
+func #ready(fd: i32, ms: i32, s: ptr[State] = 0 as usize as ptr[State]) -> bool {
+    mut p: [2]#PollFd
+    p[0] = #PollFd { fd: fd, events: 1, got: 0 }
+    mut wake: i32 = 0
+    unsafe { if s as usize != 0 { wake = s.sys.wake } }
+    p[1] = #PollFd { fd: wake, events: 1, got: 0 }
+    n := if wake > 0 then 2 as usize else 1
+    const if __ARCH == "aarch64" {
+        mut t: [2]i64
+        t[0] = (ms / 1000) as i64
+        t[1] = (ms % 1000) as i64 * 1000000
+        #sys(73, &p as usize, n, if ms < 0 then 0 as usize else &t as usize)
+    } else { #sys(if __ARCH == "arm" then 168 else 7, &p as usize, n, ms as usize) }
+    if wake > 0 && p[1].got & 1 != 0 { mut x: u64 = 0; #sys(#READ, wake as usize, &x as usize, 8); unsafe { s.woken = true } }
+    return p[0].got != 0
+}
+
+struct Sys {
+    fd: i32
+    wake: i32                   // the eventfd of a Waker
+    pixels: ptr[u32]
+    size: usize                 // of the memory behind it, in bytes
+    busy: bool                  // the last picture is not on the screen yet
+    answer: str                 // what a dialog said
+    button: i32
+    answered: bool
+    copied: str
+    typing: bool
+}
+mut #one: ptr[State]                // the window: dialogs go through it
+
+unsafe {
+    func #send(s: ptr[State], what: i32, a: i32 = 0, b: i32 = 0, c: i32 = 0, text: str = "") {
+        if s.sys.fd < 0 { return }
+        mut v: Vector[u8]
+        for n in [what, a, b, c, text.len as i32] { for k in 0..4 as u32 { v.push_back(((n as u32 >> (k * 8)) & 255) as u8) } }
+        for u in text.units() { v.push_back(u) }
+        d := v.as_slice()
+        mut done: usize = 0
+        for done < d.len {
+            r := #sys(#WRITE, s.sys.fd as usize, (d.ptr + done) as usize, d.len - done)
+            if r == -4 { continue }
+            if r <= 0 { #lost(s); return }
+            done += r as usize
+        }
+    }
+    func #lost(s: ptr[State]) {
+        if s.sys.fd >= 0 { #sys(#CLOSE, s.sys.fd as usize); s.sys.fd = -1 }
+        s.closed = true
+        s.lost = true
+        add_event(s, plain_event(Kind::close))
+    }
+    func #read(s: ptr[State], p: ptr[u8], n: usize) -> bool {
+        mut done: usize = 0
+        for done < n {
+            r := #sys(#READ, s.sys.fd as usize, (p + done) as usize, n - done)
+            if r == -4 { continue }
+            if r <= 0 { #lost(s); return false }
+            done += r as usize
+        }
+        return true
+    }
+    // the memory of the picture, for the size that the screen has now
+    func #map(s: ptr[State]) {
+        if s.sys.size > 0 { #sys(#MUNMAP, s.sys.pixels as usize, s.sys.size); s.sys.size = 0 }
+        path := "$(os::getenv("GAWIN_WINDOW_PIXELS") else "")\0"
+        fd := #sys(#OPENAT, 0 as usize -% 100, path.units().ptr as usize, 0x80002)
+        if fd < 0 { return }
+        n := s.width as usize * s.height as usize * 4
+        p := #sys(#MMAP, 0, n, 3, 1, fd as usize, 0)
+        #sys(#CLOSE, fd as usize)
+        if p < 0 && p > -4096 { return }
+        s.sys.pixels = p as usize as ptr[u32]
+        s.sys.size = n
+    }
+    func #event(s: ptr[State]) -> bool {                                       // reads one; false: the activity is gone
+        mut v: [8]i32
+        if !#read(s, &v as ptr[u8], 32) { return false }
+        f := (&v as ptr[u8] + 16) as ptr[f32]
+        mut text: str = ""
+        if v[7] > 0 {
+            p := grt::alloc(v[7] as usize)
+            if !#read(s, p, v[7] as usize) { grt::free(p); return false }
+            text = (grt::str_from(p, v[7] as usize)).to_own()
+            grt::free(p)
+        }
+        if v[0] == 200 { s.sys.busy = false; return true }
+        if v[0] == 201 { put(&s.sys.answer, text); s.sys.button = v[3]; s.sys.answered = true; return true }
+        if v[0] >= 100 { touch_event(s, v[0] - 100, f[0], f[1]); return true }
+        mut e := plain_event(v[0] as Kind)
+        if e.kind == Kind::resized {
+            s.width = v[1]
+            s.height = v[2]
+            s.scale = f[2]
+            s.sys.busy = false
+            #map(s)
+            add_event(s, e)
+            return true
+        }
+        if e.kind == Kind::close { s.closed = true }
+        e.key = key_of_number(v[1])
+        e.shift = v[2] & 1 != 0
+        e.ctrl = v[2] & 2 != 0
+        e.alt = v[2] & 4 != 0
+        e.repeated = v[2] & 8 != 0
+        e.button = v[3]
+        e.x = f[0]
+        e.y = f[1]
+        e.wheel = f[2]
+        e.text = text
+        add_event(s, e)
+        if e.kind == Kind::focus { add_event(s, plain_event(Kind::resized)) }          // back on the screen: draw it again
+        return true
+    }
+    func sys_open(s: ptr[State], title: str, _w: i32, _h: i32) -> !!str {
+        name := os::getenv("GAWIN_WINDOW") else { return !!Error("there is no screen: only an app (an APK) has one") }
+        if #one as usize != 0 { return !!Error("an app has only one window") }
+        fd := #sys(#SOCKET, 1, 0x80001)
+        mut a: [110]u8
+        a[0] = 1
+        mut n: usize = 3
+        for x in name.units() { if n < 109 { a[n] = x; n += 1 } }
+        if fd < 0 || #sys(#CONNECT, fd as usize, &a as usize, n) < 0 { return !!Error("the app does not answer") }
+        s.sys.fd = fd as i32
+        #one = s
+        #send(s, 1, text = title)
+        for s.width == 0 && s.sys.fd >= 0 { #event(s) }                          // until the surface is there
+        if s.sys.fd < 0 { #one = 0 as ptr[State]; return !!Error("the app does not answer") }
+        mut fresh: Vector[Event]
+        put(&s.events, fresh)
+        s.first = 0
+        s.closed = false
+    }
+    // ---- a Waker writes to an eventfd, which is waited for together with the connection. (It stays open: a thread may still have it)
+    func sys_waker(s: ptr[State]) -> isize {
+        if s.sys.wake == 0 { s.sys.wake = #sys(#EVENTFD, 0, 0x80800, 0) as i32 }
+        return s.sys.wake as isize
+    }
+    func sys_wake(h: isize) { mut one: u64 = 1; if h > 0 { #sys(#WRITE, h as usize, &one as usize, 8) } }
+    func sys_pump(s: ptr[State], ms: i32) {
+        if s.sys.fd < 0 { return }
+        mut wait := ms
+        for #ready(s.sys.fd, wait, s) { if !#event(s) { return }; wait = 0 }
+    }
+    func sys_show(s: ptr[State], c: &Canvas) {
+        for s.sys.busy && s.sys.fd >= 0 { #event(s) }                            // one picture after the other
+        n := c.width as usize * c.height as usize
+        if s.sys.fd < 0 || n == 0 || n * 4 != s.sys.size || c.width != s.width { return }
+        from := c.data().ptr
+        to := s.sys.pixels
+        for i: usize := 0; i < n; i += 1 { v := from[i]; to[i] = 0xFF000000 | (v & 0xFF00) | ((v & 255) << 16) | ((v >> 16) & 255) }
+        s.sys.busy = true
+        #send(s, 2, c.width, c.height)
+    }
+    func sys_close(s: ptr[State]) {
+        #send(s, 10)
+        if s.sys.fd >= 0 { #sys(#CLOSE, s.sys.fd as usize); s.sys.fd = -1 }
+        if s.sys.size > 0 { #sys(#MUNMAP, s.sys.pixels as usize, s.sys.size) }
+        put(&s.sys.answer, "")
+        put(&s.sys.copied, "")
+        #one = 0 as ptr[State]
+    }
+    func sys_title(s: ptr[State], t: str) { #send(s, 3, text = t) }
+    func sys_resize(_s: ptr[State], _w: i32, _h: i32) { }
+    func sys_cursor(_s: ptr[State], _c: Cursor) { }
+    func sys_icon(_s: ptr[State], _c: &Canvas) { }
+    func sys_typing(s: ptr[State], on: bool, _x: f32, _y: f32, _h: f32) { if on != s.sys.typing { s.sys.typing = on; #send(s, 4, if on then 1 else 0) } }
+    // asks the activity something and waits for the answer; what the user does meanwhile stays in the queue
+    func #ask(what: i32, a: i32, text: str) -> ?str {
+        s := #one
+        if s as usize == 0 { return none }
+        s.sys.answered = false
+        #send(s, what, a, text = text)
+        for !s.sys.answered && s.sys.fd >= 0 { #event(s) }
+        return s.sys.answer
+    }
+    func sys_clip_get(_s: ptr[State]) -> str { return #ask(6, 0, "") else "" }
+    func sys_clip_set(s: ptr[State], t: str) { #send(s, 5, text = t) }
+    func sys_message(title: str, text: str) { if #ask(7, 0, "$(title)\0$(text)") == none { eprintln(title, ": ", text) } }
+    func sys_ask(title: str, text: str) -> Answer { if #ask(7, 1, "$(title)\0$(text)") == none { return Answer::cancel }; return #one.sys.button as Answer }
+    func sys_file(title: str, name: str, _kinds: str, save: bool) -> ?str {
+        r := #ask(if save then 9 else 8, 0, "$(title)\0$(os::base_name(name))") else { return none }
+        if r.len == 0 { return none }
+        return r
+    }
+}
+func sys_folder(_title: str) -> ?str { return none }
+func sys_dark() -> bool { return (os::getenv("GAWIN_DARK") else "0") == "1" }
+
+}

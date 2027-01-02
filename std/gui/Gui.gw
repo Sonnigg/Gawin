@@ -1,0 +1,1049 @@
+module std::gui, gui
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// Applications with buttons, text boxes, menus, lists:  import gui
+//
+//     import gui
+//
+//     func main() {
+//         mut ui := gui::open("Counter", 320, 200) else { println(err); return }
+//         mut count := 0
+//         mut name: str = "you"
+//         for ui.frame() {
+//             ui.heading("Hello $(name)!")
+//             ui.text_box(&name)
+//             ui.row([0, 0])                                  // the next two beside each other
+//             if ui.button("+1") { count += 1 }
+//             if ui.button("Reset") { count = 0 }
+//             ui.label("Count: $(count)")
+//         }
+//     }
+//
+// The loop runs once for every picture: each call draws its widget and says what the user did with it. There are no callbacks and no
+// objects to keep in step with your data: your variables are the state. frame() waits until something happens, so a program that
+// nobody uses needs no processor time; redraw_in(ms) asks for the next picture earlier (clocks, animations).
+//
+// Where things go: below each other, as wide as the window. row([120, 0, 80]) puts the next three beside each other: 120 and 80 wide, 0
+// takes the rest (several 0 share it). flow() puts everything beside each other, as wide as it needs, until new_line().
+// begin() ... end() is a column of its own, also inside of a row; begin_panel, begin_scroll and begin_dialog are the same with a look.
+// Sizes are in units of 1/96 inch: on a screen that Windows sets to 150% everything is drawn 1.5 times as big, and sharp.
+//
+// Build with `gawinc build --windowed app.gw`, or Windows opens a console beside the window.
+
+import core::vector
+import core::map
+import canvas
+import window
+import os
+//import "Text.gw"
+
+pub struct Theme {
+    pub:
+    back: u32               // behind everything
+    panel: u32
+    widget: u32             // buttons
+    widget_hover: u32
+    widget_down: u32
+    field: u32              // where text is typed
+    border: u32
+    text: u32
+    dim: u32                // text that matters less
+    accent: u32             // what is chosen, and the main button
+    on_accent: u32
+    select: u32             // behind marked text
+    danger: u32
+    radius: f32
+}
+pub func light() -> Theme {
+    return Theme { back: 0xFFF7F7F8, panel: 0xFFFFFFFF, widget: 0xFFFFFFFF, widget_hover: 0xFFF0F1F3, widget_down: 0xFFE4E6EA, field: 0xFFFFFFFF, border: 0xFFD5D8DE, text: 0xFF1B1D22, dim: 0xFF6A707C,
+                   accent: 0xFF2563EB, on_accent: 0xFFFFFFFF, select: 0xFFBFD6FF, danger: 0xFFD13438, radius: 6.0 }
+}
+pub func dark() -> Theme {
+    return Theme { back: 0xFF1B1D22, panel: 0xFF24272E, widget: 0xFF30343D, widget_hover: 0xFF3A3F4A, widget_down: 0xFF282B33, field: 0xFF15171B, border: 0xFF434956, text: 0xFFE8EAEE, dim: 0xFF9AA1AE,
+                   accent: 0xFF5B9BFF, on_accent: 0xFF0B1220, select: 0xFF2C4F86, danger: 0xFFFF7B7F, radius: 6.0 }
+}
+
+struct Mem { h: f32  scroll: f32  scroll_x: f32  seen: u64 }                   // what a widget or area needs to know from the picture before
+struct Press { key: window::Key  shift: bool  ctrl: bool  alt: bool }
+enum AreaKind { column, panel, scroll, dialog }
+struct Area {
+    kind: AreaKind
+    id: u64
+    x: f32                  // the space for its widgets
+    y: f32                  // where the next line begins
+    w: f32
+    top: f32
+    bottom: f32             // where the area must end, if it has a height of its own (else a big number)
+    cells: Vector[f32]      // the widths of this line; empty: one widget, all of it
+    cell: usize
+    cx: f32                 // the next widget in the line
+    line_h: f32
+    flowing: bool
+    view: canvas::Rect      // the outside
+    clip: canvas::Rect      // the clip before it
+    layer: i32
+}
+struct Popup { owner: u64  x: f32  y: f32  w: f32  items: Vector[str]  now: i32  hot: i32  scroll: f32  box: canvas::Rect  seen: bool }
+
+pub struct Gui {
+    pub:
+    window: window::Window
+    theme: Theme
+    font: canvas::Font
+    bold: canvas::Font
+    mono: canvas::Font      // for code: text_area(..., code = true)
+    text_size: f32          // 14.0
+    ask_before_close: bool  // true: the x of the window only makes closing() true; close() ends the program's loop
+    exposed:
+    scale: f32
+    running: bool
+    count: u64              // pictures so far
+    started: u64
+    // ---- what the user does, for this picture
+    waiting: ?window::Event
+    mx: f32
+    my: f32
+    pressed: bool
+    released: bool
+    held: bool
+    right_pressed: bool
+    wheel: f32
+    presses: Vector[Press]
+    typed: str
+    clicks: i32             // 2: double click
+    click_at: u64
+    click_x: f32
+    click_y: f32
+    shift: bool
+    ctrl: bool              // during the last click
+    close_asked: bool
+    files: Vector[str]
+    // ---- who has the mouse and the keyboard
+    active: u64
+    focus: u64
+    focus_ring: bool
+    tab: i32
+    take_next: bool
+    before: u64             // the widget that can have the keyboard before this one
+    layer: i32              // 0 the window, 1 a dialog
+    top_layer: i32          // of the picture before
+    now_layer: i32
+    again: i32              // pictures to draw without waiting
+    due: i64                // ... and one after so many ms (-1: no)
+    cursor: window::Cursor
+    // ---- layout
+    areas: Vector[Area]
+    mem: HashMap[u64, Mem]
+    used: HashMap[u64, u32]
+    last: canvas::Rect      // the last widget
+    last_id: u64
+    last_hover: bool
+    last_enter: bool
+    off: bool               // disabled(true)
+    // ---- on top of everything
+    popup: Popup
+    picked: i32
+    shut: u64
+    tip: str
+    tip_id: u64
+    tip_since: u64
+    tip_x: f32
+    tip_y: f32
+    edit: Edit
+    typing: bool            // a text has the keyboard in this picture, and its caret is there
+    type_x: f32
+    type_y: f32
+    type_h: f32
+}
+
+pub func open(title: str, width: i32, height: i32) -> Gui, !!str {
+    font := canvas::Font::system() else { return !!Error(err) }
+    bold := canvas::Font::system_bold() else { return !!Error(err) }
+    mono := canvas::Font::mono() else { return !!Error(err) }
+    w := window::open(title, width, height) else { return !!Error(err) }
+    return Gui { window: w, theme: if window::dark() then dark() else light(), font: font, bold: bold, mono: mono, text_size: 14.0, ask_before_close: false, scale: 1.0, started: os::monotonic_ns(),
+                 waiting: none, mx: -1000.0, my: -1000.0, typed: "", due: -1, again: 1, tip: "", picked: -1, .. }
+}
+
+// the system's dialogs, as in `window`
+pub func message(title: str, text: str) { window::message(title, text) }
+pub func ask(title: str, text: str) -> window::Answer { return window::ask(title, text) }
+pub func open_file(title: str = "Open", kinds: str = "") -> ?str { return window::open_file(title, kinds) }
+pub func save_file(title: str = "Save as", name: str = "", kinds: str = "") -> ?str { return window::save_file(title, name, kinds) }
+pub func pick_folder(title: str = "Folder") -> ?str { return window::pick_folder(title) }
+
+const FAR: f32 = 1.0e7
+func larger(a: f32, b: f32) -> f32 { return if a > b then a else b }
+func smaller(a: f32, b: f32) -> f32 { return if a < b then a else b }
+func whole(x: f32) -> f32 { return if x >= 0.0 then ((x + 0.5) as i64) as f32 else -((0.5 - x) as i64) as f32 }
+
+// ================================================================ one picture after the other
+for *mut ui: Gui => {
+    // Shows the picture that was drawn, waits until there is a reason for another one, and begins it. false: the window was closed.
+    pub func frame() -> bool {
+        if ui.running { ui.finish() }
+        ui.running = false
+        if !ui.window.is_open() { return false }
+        ui.gather()
+        if !ui.window.is_open() { return false }
+        ui.running = true
+        ui.count += 1
+        ui.scale = ui.window.scale()
+        ui.used.clear()
+        ui.areas = Vector[Area]::new(8) else { panic(err) }
+        ui.layer = 0
+        ui.now_layer = 0
+        ui.before = 0
+        ui.last = canvas::rect(0.0, 0.0, 0.0, 0.0)
+        ui.last_id = 0
+        ui.last_enter = false
+        ui.off = false
+        ui.cursor = window::Cursor::arrow
+        ui.popup.seen = false
+        ui.tip = ""
+        if ui.focus == 0 && ui.tab == 1 { ui.take_next = true; ui.tab = 0 }
+        ui.popup_input()
+        if ui.count % 512 == 0 { ui.forget() }
+        ui.window.canvas.no_clip()
+        ui.window.canvas.clear(ui.theme.back)
+        w := ui.window.canvas.width as f32
+        h := ui.window.canvas.height as f32
+        p := ui.u(12)
+        ui.areas.push_back(Area { kind: AreaKind::column, id: 1, x: p, y: p, w: w - p * 2.0, top: p, bottom: h - p, view: canvas::rect(0.0, 0.0, w, h), clip: canvas::rect(0.0, 0.0, w, h), .. })
+        return true
+    }
+    // the next picture comes after `ms` milliseconds, also when the user does nothing
+    pub func redraw_in(ms: i32) { if ui.due < 0 || (ms as i64) < ui.due { ui.due = ms as i64 } }
+    pub func close() { ui.window.close() }
+    // the user wants to close the window (with ask_before_close)
+    pub func closing() -> bool { return ui.close_asked }
+    // was it pressed?  "ctrl+s", "ctrl+shift+z", "f5", "escape"
+    pub func shortcut(keys: str) -> bool {
+        mut want := Press { key: window::Key::unknown, .. }
+        parts := keys.to_lower().split('+')
+        for p in parts.as_slice() {
+            n := p.trim()
+            if n == "ctrl" { want.ctrl = true } else if n == "shift" { want.shift = true } else if n == "alt" { want.alt = true } else { want.key = #key_named(n) }
+        }
+        if ui.now_layer < ui.top_layer { return false }
+        for p in ui.presses.as_slice() { if p.key == want.key && p.ctrl == want.ctrl && p.shift == want.shift && p.alt == want.alt && p.key != window::Key::unknown { return true } }
+        return false
+    }
+
+    func gather() {
+        ui.pressed = false
+        ui.released = false
+        ui.right_pressed = false
+        ui.wheel = 0.0
+        ui.typed = ""
+        ui.tab = 0
+        ui.close_asked = false
+        mut fresh: Vector[Press]
+        ui.presses = fresh
+        mut none_yet: Vector[str]
+        ui.files = none_yet
+        if ui.again <= 0 {
+            timer := ui.due
+            if ui.waiting == none { ui.waiting = ui.window.wait(if timer < 0 then -1 else timer as i32) }
+        }
+        ui.again -= 1
+        ui.due = -1
+        mut got := false
+        for {
+            mut e := plain()
+            if ui.waiting != none { e = ui.waiting.unwrap(); ui.waiting = none } else { e = ui.window.poll() else { break } }
+            // one thing at a time: what comes after a click, a key or the wheel belongs to the next picture
+            mouse := e.kind == window::Kind::mouse_move || e.kind == window::Kind::mouse_down || e.kind == window::Kind::mouse_up || e.kind == window::Kind::mouse_leave
+            if (got && (mouse || e.kind == window::Kind::key_down || e.kind == window::Kind::wheel)) || (ui.wheel != 0.0 && mouse) { ui.waiting = e; break }
+            ui.again = 1                                           // what a click changes may be shown above it: one more picture
+            match e.kind {
+                .mouse_move then { ui.mx = e.x; ui.my = e.y }
+                .mouse_leave then { if !ui.held { ui.mx = -1000.0; ui.my = -1000.0 } }
+                .mouse_down then {
+                    ui.mx = e.x
+                    ui.my = e.y
+                    if e.button == 0 {
+                        ui.pressed = true
+                        ui.held = true
+                        now := os::monotonic_ns() / 1000000
+                        dx := e.x - ui.click_x
+                        dy := e.y - ui.click_y
+                        ui.clicks = if now - ui.click_at < 450 && dx * dx + dy * dy < 30.0 * ui.scale * ui.scale then ui.clicks + 1 else 1
+                        ui.click_at = now
+                        ui.click_x = e.x
+                        ui.click_y = e.y
+                        ui.focus_ring = false
+                    } else if e.button == 1 { ui.right_pressed = true }
+                    ui.shift = e.shift
+                    ui.ctrl = e.ctrl
+                    got = true
+                }
+                .mouse_up then { ui.mx = e.x; ui.my = e.y; if e.button == 0 { ui.released = true; ui.held = false }; got = true }
+                .wheel then { ui.wheel += e.wheel; ui.mx = e.x; ui.my = e.y }
+                .key_down then {
+                    if e.key == window::Key::tab && !e.ctrl && !e.alt { ui.tab = if e.shift then -1 else 1 }
+                    ui.presses.push_back(Press { key: e.key, shift: e.shift, ctrl: e.ctrl, alt: e.alt })
+                    ui.shift = e.shift
+                    got = true
+                }
+                .text then { ui.typed = "$(ui.typed)$(e.text)" }
+                .blur then { ui.held = false; ui.active = 0; ui.popup.owner = 0 }
+                .close then { if ui.ask_before_close { ui.window.keep_open(); ui.close_asked = true } else { return } }
+                .dropped then { ui.files.push_back(e.text) }
+                default then { }
+            }
+        }
+    }
+
+    // what lies on top, then the picture goes to the screen
+    func finish() {
+        if ui.areas.len() != 1 { panic("gui: $(ui.areas.len() - 1) begin...() without end() in this picture") }
+        ui.window.canvas.no_clip()
+        ui.now_layer = 0
+        ui.top_layer = ui.layer
+        if ui.popup.owner != 0 { if ui.popup.seen { ui.draw_popup() } else { ui.popup.owner = 0 } }
+        ui.draw_tip()
+        if ui.take_next { ui.take_next = false; ui.focus = 0; ui.tab = 0 }           // behind the last one
+        if ui.released { ui.active = 0 }
+        if ui.pressed && ui.active == 0 && ui.popup.owner == 0 { ui.focus = 0 }        // a click beside everything
+        ui.window.set_cursor(ui.cursor)
+        ui.window.set_typing(ui.typing, ui.type_x, ui.type_y, ui.type_h)
+        ui.typing = false
+        if !ui.window.has_events() || ui.count % 4 == 0 { ui.window.show() }
+    }
+    func forget() {                                                 // of what was not there for a long time
+        mut old: Vector[u64]
+        for e in ui.mem.entries() { if e.value.seen + 2048 < ui.count { old.push_back(*e.key) } }
+        for k in old.as_slice() { ui.mem.remove(k) }
+    }
+}
+func plain() -> window::Event { return window::Event { kind: window::Kind::focus, key: window::Key::unknown, text: "", .. } }
+func #key_named(n: str) -> window::Key {
+    if n.len == 1 {
+        c := n.units()[0] as u32
+        if c >= 97 && c <= 122 { return (window::Key::a as u32 + c - 97) as window::Key }
+        if c >= 48 && c <= 57 { return (window::Key::n0 as u32 + c - 48) as window::Key }
+        if c == 45 { return window::Key::minus }
+        if c == 44 { return window::Key::comma }
+        if c == 46 { return window::Key::period }
+    }
+    if n.starts_with("f") { k := n.substr(1, n.len as isize).to_int() else { 0 }; if k >= 1 && k <= 12 { return (window::Key::f1 as u32 + k as u32 - 1) as window::Key } }
+    return match n {
+        "enter" then window::Key::enter
+        "escape", "esc" then window::Key::escape
+        "tab" then window::Key::tab
+        "space" then window::Key::space
+        "delete" then window::Key::delete
+        "backspace" then window::Key::backspace
+        "insert" then window::Key::insert
+        "home" then window::Key::home
+        "end" then window::Key::end
+        "page_up" then window::Key::page_up
+        "page_down" then window::Key::page_down
+        "left" then window::Key::left
+        "right" then window::Key::right
+        "up" then window::Key::up
+        "down" then window::Key::down
+        "plus" then window::Key::plus
+        "minus" then window::Key::minus
+        default then window::Key::unknown
+    }
+}
+
+for ui: Gui => {
+    pub func u(n: i32) -> f32 { return whole(n as f32 * ui.scale) }          // units to pixels
+    func px() -> f32 { return ui.text_size * ui.scale }
+    func line_h() -> f32 { return whole(ui.font.line_height(ui.px())) }
+    func control_h() -> f32 { return whole(ui.line_h() + ui.u(12)) }
+    // seconds since the start, for animations
+    pub func time() -> f64 { return (os::monotonic_ns() - ui.started) as f64 / 1000000000.0 }
+    // the files that were dropped on the window (Windows)
+    pub func dropped() -> []str { return ui.files.as_slice() }
+    // the mouse, in pixels
+    pub func mouse_x() -> f32 { return ui.mx }
+    pub func mouse_y() -> f32 { return ui.my }
+    // the place of the last widget, in pixels
+    pub func last_rect() -> canvas::Rect { return ui.last }
+    // is the mouse on the last widget?  was it clicked with the right button?  was Enter pressed in it (a text box)?
+    pub func hovered() -> bool { return ui.last_hover }
+    pub func right_clicked() -> bool { return ui.last_hover && ui.right_pressed }
+    pub func submitted() -> bool { return ui.last_enter }
+    func remembered(id: u64) -> Mem { m := ui.mem.get(id) else { return Mem { .. } }; return *m }
+}
+
+// ================================================================ where things go
+for *mut ui: Gui => {
+    func top() -> &Area { return &ui.areas.as_slice()[ui.areas.len() - 1] }
+
+    // the next widgets are beside each other: one for every number, which is its width; 0: a share of what is left
+    pub func row(widths: []i32) {
+        ui.end_line()
+        a := ui.top()
+        mut fixed: f32 = 0.0
+        mut shares: f32 = 0.0
+        for w in widths { if w > 0 { fixed += ui.u(w) } else { shares += 1.0 } }
+        room := larger(0.0, a.w - fixed - ui.u(8) * (if widths.len > 0 then widths.len - 1 else 0) as f32)
+        mut cells: Vector[f32]
+        for w in widths { cells.push_back(if w > 0 then ui.u(w) else room / shares) }
+        *mut a.cells = cells
+        *mut a.cell = 0
+        *mut a.cx = a.x
+    }
+    // the next widgets are beside each other, each as wide as it needs, until new_line()
+    pub func flow() { ui.end_line(); a := ui.top(); *mut a.flowing = true; *mut a.cx = a.x }
+    pub func new_line() { ui.end_line() }
+    // a gap
+    pub func space(height: i32 = 8) { ui.end_line(); a := ui.top(); *mut a.y += ui.u(height) }
+    // the next widgets are grey and do nothing, until disabled(false)
+    pub func disabled(on: bool) { ui.off = on }
+
+    func end_line() {
+        a := ui.top()
+        if a.cells.len() > 0 || a.flowing {
+            if a.line_h > 0.0 { *mut a.y += a.line_h + ui.u(8) }
+            mut none_left: Vector[f32]
+            *mut a.cells = none_left
+            *mut a.flowing = false
+            *mut a.line_h = 0.0
+        }
+    }
+    func in_line() -> bool { a := ui.top(); return a.flowing || a.cells.len() > 0 }
+    // how wide the next widget will be
+    func next_w(want: f32) -> f32 {
+        a := ui.top()
+        if a.flowing { return smaller(want, a.w) }
+        return if a.cell < a.cells.len() then a.cells.as_slice()[a.cell] else a.w
+    }
+    // the place of the next widget
+    func place(want: f32, h: f32) -> canvas::Rect {
+        a := ui.top()
+        w := ui.next_w(want)
+        if a.flowing {
+            if a.cx > a.x && a.cx + w > a.x + a.w + 0.5 { *mut a.y += a.line_h + ui.u(8); *mut a.cx = a.x; *mut a.line_h = 0.0 }
+            r := canvas::rect(whole(a.cx), whole(a.y), whole(w), h)
+            *mut a.cx += w + ui.u(8)
+            if h > a.line_h { *mut a.line_h = h }
+            return r
+        }
+        if a.cells.len() == 0 {
+            r := canvas::rect(whole(a.x), whole(a.y), whole(a.w), h)
+            *mut a.y += h + ui.u(8)
+            return r
+        }
+        r := canvas::rect(whole(a.cx), whole(a.y), whole(a.cx + w) - whole(a.cx), h)
+        *mut a.cx += w + ui.u(8)
+        *mut a.cell += 1
+        if h > a.line_h { *mut a.line_h = h }
+        if a.cell == a.cells.len() { ui.end_line() }
+        return r
+    }
+    // height: 0 the rest of the area, less than 0: the rest, but so much stays free
+    func tall(height: i32, least: f32) -> f32 {
+        if height > 0 { return ui.u(height) }
+        a := ui.top()
+        if a.bottom >= FAR { return least }
+        return larger(least, a.bottom - a.y - ui.u(-height) - (if height < 0 then ui.u(8) else 0.0))
+    }
+
+    // ---- areas in the area. Everything that begins needs an end().
+    // a column of its own: a cell of a row can hold several widgets
+    pub func begin(line: i32 = __LINE, file: str = __FILE) { ui.open_area(AreaKind::column, 0, line, file) }
+    // the same on a card
+    pub func begin_panel(line: i32 = __LINE, file: str = __FILE) { ui.open_area(AreaKind::panel, 0, line, file) }
+    // what is higher than `height` can be scrolled; 0: down to the end of the window, -40: ... but 40 stay free
+    pub func begin_scroll(height: i32 = 0, line: i32 = __LINE, file: str = __FILE) { ui.open_area(AreaKind::scroll, height, line, file) }
+    // In the middle, above the window, which waits until it is gone. Call it after everything else, for as long as it should be there:
+    //     if sure { ui.begin_dialog("Delete?", 300); ...; if ui.button("Yes") { sure = false }; ui.end() }
+    pub func begin_dialog(title: str, width: i32 = 360, line: i32 = __LINE, file: str = __FILE) {
+        ui.open_area(AreaKind::dialog, width, line, file)
+        ui.heading(title)
+    }
+
+    func open_area(kind: AreaKind, size: i32, line: i32, file: str) {
+        id := ui.id(9 + kind as u64, line, file)
+        m := ui.remembered(id)
+        before := ui.window.canvas.clip()
+        p := if kind == AreaKind::column then 0.0 else if kind == AreaKind::dialog then ui.u(20) else ui.u(12)
+        if kind == AreaKind::dialog {
+            c := &ui.window.canvas
+            c.no_clip()
+            sw := c.width as f32
+            sh := c.height as f32
+            c.fill_rect(0.0, 0.0, sw, sh, 0x66000000)
+            w := smaller(ui.u(size), sw - ui.u(16))
+            h := m.h + p * 2.0
+            x := whole((sw - w) / 2.0)
+            y := larger(ui.u(8), whole((sh - h) / 2.5))
+            c.shadow(x, y + ui.u(6), w, h, ui.u(10), ui.u(24), 0x70000000)
+            c.fill_round(x, y, w, h, ui.u(10), ui.theme.panel)
+            c.stroke_round(x, y, w, h, ui.u(10), larger(1.0, ui.scale), ui.theme.border)
+            if m.h == 0.0 { ui.again = 2 }                          // its height is known after the first time
+            ui.layer = 1
+            before_layer := ui.now_layer
+            ui.now_layer = 1
+            ui.areas.push_back(Area { kind: kind, id: id, x: x + p, y: y + p, w: w - p * 2.0, top: y + p, bottom: FAR, view: canvas::rect(x, y, w, h), clip: before, layer: before_layer, .. })
+            return
+        }
+        h := if kind == AreaKind::scroll then ui.tall(size, ui.u(60)) else m.h + p * 2.0
+        r := ui.place(ui.u(200), h)
+        c := &ui.window.canvas
+        if kind != AreaKind::column {
+            t := larger(1.0, ui.scale)
+            c.fill_round(r.x, r.y, r.w, r.h, ui.theme.radius * ui.scale + 2.0, ui.theme.panel)
+            c.stroke_round(r.x, r.y, r.w, r.h, ui.theme.radius * ui.scale + 2.0, t, ui.theme.border)
+        }
+        if m.h == 0.0 { ui.again = 2 }
+        if kind == AreaKind::scroll {
+            c.set_clip(before.common(r.inset(larger(1.0, ui.scale))))
+            ui.areas.push_back(Area { kind: kind, id: id, x: r.x + p, y: r.y + p - whole(m.scroll), w: r.w - p * 2.0 - (if m.h + p * 2.0 > r.h then ui.u(8) else 0.0), top: r.y + p - whole(m.scroll), bottom: FAR, view: r, clip: before, .. })
+            return
+        }
+        ui.areas.push_back(Area { kind: kind, id: id, x: r.x + p, y: r.y + p, w: r.w - p * 2.0, top: r.y + p, bottom: FAR, view: r, clip: before, .. })
+    }
+
+    pub func end() {
+        ui.end_line()
+        if ui.areas.len() < 2 { panic("gui: end() without a begin...()") }
+        a := ui.top()
+        id := a.id
+        kind := a.kind
+        view := a.view
+        clip := a.clip
+        layer := a.layer
+        h := larger(1.0, a.y - a.top - ui.u(8))
+        mut m := ui.remembered(id)
+        if m.h != h { m.h = h; ui.again = if ui.again > 1 then ui.again else 1 }
+        mut rest := Vector[Area]::new(8) else { panic(err) }
+        for i in 0..ui.areas.len() - 1 { rest.push_back(#copy_area(&ui.areas.as_slice()[i])) }
+        ui.areas = rest
+        ui.window.canvas.set_clip(clip)
+        if kind == AreaKind::dialog { ui.now_layer = layer }
+        if kind == AreaKind::scroll { m.scroll = ui.scrollbar(id, view, h + ui.u(24), m.scroll) }
+        m.seen = ui.count
+        ui.mem.insert(id, m)
+    }
+
+    // the bar at the right of an area, and the wheel; gives the new position
+    func scrollbar(id: u64, view: canvas::Rect, inner: f32, at: f32) -> f32 {
+        most := larger(0.0, inner - view.h)
+        mut s := at
+        if ui.wheel != 0.0 && most > 0.0 && ui.over(view) { s -= ui.wheel * ui.line_h() * 3.0; ui.wheel = 0.0 }
+        if most > 0.0 {
+            w := ui.u(6)
+            track := canvas::rect(view.right() - w - ui.u(3), view.y + ui.u(4), w, view.h - ui.u(8))
+            h := larger(ui.u(24), track.h * view.h / inner)
+            y := track.y + (track.h - h) * (if s < 0.0 then 0.0 else if s > most then 1.0 else s / most)
+            bar := id +% 77
+            wide := canvas::rect(track.x - ui.u(4), track.y, w + ui.u(7), track.h)
+            if ui.pressed && (ui.active == 0 || ui.active == id) && ui.over(wide) {          // (the widget around it has been clicked, too)
+                ui.active = bar
+                ui.edit.grab = if ui.my >= y && ui.my < y + h then ui.my - y else h / 2.0
+            }
+            if ui.active == bar && track.h > h { s = (ui.my - ui.edit.grab - track.y) / (track.h - h) * most }
+            s = larger(0.0, smaller(s, most))
+            y2 := track.y + (track.h - h) * s / most
+            ui.window.canvas.fill_round(track.x, y2, w, h, w / 2.0, canvas::fade(ui.theme.dim, if ui.active == bar then 0.9 else if ui.over(wide) then 0.7 else 0.4))
+        } else { s = 0.0 }
+        if s != at { ui.again = if ui.again > 1 then ui.again else 1 }
+        return s
+    }
+
+    // ---- who is it?  A widget is known by the line of the program that made it, and how often that line ran in this picture.
+    func id(kind: u64, line: i32, file: str) -> u64 {
+        key := (file.hash() ^ ((line as u64) << 8) ^ kind) *% 0x9E3779B97F4A7C15 ^ (if ui.areas.len() > 0 then ui.top().id else 0)
+        seen := ui.used.get(key)
+        n: u32 = if seen != none then *seen + 1 else 1
+        ui.used.insert(key, n)
+        r := core::map::mix64(key +% (n as u64) *% 0xD6E8FEB86659FD93)
+        return if r < 1000 then r + 1000 else r
+    }
+    // is the mouse there, and nothing in front of it?
+    func over(r: canvas::Rect) -> bool {
+        if ui.now_layer < ui.top_layer { return false }
+        if ui.popup.owner != 0 && ui.popup.box.contains(ui.mx, ui.my) { return false }
+        return r.contains(ui.mx, ui.my) && ui.window.canvas.clip().contains(ui.mx, ui.my)
+    }
+    // the mouse and the keyboard for a widget
+    func act(id: u64, r: canvas::Rect, keys: bool) -> Act {
+        mut a := Act { .. }
+        ui.last = r
+        ui.last_id = id
+        ui.last_enter = false
+        ui.last_hover = ui.over(r)
+        if ui.off { return a }
+        a.hover = ui.last_hover && (ui.active == 0 || ui.active == id)
+        if a.hover && ui.pressed { ui.active = id; if keys { ui.focus = id } }
+        a.down = ui.active == id
+        if a.down && ui.released && a.hover { a.clicked = true }
+        if keys && ui.now_layer >= ui.top_layer {
+            if ui.take_next { ui.take_next = false; ui.focus = id; ui.focus_ring = true }
+            else if ui.focus == id && ui.tab == 1 { ui.take_next = true; ui.tab = 0; ui.focus = 0 }
+            else if ui.focus == id && ui.tab == -1 { ui.focus = ui.before; ui.focus_ring = true; ui.tab = 0; ui.again = 2 }
+            ui.before = id
+            a.focused = ui.focus == id
+        }
+        return a
+    }
+    func key(k: window::Key) -> bool {
+        for p in ui.presses.as_slice() { if p.key == k && !p.ctrl && !p.alt { return true } }
+        return false
+    }
+    func ring(r: canvas::Rect, focused: bool) {
+        if focused && ui.focus_ring { ui.window.canvas.stroke_round(r.x - ui.u(2), r.y - ui.u(2), r.w + ui.u(4), r.h + ui.u(4), ui.theme.radius * ui.scale + ui.u(2), larger(1.5, 1.5 * ui.scale), ui.theme.accent) }
+    }
+    func color(c: u32) -> u32 { return if ui.off then canvas::fade(c, 0.45) else c }
+    func write(r: canvas::Rect, s: str, color: u32, align: i32) {           // one line, in the middle of the height; -1 left, 0 middle, 1 right
+        w := ui.font.width(ui.px(), s)
+        x := if align < 0 || w > r.w then r.x else if align == 0 then r.x + (r.w - w) / 2.0 else r.right() - w
+        y := r.y + whole((r.h - ui.line_h()) / 2.0)
+        if w > r.w + 1.0 {                                                 // too long: ends with ...
+            dots := ui.font.width(ui.px(), "…")
+            n := ui.font.index_at(ui.px(), s, r.w - dots - ui.px() * 0.3)
+            ui.window.canvas.text(&ui.font, ui.px(), r.x, y, s.substr(0, n as isize) + "…", color)
+            return
+        }
+        ui.window.canvas.text(&ui.font, ui.px(), whole(x), y, s, color)
+    }
+}
+struct Act { hover: bool  down: bool  clicked: bool  focused: bool }
+func #copy_area(a: &Area) -> Area {
+    return Area { kind: a.kind, id: a.id, x: a.x, y: a.y, w: a.w, top: a.top, bottom: a.bottom, cells: a.cells.clone(), cell: a.cell, cx: a.cx, line_h: a.line_h, flowing: a.flowing, view: a.view, clip: a.clip, layer: a.layer }
+}
+
+// ================================================================ widgets
+for *mut ui: Gui => {
+    // ---- text
+    pub func label(s: str) { ui.words(s, ui.theme.text, false) }
+    // text that matters less
+    pub func hint(s: str) { ui.words(s, ui.theme.dim, false) }
+    pub func colored(s: str, color: u32) { ui.words(s, color, false) }
+    pub func heading(s: str) { ui.words(s, ui.theme.text, true) }
+
+    // lines that are too long are broken between words
+    func words(s: str, color: u32, big: bool) {
+        size := if big then whole(ui.px() * 1.35) else ui.px()
+        f := if big then &ui.bold else &ui.font
+        lh := whole(f.line_height(size) * 1.1)
+        w := larger(ui.u(20), ui.next_w(f.width(size, s) + 2.0))
+        mut lines: Vector[str]
+        for part in s.split('\n').as_slice() {
+            if f.width(size, part) <= w { lines.push_back(part); continue }
+            mut line: str = ""
+            for word in part.split(' ').as_slice() {
+                next := if line.len == 0 then word else line + " " + word
+                if line.len > 0 && f.width(size, next) > w { lines.push_back(line); line = word } else { line = next }
+            }
+            lines.push_back(line)
+        }
+        n := lines.len()
+        text_h := lh * n as f32
+        // beside buttons, one line of text stands as high as they do
+        h := if ui.in_line() && n == 1 then larger(text_h, ui.control_h()) else text_h
+        r := ui.place(f.width(size, s) + 2.0, h)
+        ui.last = r
+        ui.last_hover = ui.over(r)
+        ui.last_id = 0
+        mut y := r.y + (h - text_h) / 2.0 + (lh - f.line_height(size)) / 2.0
+        for l in lines.as_slice() { ui.window.canvas.text(f, size, r.x, y, l, ui.color(color)); y += lh }
+    }
+    pub func separator() {
+        r := ui.place(ui.u(9), ui.u(9))
+        if ui.top().flowing { ui.window.canvas.fill_rect(r.x + ui.u(4), r.y, larger(1.0, ui.scale), ui.control_h(), ui.theme.border) }
+        else { ui.window.canvas.fill_rect(r.x, r.y + ui.u(4), r.w, larger(1.0, ui.scale), ui.theme.border) }
+    }
+
+    // ---- buttons: true when it was clicked (or Enter or Space, when it has the keyboard)
+    pub func button(s: str, line: i32 = __LINE, file: str = __FILE) -> bool { return ui.any_button(s, 0, line, file) }
+    // the one that most people want
+    pub func main_button(s: str, line: i32 = __LINE, file: str = __FILE) -> bool { return ui.any_button(s, 1, line, file) }
+    // the one that destroys something
+    pub func danger_button(s: str, line: i32 = __LINE, file: str = __FILE) -> bool { return ui.any_button(s, 2, line, file) }
+
+    func any_button(s: str, look: i32, line: i32, file: str) -> bool {
+        id := ui.id(1, line, file)
+        r := ui.place(ui.font.width(ui.px(), s) + ui.u(28), ui.control_h())
+        a := ui.act(id, r, true)
+        t := &ui.theme
+        back := match look {
+            0 then if a.down && a.hover then t.widget_down else if a.hover then t.widget_hover else t.widget
+            1 then if a.down && a.hover then canvas::mix(t.accent, t.back, 0.25) else if a.hover then canvas::mix(t.accent, t.on_accent, 0.12) else t.accent
+            default then if a.down && a.hover then canvas::fade(t.danger, 0.3) else if a.hover then canvas::fade(t.danger, 0.15) else t.widget
+        }
+        rad := t.radius * ui.scale
+        c := &ui.window.canvas
+        c.fill_round(r.x, r.y, r.w, r.h, rad, ui.color(back))
+        if look != 1 { c.stroke_round(r.x, r.y, r.w, r.h, rad, larger(1.0, ui.scale), ui.color(if look == 2 then t.danger else t.border)) }
+        ui.write(r.inset(ui.u(6)), s, ui.color(if look == 1 then t.on_accent else if look == 2 then t.danger else t.text), 0)
+        ui.ring(r, a.focused)
+        return a.clicked || (a.focused && (ui.key(window::Key::enter) || ui.key(window::Key::space)))
+    }
+
+    // ---- choices: true when it changed
+    pub func checkbox(s: str, value: &bool, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(2, line, file)
+        box := ui.u(18)
+        r := ui.place(ui.font.width(ui.px(), s) + box + ui.u(10), if ui.in_line() then ui.control_h() else larger(box, ui.line_h()) + ui.u(4))
+        a := ui.act(id, r, true)
+        changed := a.clicked || (a.focused && ui.key(window::Key::space))
+        if changed { *mut value = !*value }
+        t := &ui.theme
+        b := canvas::rect(r.x, r.y + whole((r.h - box) / 2.0), box, box)
+        c := &ui.window.canvas
+        if *value {
+            c.fill_round(b.x, b.y, box, box, ui.u(4), ui.color(t.accent))
+            k := box / 18.0
+            ink := ui.color(t.on_accent)
+            c.line(b.x + 4.5 * k, b.y + 9.3 * k, b.x + 7.7 * k, b.y + 12.5 * k, 2.0 * k, ink)
+            c.line(b.x + 7.7 * k, b.y + 12.5 * k, b.x + 13.5 * k, b.y + 5.8 * k, 2.0 * k, ink)
+        } else {
+            c.fill_round(b.x, b.y, box, box, ui.u(4), if a.hover then t.widget_hover else t.field)
+            c.stroke_round(b.x, b.y, box, box, ui.u(4), larger(1.0, 1.3 * ui.scale), ui.color(if a.hover then t.accent else t.border))
+        }
+        ui.write(canvas::rect(r.x + box + ui.u(8), r.y, r.w - box - ui.u(8), r.h), s, ui.color(t.text), -1)
+        ui.ring(b, a.focused)
+        return changed
+    }
+    // one of several: every radio of a group gets the same variable and its own number
+    pub func radio(s: str, value: &i32, mine: i32, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(3, line, file)
+        box := ui.u(18)
+        r := ui.place(ui.font.width(ui.px(), s) + box + ui.u(10), if ui.in_line() then ui.control_h() else larger(box, ui.line_h()) + ui.u(4))
+        a := ui.act(id, r, true)
+        changed := (a.clicked || (a.focused && ui.key(window::Key::space))) && *value != mine
+        if changed { *mut value = mine }
+        t := &ui.theme
+        c := &ui.window.canvas
+        x := r.x + box / 2.0
+        y := r.y + whole((r.h - box) / 2.0) + box / 2.0
+        if *value == mine { c.fill_circle(x, y, box / 2.0, ui.color(t.accent)); c.fill_circle(x, y, box * 0.19, ui.color(t.on_accent)) }
+        else { c.fill_circle(x, y, box / 2.0, if a.hover then t.widget_hover else t.field); c.stroke_circle(x, y, box / 2.0, larger(1.0, 1.3 * ui.scale), ui.color(if a.hover then t.accent else t.border)) }
+        ui.write(canvas::rect(r.x + box + ui.u(8), r.y, r.w - box - ui.u(8), r.h), s, ui.color(t.text), -1)
+        ui.ring(canvas::rect(x - box / 2.0, y - box / 2.0, box, box), a.focused)
+        return changed
+    }
+    // a line of names, one of them is chosen: what you draw below it can depend on it
+    pub func tabs(names: []str, chosen: &i32, line: i32 = __LINE, file: str = __FILE) -> bool {
+        h := ui.control_h()
+        r := ui.place(ui.u(300), h)
+        c := &ui.window.canvas
+        c.fill_rect(r.x, r.bottom() - larger(1.0, ui.scale), r.w, larger(1.0, ui.scale), ui.theme.border)
+        mut x := r.x
+        mut changed := false
+        for i in 0..names.len {
+            id := ui.id(4, line, file)
+            w := ui.font.width(ui.px(), names[i]) + ui.u(24)
+            b := canvas::rect(whole(x), r.y, whole(w), h)
+            a := ui.act(id, b, true)
+            mine := *chosen == i as i32
+            if (a.clicked || (a.focused && (ui.key(window::Key::space) || ui.key(window::Key::enter)))) && !mine { *mut chosen = i as i32; changed = true }
+            if a.hover && !mine { c.fill_round(b.x, b.y, b.w, b.h - ui.u(3), ui.theme.radius * ui.scale, ui.theme.widget_hover) }
+            ui.write(b, names[i], ui.color(if *chosen == i as i32 then ui.theme.text else ui.theme.dim), 0)
+            if *chosen == i as i32 { c.fill_round(b.x + ui.u(8), b.bottom() - ui.u(3), b.w - ui.u(16), ui.u(3), ui.u(2), ui.theme.accent) }
+            ui.ring(b.inset(ui.u(2)), a.focused)
+            x += w
+        }
+        return changed
+    }
+    // a box that opens a list; chosen: which one, -1: none yet
+    pub func combo(items: []str, chosen: &i32, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(5, line, file)
+        mut widest: f32 = 0.0
+        if ui.top().flowing { for s in items { widest = larger(widest, ui.font.width(ui.px(), s)) } }
+        r := ui.place(widest + ui.u(44), ui.control_h())
+        a := ui.act(id, r, true)
+        t := &ui.theme
+        c := &ui.window.canvas
+        open_now := ui.popup.owner == id
+        c.fill_round(r.x, r.y, r.w, r.h, t.radius * ui.scale, ui.color(if a.hover then t.widget_hover else t.widget))
+        c.stroke_round(r.x, r.y, r.w, r.h, t.radius * ui.scale, larger(1.0, ui.scale), ui.color(if open_now then t.accent else t.border))
+        mut changed := false
+        if ui.picked >= 0 && ui.shut == id { if *chosen != ui.picked { *mut chosen = ui.picked; changed = true }; ui.picked = -1 }
+        s := if *chosen >= 0 && (*chosen as usize) < items.len then items[*chosen as usize] else ""
+        ui.write(canvas::rect(r.x + ui.u(10), r.y, r.w - ui.u(36), r.h), s, ui.color(t.text), -1)
+        ax := r.right() - ui.u(16)
+        ay := r.y + r.h / 2.0
+        k := ui.scale
+        c.line(ax - 4.0 * k, ay - 2.0 * k, ax, ay + 2.0 * k, 1.6 * k, ui.color(t.dim))
+        c.line(ax, ay + 2.0 * k, ax + 4.0 * k, ay - 2.0 * k, 1.6 * k, ui.color(t.dim))
+        ui.ring(r, a.focused)
+        if a.focused && !open_now && items.len > 0 && ui.shut != id {
+            if ui.key(window::Key::down) && *chosen + 1 < items.len as i32 { *mut chosen = *chosen + 1; return true }
+            if ui.key(window::Key::up) && *chosen > 0 { *mut chosen = *chosen - 1; return true }
+        }
+        wants := (ui.pressed && a.down) || (a.focused && (ui.key(window::Key::space) || ui.key(window::Key::enter)))
+        ui.offer(id, wants && !open_now && ui.shut != id, r.x, r.bottom() + ui.u(2), r.w, items, *chosen)
+        return changed
+    }
+
+    // ---- menus: a line of these in flow() or row() is a menu bar
+    //     match ui.menu("File", ["New", "Open...\tCtrl+O", "-", "Quit"]) { 0 then { ... }  1 then { ... }  3 then { ... }  default then { } }
+    // The number of the item that was chosen in this picture, else -1. "-" is a line; what follows \t stands at the right.
+    pub func menu(title: str, items: []str, line: i32 = __LINE, file: str = __FILE) -> i32 {
+        id := ui.id(6, line, file)
+        r := ui.place(ui.font.width(ui.px(), title) + ui.u(18), ui.control_h() - ui.u(4))
+        a := ui.act(id, r, false)
+        open_now := ui.popup.owner == id
+        // an open menu goes along with the mouse to its neighbour
+        slide := a.hover && ui.popup.owner != 0 && !open_now && ui.popup.now == -2
+        if a.hover || open_now { ui.window.canvas.fill_round(r.x, r.y, r.w, r.h, ui.theme.radius * ui.scale, ui.theme.widget_hover) }
+        ui.write(r, title, ui.color(ui.theme.text), 0)
+        ui.offer(id, ((ui.pressed && a.down) || slide) && !open_now && ui.shut != id, r.x, r.bottom() + ui.u(2), 0.0, items, -2)
+        if ui.picked >= 0 && ui.shut == id { n := ui.picked; ui.picked = -1; return n }
+        return -1
+    }
+    // the menu of the right mouse button, for the last widget
+    pub func context_menu(items: []str, line: i32 = __LINE, file: str = __FILE) -> i32 {
+        id := ui.id(7, line, file)
+        ui.offer(id, ui.last_hover && ui.right_pressed, ui.mx, ui.my, 0.0, items, -3)
+        if ui.picked >= 0 && ui.shut == id { n := ui.picked; ui.picked = -1; return n }
+        return -1
+    }
+
+    // the list that belongs to `id`: opened now, or open already
+    func offer(id: u64, opens: bool, x: f32, y: f32, w: f32, items: []str, now: i32) {
+        if opens { ui.popup.owner = id; ui.popup.hot = now; ui.popup.scroll = 0.0; ui.popup.x = x; ui.popup.y = y; ui.popup.box = canvas::rect(0.0, 0.0, 0.0, 0.0); ui.again = 2 }
+        if ui.popup.owner != id { return }
+        ui.popup.seen = true
+        if now != -3 { ui.popup.x = x; ui.popup.y = y }
+        ui.popup.w = w
+        ui.popup.now = now
+        mut v: Vector[str]
+        for s in items { v.push_back(s) }
+        ui.popup.items = v
+    }
+    func item_h(s: str) -> f32 { return if s == "-" then ui.u(9) else ui.line_h() + ui.u(10) }
+    // before the widgets: the open list goes first
+    func popup_input() {
+        ui.shut = 0
+        ui.picked = -1
+        if ui.popup.owner == 0 { return }
+        n := ui.popup.items.len() as i32
+        b := ui.popup.box
+        inside := b.contains(ui.mx, ui.my)
+        if inside {
+            if ui.wheel != 0.0 { ui.popup.scroll -= ui.wheel * ui.line_h() * 3.0; ui.wheel = 0.0 }
+            mut y := b.y + ui.u(4) - ui.popup.scroll
+            ui.popup.hot = -1
+            for i in 0..n {
+                h := ui.item_h(ui.popup.items.at(i as usize))
+                if ui.my >= y && ui.my < y + h && ui.popup.items.at(i as usize) != "-" { ui.popup.hot = i }
+                y += h
+            }
+        }
+        mut step := 0
+        if ui.key(window::Key::down) { step = 1 }
+        if ui.key(window::Key::up) { step = -1 }
+        if step != 0 && n > 0 {
+            mut k := if ui.popup.hot < 0 then (if step > 0 then -1 else n) else ui.popup.hot
+            for tries in 0..n { k = (k + step + n) % n; if ui.popup.items.at(k as usize) != "-" { break } }
+            ui.popup.hot = k
+        }
+        pick := ui.popup.hot >= 0 && ((inside && ui.released) || ui.key(window::Key::enter))
+        if pick { ui.picked = ui.popup.hot; ui.shut = ui.popup.owner; ui.popup.owner = 0; ui.again = 2 }
+        else if ui.key(window::Key::escape) || (ui.pressed && !inside && b.w > 0.0) || (ui.right_pressed && !inside) { ui.shut = ui.popup.owner; ui.popup.owner = 0 }
+        if inside { ui.pressed = false; ui.released = false }
+        if step != 0 || pick || ui.key(window::Key::escape) { mut fresh: Vector[Press]; ui.presses = fresh }
+    }
+    func draw_popup() {
+        t := &ui.theme
+        c := &ui.window.canvas
+        n := ui.popup.items.len()
+        mut w := ui.popup.w
+        mut inner := ui.u(8)
+        for s in ui.popup.items.as_slice() {
+            tab := s.find("\t")
+            left := if tab != none then s.substr(0, tab as isize) else s
+            right := if tab != none then s.substr(tab + 1, s.len as isize) else ""
+            w = larger(w, ui.font.width(ui.px(), left) + ui.u(36) + (if right.len > 0 then ui.font.width(ui.px(), right) + ui.u(28) else 0.0))
+            inner += ui.item_h(s)
+        }
+        w = whole(w)
+        sw := c.width as f32
+        sh := c.height as f32
+        h := whole(smaller(inner, smaller(ui.u(360), sh - ui.u(8))))
+        x := larger(ui.u(4), smaller(ui.popup.x, sw - w - ui.u(4)))
+        mut y := ui.popup.y
+        if y + h > sh - ui.u(4) {                                       // no room below: above, else where it fits
+            above := ui.popup.y - h - (if ui.popup.now >= -2 then ui.control_h() + ui.u(4) else 0.0)
+            y = if above >= ui.u(4) then above else larger(ui.u(4), sh - h - ui.u(4))
+        }
+        ui.popup.scroll = larger(0.0, smaller(ui.popup.scroll, inner - h))
+        rad := t.radius * ui.scale + 2.0
+        c.shadow(x, y + ui.u(3), w, h, rad, ui.u(14), 0x50000000)
+        c.fill_round(x, y, w, h, rad, t.panel)
+        c.stroke_round(x, y, w, h, rad, larger(1.0, ui.scale), t.border)
+        c.set_clip(canvas::rect(x, y + 1.0, w, h - 2.0))
+        mut iy := y + ui.u(4) - ui.popup.scroll
+        for i in 0..n {
+            s := ui.popup.items.at(i)
+            ih := ui.item_h(s)
+            if s == "-" { c.fill_rect(x + ui.u(8), whole(iy + ih / 2.0), w - ui.u(16), larger(1.0, ui.scale), t.border); iy += ih; continue }
+            hot := ui.popup.hot == i as i32
+            if hot { c.fill_round(x + ui.u(4), iy, w - ui.u(8), ih, t.radius * ui.scale, t.accent) }
+            ink := if hot then t.on_accent else t.text
+            tab := s.find("\t")
+            r := canvas::rect(x + ui.u(14), iy, w - ui.u(28), ih)
+            ui.write(r, if tab != none then s.substr(0, tab as isize) else s, ink, -1)
+            if tab != none { ui.write(r, s.substr(tab + 1, s.len as isize), if hot then t.on_accent else t.dim, 1) }
+            else if ui.popup.now == i as i32 && !hot { c.fill_round(x + ui.u(6), iy + ui.u(6), ui.u(3), ih - ui.u(12), ui.u(2), t.accent) }
+            iy += ih
+        }
+        c.no_clip()
+        nb := canvas::rect(x, y, w, h)
+        if nb.x != ui.popup.box.x || nb.y != ui.popup.box.y || nb.w != ui.popup.box.w || nb.h != ui.popup.box.h { ui.popup.box = nb; ui.again = 1 }
+    }
+
+    // a hint that appears when the mouse rests on the last widget
+    pub func tooltip(s: str) {
+        if ui.last_hover && !ui.held && ui.popup.owner == 0 { ui.tip = s; if ui.tip_id != ui.last_id || ui.tip_since == 0 { ui.tip_id = ui.last_id; ui.tip_since = os::monotonic_ns(); ui.tip_x = ui.mx; ui.tip_y = ui.my } }
+    }
+    func draw_tip() {
+        if ui.tip.len == 0 { ui.tip_since = 0; return }
+        past := (os::monotonic_ns() - ui.tip_since) / 1000000
+        if past < 500 { ui.redraw_in((501 - past) as i32); ui.tip_x = ui.mx; ui.tip_y = ui.my; return }
+        w := ui.font.width(ui.px(), ui.tip) + ui.u(20)
+        h := ui.line_h() + ui.u(10)
+        c := &ui.window.canvas
+        x := larger(ui.u(4), smaller(ui.tip_x + ui.u(4), c.width as f32 - w - ui.u(4)))
+        y := if ui.tip_y + ui.u(22) + h < c.height as f32 then ui.tip_y + ui.u(22) else ui.tip_y - h - ui.u(6)
+        c.fill_round(x, y, w, h, ui.u(5), canvas::mix(ui.theme.text, ui.theme.back, 0.1))
+        ui.write(canvas::rect(x + ui.u(10), y, w, h), ui.tip, ui.theme.back, -1)
+    }
+
+    // ---- numbers
+    pub func slider(value: &f64, from: f64, to: f64, line: i32 = __LINE, file: str = __FILE) -> bool { return ui.any_slider(value, from, to, 0.0, line, file) }
+    // whole numbers
+    pub func int_slider(value: &i32, from: i32, to: i32, line: i32 = __LINE, file: str = __FILE) -> bool {
+        mut v := *value as f64
+        if !ui.any_slider(&v, from as f64, to as f64, 1.0, line, file) { return false }
+        n := (if v >= 0.0 then v + 0.5 else v - 0.5) as i32
+        if n == *value { return false }
+        *mut value = n
+        return true
+    }
+    func any_slider(value: &f64, from: f64, to: f64, step: f64, line: i32, file: str) -> bool {
+        id := ui.id(8, line, file)
+        r := ui.place(ui.u(160), ui.control_h())
+        a := ui.act(id, r, true)
+        old := *value
+        mut v := old
+        knob := ui.u(8)
+        room := larger(1.0, r.w - knob * 2.0)
+        if a.down && ui.held || a.clicked { v = from + ((ui.mx - r.x - knob) / room) as f64 * (to - from) }
+        one := if step > 0.0 then step else (to - from) / 50.0
+        if a.focused && (ui.key(window::Key::right) || ui.key(window::Key::up)) { v = v + one }
+        if a.focused && (ui.key(window::Key::left) || ui.key(window::Key::down)) { v = v - one }
+        if step > 0.0 { k := (v - from) / step; v = from + ((if k > 0.0 then k + 0.5 else 0.0) as i64) as f64 * step }
+        v = if v < from then from else if v > to then to else v
+        changed := v != old && (a.down || a.clicked || a.focused)
+        if changed { *mut value = v }
+        part := if to > from then ((v - from) / (to - from)) as f32 else 0.0
+        t := &ui.theme
+        c := &ui.window.canvas
+        y := r.y + r.h / 2.0
+        x := r.x + knob + room * part
+        c.fill_round(r.x, y - ui.u(2), r.w, ui.u(4), ui.u(2), ui.color(t.border))
+        c.fill_round(r.x, y - ui.u(2), x - r.x, ui.u(4), ui.u(2), ui.color(t.accent))
+        c.fill_circle(x, y, knob, ui.color(if a.down then canvas::mix(t.accent, t.text, 0.2) else t.accent))
+        c.fill_circle(x, y, knob - ui.u(3), if a.hover || a.down then t.on_accent else canvas::mix(t.accent, t.on_accent, 0.85))
+        ui.ring(canvas::rect(x - knob, y - knob, knob * 2.0, knob * 2.0), a.focused)
+        return changed
+    }
+    // how far something is: 0.0 to 1.0
+    pub func progress(part: f64) {
+        r := ui.place(ui.u(160), if ui.in_line() then ui.control_h() else ui.u(8))
+        p := (if part < 0.0 then 0.0 else if part > 1.0 then 1.0 else part) as f32
+        h := ui.u(8)
+        y := r.y + whole((r.h - h) / 2.0)
+        ui.last = r
+        ui.last_hover = ui.over(r)
+        ui.window.canvas.fill_round(r.x, y, r.w, h, h / 2.0, ui.theme.border)
+        if p > 0.0 { ui.window.canvas.fill_round(r.x, y, larger(h, r.w * p), h, h / 2.0, ui.theme.accent) }
+    }
+
+    // ---- lists
+    // A line that can be chosen, for lists of your own (in a begin_scroll): true when it was clicked
+    pub func selectable(s: str, chosen: bool, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(11, line, file)
+        r := ui.place(ui.font.width(ui.px(), s) + ui.u(16), ui.line_h() + ui.u(8))
+        a := ui.act(id, r, true)
+        if chosen || a.hover { ui.window.canvas.fill_round(r.x, r.y, r.w, r.h, ui.theme.radius * ui.scale, if chosen then ui.theme.accent else ui.theme.widget_hover) }
+        ui.write(canvas::rect(r.x + ui.u(8), r.y, r.w - ui.u(16), r.h), s, ui.color(if chosen then ui.theme.on_accent else ui.theme.text), -1)
+        ui.ring(r, a.focused)
+        return a.clicked || (a.focused && (ui.key(window::Key::enter) || ui.key(window::Key::space)))
+    }
+    // Many lines with a scroll bar, one of them chosen (-1: none). Only what can be seen costs time, so 100000 lines are fine.
+    // true when another one was chosen; double_clicked() says if it was opened.
+    pub func list(items: []str, chosen: &i32, height: i32 = 0, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(12, line, file)
+        r := ui.place(ui.u(200), ui.tall(height, ui.u(80)))
+        a := ui.act(id, r, true)
+        t := &ui.theme
+        rad := t.radius * ui.scale
+        ui.window.canvas.fill_round(r.x, r.y, r.w, r.h, rad, t.field)
+        ui.window.canvas.stroke_round(r.x, r.y, r.w, r.h, rad, larger(1.0, ui.scale), ui.color(if a.focused then t.accent else t.border))
+        mut m := ui.remembered(id)
+        ih := ui.line_h() + ui.u(8)
+        p := ui.u(4)
+        inner := ih * items.len as f32 + p * 2.0
+        m.scroll = ui.scrollbar(id, r, inner, m.scroll)
+        old := *chosen
+        mut now := old
+        bar := inner > r.h
+        on_items := ui.mx < r.right() - (if bar then ui.u(14) else 0.0)
+        if a.hover && ui.pressed && on_items {
+            k := ((ui.my - r.y - p + m.scroll) / ih) as i32
+            if k >= 0 && k < items.len as i32 { now = k }
+        }
+        if a.focused && items.len > 0 {
+            page := larger(1.0, r.h / ih - 1.0) as i32
+            if ui.key(window::Key::down) { now += 1 }
+            if ui.key(window::Key::up) { now -= 1 }
+            if ui.key(window::Key::page_down) { now += page }
+            if ui.key(window::Key::page_up) { now -= page }
+            if ui.key(window::Key::home) { now = 0 }
+            if ui.key(window::Key::end) { now = items.len as i32 - 1 }
+            if now != old { now = if now < 0 then 0 else if now >= items.len as i32 then items.len as i32 - 1 else now }
+            if now != old {                                             // it stays visible
+                y := now as f32 * ih
+                if y < m.scroll { m.scroll = y }
+                if y + ih + p * 2.0 > m.scroll + r.h { m.scroll = y + ih + p * 2.0 - r.h }
+            }
+        }
+        if now != old { *mut chosen = now }
+        before := ui.window.canvas.clip()
+        ui.window.canvas.set_clip(before.common(r.inset(larger(1.0, ui.scale))))
+        first := (m.scroll / ih) as usize
+        for i in first..(if first + (r.h / ih) as usize + 2 < items.len then first + (r.h / ih) as usize + 2 else items.len) {
+            b := canvas::rect(r.x + p, r.y + p + i as f32 * ih - m.scroll, r.w - p * 2.0 - (if bar then ui.u(8) else 0.0), ih)
+            mine := now == i as i32
+            hot := a.hover && on_items && b.contains(ui.mx, ui.my)
+            if mine || hot { ui.window.canvas.fill_round(b.x, b.y, b.w, b.h, rad, if mine then ui.color(t.accent) else t.widget_hover) }
+            ui.write(canvas::rect(b.x + ui.u(8), b.y, b.w - ui.u(16), b.h), items[i], ui.color(if mine then t.on_accent else t.text), -1)
+        }
+        ui.window.canvas.set_clip(before)
+        m.seen = ui.count
+        ui.mem.insert(id, m)
+        return now != old
+    }
+    pub func double_clicked() -> bool { return ui.last_hover && ui.clicks == 2 && ui.released }
+
+    // ---- pictures and your own drawings
+    // a picture (canvas::load), as wide as it is or as wide as there is room
+    pub func image(img: &canvas::Canvas) {
+        w := smaller(img.width as f32 * ui.scale, ui.next_w(img.width as f32 * ui.scale))
+        h := if img.width > 0 then whole(w * img.height as f32 / img.width as f32) else 0.0
+        r := ui.place(w, h)
+        ui.act(ui.id(13, 0, ""), r, false)
+        ui.window.canvas.image_scaled(img, r.x, r.y, w, h)
+    }
+    // Room for a drawing of your own: gives its place in pixels; draw into ui.window.canvas. hovered(), dragging() work with it.
+    pub func area(height: i32 = 0, line: i32 = __LINE, file: str = __FILE) -> canvas::Rect {
+        id := ui.id(14, line, file)
+        r := ui.place(ui.u(200), ui.tall(height, ui.u(40)))
+        ui.act(id, r, false)
+        return r
+    }
+    // is the last widget held with the mouse (also when the mouse went elsewhere)?  was it clicked?
+    pub func dragging() -> bool { return ui.active == ui.last_id && ui.last_id != 0 && ui.held }
+    pub func clicked() -> bool { return ui.active == ui.last_id && ui.last_id != 0 && ui.released && ui.last_hover }
+}

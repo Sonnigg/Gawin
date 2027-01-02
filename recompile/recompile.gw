@@ -1,15 +1,16 @@
-// recompile: builds gawinc, gwpm, gawinls and timer, all written in Gawin, and puts them into bin/.
+// recompile: builds gawinc, gwpm, gawinls, gawinpad and timer, all written in Gawin, and puts them into bin/.
 //
-//     recompile                    all four, starting with the gawinc in bin/
+//     recompile                    all five, starting with the gawinc in bin/
 //     recompile gawinc gwpm        only these
 //     recompile --back             puts the gawinc and gwpm from before the last recompile back
-//     recompile --setup            all four, starting with the ready-made gawinc for this system in boot/bin/ (what the setup scripts do)
+//     recompile --setup            all five, starting with the ready-made gawinc for this system in boot/bin/ (what the setup scripts do)
 //     recompile --boot             gawinc, and then new ready-made ones for boot/bin/, for all ten systems
 //
 // gawinc:  the one at hand builds the source (stage 1), stage 1 builds it again (stage 2) and stage 2 once more (stage 3).
 //          Only if stage 2 and 3 are the same file it goes into bin/.
 // gwpm:    the new gawinc builds it, and the result builds it again.
 // gawinls: the new gawinc builds it (it contains the compiler's source, gawinc/gw/src).
+// gawinpad: the new gawinc builds the editor.
 // timer:   the new gawinc builds src_exec/timer.gw.
 //
 // A tool that does not build stays as it is. The old gawinc and gwpm stay as gawinc-prev and gwpm-prev.
@@ -133,6 +134,12 @@ for j: Job => {
         j.install(made, "gawinls", false) else { return !!Error(err) }
     }
 
+    func gawinpad() -> !!str {
+        made := j.tool("gawinpad.stage1")
+        j.step("gawinpad", [j.tool("gawinc"), "build", "-O2", "--windowed", "--icon", j.path("gawinpad/gawinpad.ico"), "--std", j.path("std"), "-o", made, j.path("gawinpad/gw/src/main.gw")]) else { return !!Error(err) }
+        j.install(made, "gawinpad", false) else { return !!Error(err) }
+    }
+
     func timer() -> !!str {
         made := j.tool("timer.stage1")
         j.step("timer", [j.tool("gawinc"), "build", "-O2", "--std", j.path("std"), "-o", made, j.path("src_exec/timer.gw")]) else { return !!Error(err) }
@@ -174,7 +181,7 @@ func main(args: []str) {
     for i, a in args {
         if i == 0 { continue }             // the program itself
         if a == "--back" || a == "--setup" || a == "--boot" { mode = a; continue }
-        if a != "gawinc" && a != "gwpm" && a != "gawinls" && a != "timer" { println("usage: recompile [gawinc] [gwpm] [gawinls] [timer] | --back | --setup | --boot"); os::exit(if a == "--help" then 0 else 2) }
+        if a != "gawinc" && a != "gwpm" && a != "gawinls" && a != "gawinpad" && a != "timer" { println("usage: recompile [gawinc] [gwpm] [gawinls] [gawinpad] [timer] | --back | --setup | --boot"); os::exit(if a == "--help" then 0 else 2) }
         want.push_back(a)
     }
     j := Job { root: os::dir_name(bin), bin: bin, boot: mode == "--setup" }
@@ -186,7 +193,7 @@ func main(args: []str) {
     j.clean()
     begin := os::monotonic_ns()
     mut failed := 0
-    for name in ["gawinc", "gwpm", "gawinls", "timer", "boot"] {
+    for name in ["gawinc", "gwpm", "gawinls", "gawinpad", "timer", "boot"] {
         mut asked := want.len() == 0 && name != "boot"
         for w in want { if w == name { asked = true } }
         if !asked { continue }
@@ -195,6 +202,7 @@ func main(args: []str) {
         mut why := ""
         if name == "gawinc" { j.gawinc() else { why = err } }
         else if name == "gwpm" { j.gwpm() else { why = err } }
+        else if name == "gawinpad" { j.gawinpad() else { why = err } }
         else if name == "timer" { j.timer() else { why = err } }
         else if name == "boot" { j.boot_files() else { why = err } }
         else { j.gawinls() else { why = err } }

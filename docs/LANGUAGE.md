@@ -15,8 +15,13 @@ additions made while building the compiler are marked **(addition)**.
   * A second `module` line is something else: it starts another module from there on.
 * **Modules and imports** **(addition)**:
   * A module is **all its files**: every file in a folder that says `module shop` belongs to `shop`, and importing
-    one of them (or `import shop`) loads them all. A module can also have files in other folders (they say
+    one of them (or `import shop`) loads them all. Since 0.6.0 that holds for std too, and for folders named after a system
+    (`windows linux macos browser none`) inside of a module's folder: their files belong to the folder above, and only the one of the
+    system that is compiled for is loaded. A module can also have files in other folders (they say
     `module shop` and are imported by their path, like `tests/modules/bad/visbad.gw`).
+  * **Which one is meant (0.6.0):** what a module declares itself goes before what it imports, whether that is a struct, an
+    enum, a variant or an alias; and what others make `pub` goes before what they keep private. `import json` in a file
+    that is called `json.gw` itself finds the other one.
   * `import a::b::c` is looked up in the importing file's folder and in every `-I` folder (gwpm adds each
     dependency's `src`): `a/b/c.gw`, the folder `a/b/c/` (its files of that module), a file named `c.gw`, and any file
     that says `module a::b::c` whatever its file name. Then the standard library, where the path picks the file
@@ -490,8 +495,8 @@ Without `-o x.html` it makes `life.wasm` and `life.js` (the loader) for a page o
 * The page stands still while the program computes, and goes on whenever it waits (see Threads). For something that moves, `import browser`: `browser::on_frame(f)` calls
   `f(ms)` before every picture, also after `main` has ended (keep what it needs in globals); `browser::draw(pixels, width,
   height)`, `browser::rgb`, `mouse_x mouse_y mouse_down`, `key_down("ArrowLeft")`, `title`. See `examples/browser/life.gw`.
-* `os`: time, `sleep_ms`, `random_bytes` (so `rng` works) and an environment of its own. A page has no files or processes:
-  those functions exist and return an error.
+* `os`: time, `sleep_ms`, `random_bytes` (so `rng` works) and an environment of its own. Files live in the memory of the page and are gone with it
+  (0.6.0; what is written to `/downloads/` becomes a download). There are no processes: those functions return an error.
 * **JavaScript from Gawin**: `extern "game" func add(a: i32, b: f64) -> f64` is `imports: { game: { add(a, b) {} } }` in the
   options of `gawin()`. Numbers and pointers go across; text as pointer and length (`program.text(p, n)` reads it).
 * **Gawin from JavaScript**: every `__ABI func` of the program is in `program.exports`. `i64` is a `BigInt` there.
@@ -518,7 +523,7 @@ Without `-o x.html` it makes `life.wasm` and `life.js` (the loader) for a page o
   `write(fd, value)`, `write_utf8`, `write_utf16`, `write_hex`. Values print as: strings as they are, `char` as UTF-8,
   `bool` as true / false, integers in decimal, floats with up to six decimals, pointers in hex, references as what they
   refer to, types with an `as_str()` method (`String`) as that string, anything else with the built-in formatting.
-  Written in Gawin on top of `grt`; standard output is buffered and flushed before standard error, input and exit.
+  Written in Gawin on top of `grt`; standard output is buffered and flushed before standard error, input, `os::sleep_ms`, `accept` of a server and exit.
 * `grt` - runtime: allocator, memory functions, buffered output (`write_fd`), stdin, UTF-8/UTF-16, number formatting,
   64-bit and f128 helpers.
 * `core::map` **(addition)** - `HashMap[K, V]`, `HashSet[T]` (open addressing; keys need `hash()` and `==`, which every
@@ -543,6 +548,9 @@ Without `-o x.html` it makes `life.wasm` and `life.js` (the loader) for a page o
   `try_lock_file` (a lock shared by every process, released by `unlock()`).
   `random_bytes(buf)` fills a `[]u8` from the operating system's secure random source (getrandom on Linux,
   BCryptGenRandom on Windows).
+* `os::start(argv, dir = "", columns = 0, rows = 0, errors = true)` **(addition, 0.6.2)** - a program beside this one (`os::run` waits for its
+  end): a `Process` with `read(buf)` (0: it is over), `write`, `write_text`, `close_input`, `wait()` (its exit code), `is_running`, `stop`, and
+  `output()` to read in another thread. With `columns` and `rows` it gets a terminal. It is stopped when its variable ends, unless `detach()` let it go.
 * `rng` **(addition, 0.5.0)** - random numbers (`import rng`). Pseudo-random, for games and simulations (xoshiro256**,
   seeded from the OS unless `rng::seed(n)` is called): `int(lo, hi)` (both included), `below(n)`, `float()` in [0, 1),
   `coin()`, `chance(p)`, `next()`, `shuffle(items)`, all unbiased. `rng::Rng::new(seed)` / `Rng::from_os()` make a
@@ -552,6 +560,18 @@ Without `-o x.html` it makes `life.wasm` and `life.js` (the loader) for a page o
   `func(T, T) -> bool`, `is_sorted(items)`. `sort_by` passes elements by value, so it is
   only for types without a `drop`; `sort_with(items, less)` with a `func(&T, &T) -> bool` sorts everything, also move-only types.
 * `str` additions (0.5.0): `find_from(needle, start)`, `rfind(needle)`, `replace(from, to)`.
+* `gui`, `window`, `canvas` **(addition)** - applications with windows (`import gui`): buttons, text boxes, a code-capable text area, lists,
+  menus, tabs, dialogs, light and dark; `window`: a window with keyboard, mouse, clipboard and file dialogs to draw into; `canvas`: drawing
+  into a picture in memory, TrueType text, PNG and BMP. See [GUI.md](./GUI.md). `gawinc build --windowed` leaves out the console on Windows.
+* `json` **(addition, 0.6.0)** - `json::encode(&x, indent = 4)` and `json::decode[T](text)` for every struct, with structs, Vector, HashMap,
+  optionals and enums in it; errors say where: `line 2, column 8: age: expected a whole number, found a text`. Without a struct: `json::parse(text)`
+  gives a `Value` with `get at path("users.0.name") items keys text int number truth`, and `json::object()`, `array()`, `set`, `add` build one.
+* `http` **(addition, 0.6.0)** - `http::get(url)`, `http::post(url, ...)`, `http::request("PUT", url)` with `header text json send`; the `Response`
+  has `status headers body`, `ok() text() header(name)`. Everywhere: WinHTTP on Windows, `fetch` in the browser, `net` and `tls` elsewhere.
+  `http::serve(port, f)` is a small server.
+* `net` **(addition, 0.6.0)** - TCP: `connect listen accept read write write_text read_all resolve` (not in the browser).
+* `tls` **(addition, 0.6.0)** - encrypted connections, TLS 1.3 in Gawin, for Linux, Android and macOS; the certificate is always checked against
+  those the system trusts. No specialist has audited it, and servers that only know TLS 1.2 are refused.
 * `oses`, `oses::linux`, `oses::windows` - raw operating-system access (`import oses::windows`).
 * `metal` **(addition)** - CPU access for the bare-metal targets (`import metal`).
 * `math` (sqrt, root[n], pow2, min, max, abs, smax on `f128`), `duo`, `triple`, `tuple` (`import ...`).

@@ -174,11 +174,20 @@ def main():
                 if f.endswith(".gw") and (not a.only or a.only in f):
                     for mode in ("check", "build"): futs.append(ex.submit(fail_case, a.gawinc, os.path.join(ROOT, "tests", "fail", f), tmp, mode))
             if not a.only:
+                def words():                 # `run` is a command, also where a folder or a file has that name
+                    d = os.path.join(tmp, "words"); os.makedirs(os.path.join(d, "run")); open(os.path.join(d, "build"), "w").close()
+                    open(os.path.join(d, "t.gw"), "w").write('func main() { println("hi") }\n')
+                    out = [subprocess.run([a.gawinc, *x, "--std", os.path.join(ROOT, "std"), "t.gw"], cwd=d, capture_output=True, text=True) for x in (["run", "-O0"], ["build", "-O0"])]
+                    good = out[0].stdout == "hi\n" and not out[0].returncode and not out[1].returncode
+                    return ("ok" if good else "FAIL", "commands beside files of their names", "", "" if good else str(out))
+                futs.append(ex.submit(words))
                 files = [os.path.join("examples", f) for f in sorted(os.listdir(os.path.join(ROOT, "examples"))) if f.endswith(".gw")]
+                # Gawin's own tools, too: on Windows str is another type, and what works here may not compile there
+                files += ["gawinc/gw/src/main.gw", "gwpm/gw/src/main.gw", "gawinls/gw/src/main.gw", "gawinpad/gw/src/main.gw", "recompile/recompile.gw", "src_exec/timer.gw"]
                 files += ["GawinTest.gw"]          # (examples/module_example shows an intentional visibility error)
                 for rel in files:
                     if not os.path.exists(os.path.join(ROOT, rel)): continue
-                    for tg in ("linux-x64", "windows-x64"):
+                    for tg in ("linux-x64", "windows-x64", "windows-x86", "macos-arm64") if "/src/" in rel else ("linux-x64", "windows-x64"):
                         def chk(rel=rel, tg=tg):
                             rc, out = compile_(a.gawinc, os.path.join(ROOT, rel), tg, os.path.join(tmp, "e"), ["--check"])
                             return ("ok" if rc == 0 else "FAIL", rel, tg + " check", out[-1500:] if rc else "")

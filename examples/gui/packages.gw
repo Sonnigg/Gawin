@@ -1,0 +1,40 @@
+// http, json and gui together: looks up a package of npm.        gawinc run packages.gw
+// The same file is an app for the phone (--target android -o packages.apk) and a page (--target browser-wasm32 -o packages.html).
+import gui
+import http
+import json
+
+struct Package {
+    name: str
+    version: str
+    description: str
+    license: str
+}
+
+func look_up(name: str) -> Package, !!str {
+    r := http::get("https://registry.npmjs.org/$(http::escape(name))/latest") else { return !!Error(err) }
+    if r.status == 404 { return !!Error("there is no package '$(name)'") }
+    if !r.ok() { return !!Error("the server answers $(r.status)") }
+    return json::decode[Package](r.text()) else { return !!Error(err) }
+}
+
+func main() {
+    mut ui := gui::open("Packages", 420, 260) else { println(err); return }
+    mut name: str = "left-pad"
+    mut found := Package { name: "", version: "", description: "", license: "" }
+    mut problem: str = ""
+    for ui.frame() {
+        ui.row([0, 90])
+        ui.text_box(&name, hint = "Name of a package")
+        enter := ui.submitted()
+        if ui.main_button("Look up") || enter {
+            problem = ""
+            found = look_up(name) else { problem = err; continue }
+        }
+        if problem.len > 0 { ui.colored(problem, ui.theme.danger); continue }
+        if found.name.len == 0 { ui.hint("What npm says about it appears here."); continue }
+        ui.heading("$(found.name) $(found.version)")
+        ui.label(found.description)
+        ui.hint("License: $(found.license)")
+    }
+}

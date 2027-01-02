@@ -1,0 +1,5 @@
+module locks
+struct Key { n: i32 }                       // not pub: nobody else means this one
+pub enum State { open, shut }
+struct Door { k: Key }
+pub func key_number() -> i32 { d := Door { k: Key { n: 7 } }; return d.k.n }

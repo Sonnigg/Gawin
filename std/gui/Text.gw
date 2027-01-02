@@ -1,0 +1,391 @@
+module std::gui, gui
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// text_box and text_area: typing, marking with mouse and keyboard, copy and paste, undo.
+
+import core::vector
+import canvas
+import window
+import os
+//import "Gui.gw"
+
+// the text that has the keyboard (the others need nothing but their text)
+struct Edit {
+    id: u64
+    at: usize               // the caret
+    mark: usize             // the other end of what is marked
+    goal: f32               // where up and down want to go
+    undo: Vector[Step]
+    redo: Vector[Step]
+    typing: bool            // the last change was typing: more of it belongs to the same step
+    ours: str               // the text as it was left here
+    blink: u64
+    show: bool              // scroll to the caret
+    grab: f32
+}
+struct Step { text: str  at: usize }
+
+// a piece of a line and its colour, for text_area(..., colors = ...)
+pub struct Span { pub: len: usize  color: u32 }
+pub func plain_text(_line: str) -> Vector[Span] { mut v: Vector[Span]; return v }
+
+func #before(s: str, i: usize) -> usize { mut k := if i > 0 then i - 1 else 0; for canvas::in_char(s, k) { k -= 1 }; return k }
+func #after(s: str, i: usize) -> usize { mut k := if i < s.len then i + 1 else s.len; for canvas::in_char(s, k) { k += 1 }; return k }
+func #word(c: u32) -> bool { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128 }
+func #unit(s: str, i: usize) -> u32 { return s.units()[i] as u32 }
+func #word_left(s: str, i: usize) -> usize {
+    mut k := i
+    for k > 0 && !#word(#unit(s, k - 1)) { k -= 1 }
+    for k > 0 && #word(#unit(s, k - 1)) { k -= 1 }
+    return k
+}
+func #word_right(s: str, i: usize) -> usize {
+    mut k := i
+    for k < s.len && #word(#unit(s, k)) { k += 1 }
+    for k < s.len && !#word(#unit(s, k)) { k += 1 }
+    return k
+}
+func #line_start(s: str, i: usize) -> usize { mut k := i; for k > 0 && #unit(s, k - 1) != 10 { k -= 1 }; return k }
+func #line_end(s: str, i: usize) -> usize { mut k := i; for k < s.len && #unit(s, k) != 10 { k += 1 }; return k }
+func #piece(s: str, a: usize, b: usize) -> str { return s.substr(a, b as isize) }
+
+for *mut ui: Gui => {
+    // One line of text. true when it was changed; submitted() is true when Enter was pressed.
+    // hint: what is shown while it is empty; secret: dots instead of the text
+    pub func text_box(text: &str, hint: str = "", secret: bool = false, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(20, line, file)
+        r := ui.place(ui.u(180), ui.control_h())
+        a := ui.act(id, r, true)
+        size := ui.px()
+        c := &ui.window.canvas
+        ui.field(r, a.focused)
+        if a.hover { ui.cursor = window::Cursor::text }
+        mut m := ui.remembered(id)
+        inner := canvas::rect(r.x + ui.u(8), r.y, r.w - ui.u(16), r.h)
+        mut changed := false
+        if a.focused {
+            ui.take_edit(id, text)
+            shown := if secret then #dots(*text) else *text
+            if ui.pressed && a.hover { ui.point(ui.font.index_at(size, shown, ui.mx - inner.x + m.scroll_x), *text, false) }
+            else if a.down && ui.held && ui.clicks == 1 { ui.edit.at = ui.font.index_at(size, shown, ui.mx - inner.x + m.scroll_x); ui.edit.show = true }
+            changed = ui.keys_for(text, false, secret)
+            if ui.key(window::Key::enter) { ui.last_enter = true }
+        }
+        shown := if secret then #dots(*text) else *text
+        before := c.clip()
+        c.set_clip(before.common(inner))
+        y := r.y + whole((r.h - ui.line_h()) / 2.0)
+        if a.focused {
+            x := ui.font.width_of(size, shown, 0, ui.edit.at)
+            if x - m.scroll_x > inner.w - 2.0 { m.scroll_x = x - inner.w + 2.0 }
+            if x < m.scroll_x { m.scroll_x = larger(0.0, x - inner.w / 4.0) }
+            if ui.edit.at != ui.edit.mark {
+                lo := smaller(x, ui.font.width_of(size, shown, 0, ui.edit.mark))
+                hi := larger(x, ui.font.width_of(size, shown, 0, ui.edit.mark))
+                c.fill_rect(whole(inner.x + lo - m.scroll_x), y, whole(hi - lo), ui.line_h(), ui.theme.select)
+            }
+        } else { m.scroll_x = 0.0 }
+        if text.len == 0 { c.text(&ui.font, size, inner.x, y, hint, canvas::fade(ui.theme.dim, 0.8)) }
+        c.text(&ui.font, size, inner.x - m.scroll_x, y, shown, ui.color(ui.theme.text))
+        if a.focused { ui.caret(whole(inner.x + ui.font.width_of(size, shown, 0, ui.edit.at) - m.scroll_x), y, ui.line_h()) }
+        c.set_clip(before)
+        m.seen = ui.count
+        ui.mem.insert(id, m)
+        return changed
+    }
+
+    // Many lines of text, with scroll bar. height: as for begin_scroll. code: letters of equal width, and Tab writes four spaces;
+    // numbers: of the lines; colors: gives the coloured pieces of a line (the rest is in the usual colour)
+    pub func text_area(text: &str, height: i32 = 0, code: bool = false, numbers: bool = false, colors: func(str) -> Vector[Span] = plain_text, line: i32 = __LINE, file: str = __FILE) -> bool {
+        id := ui.id(21, line, file)
+        r := ui.place(ui.u(300), ui.tall(height, ui.u(60)))
+        mut held_tab := 0
+        if code && ui.focus == id && ui.tab != 0 { held_tab = ui.tab; ui.tab = 0 }         // Tab is for the text here
+        a := ui.act(id, r, true)
+        size := ui.px()
+        f := if code then &ui.mono else &ui.font
+        lh := whole(f.line_height(size) * 1.15)
+        c := &ui.window.canvas
+        ui.field(r, a.focused)
+        mut m := ui.remembered(id)
+        mut starts := #line_starts(*text)
+        gutter := if numbers then f.width(size, "$(if starts.len() < 1000 then 1000 as usize else starts.len() * 10)") + ui.u(6) else 0.0
+        inner := canvas::rect(r.x + ui.u(8) + gutter, r.y + ui.u(6), r.w - ui.u(16) - gutter, r.h - ui.u(12))
+        on_text := ui.mx < r.right() - ui.u(14)
+        if a.hover && on_text { ui.cursor = window::Cursor::text }
+        mut changed := false
+        if a.focused {
+            ui.take_edit(id, text)
+            if on_text && ui.pressed && a.hover { ui.point(#spot(f, size, *text, &starts, ui.mx - inner.x + m.scroll_x, ui.my - inner.y + m.scroll, lh), *text, true) }
+            else if a.down && ui.held && !ui.pressed && ui.clicks == 1 {
+                ui.edit.at = #spot(f, size, *text, &starts, ui.mx - inner.x + m.scroll_x, ui.my - inner.y + m.scroll, lh)
+                ui.edit.show = true
+                if ui.my < r.y || ui.my > r.bottom() { ui.redraw_in(40) }                   // it goes on scrolling
+            }
+            if held_tab == 1 { ui.change(text, "    ", false); changed = true }
+            if held_tab == -1 { changed = ui.outdent(text) }
+            page := larger(1.0, inner.h / lh - 1.0) as i32
+            mut jump := 0
+            if ui.key(window::Key::up) { jump = -1 }
+            if ui.key(window::Key::down) { jump = 1 }
+            if ui.key(window::Key::page_up) { jump = -page }
+            if ui.key(window::Key::page_down) { jump = page }
+            if jump != 0 {
+                k := #line_of(&starts, ui.edit.at)
+                if ui.edit.goal < 0.0 { ui.edit.goal = f.width_of(size, *text, starts.at(k), ui.edit.at) }
+                to := k as i64 + jump as i64
+                ui.edit.at = if to < 0 then 0 else if to >= starts.len() as i64 then text.len else {
+                    from := starts.at(to as usize)
+                    from + f.index_at(size, #piece(*text, from, #line_end(*text, from)), ui.edit.goal)
+                }
+                if !ui.shift { ui.edit.mark = ui.edit.at }
+                ui.edit.show = true
+                ui.edit.typing = false
+                ui.edit.blink = os::monotonic_ns()
+            }
+            if ui.keys_for(text, true, false) { changed = true }
+            if changed { starts = #line_starts(*text) }
+        }
+        row := if a.focused then #line_of(&starts, ui.edit.at) else 0
+        tall := lh * starts.len() as f32 + ui.u(12)
+        if ui.wheel != 0.0 && a.hover && ui.edit.id == id { ui.edit.show = false }
+        if a.focused && ui.edit.show {
+            y := row as f32 * lh
+            if y < m.scroll { m.scroll = y }
+            if y + lh > m.scroll + inner.h { m.scroll = y + lh - inner.h }
+            x := f.width_of(size, *text, starts.at(row), ui.edit.at)
+            if x - m.scroll_x > inner.w - ui.u(14) { m.scroll_x = x - inner.w + ui.u(60) }
+            if x < m.scroll_x { m.scroll_x = larger(0.0, x - ui.u(60)) }
+            ui.edit.show = false
+        }
+        m.scroll = ui.scrollbar(id, r, tall, m.scroll)
+        before := c.clip()
+        c.set_clip(before.common(r.inset(larger(1.0, ui.scale))))
+        first := (m.scroll / lh) as usize
+        last := if first + (r.h / lh) as usize + 2 < starts.len() then first + (r.h / lh) as usize + 2 else starts.len()
+        lo := if ui.edit.at < ui.edit.mark then ui.edit.at else ui.edit.mark
+        hi := if ui.edit.at < ui.edit.mark then ui.edit.mark else ui.edit.at
+        for i in first..last {
+            y := whole(inner.y + i as f32 * lh - m.scroll)
+            from := starts.at(i)
+            to := if i + 1 < starts.len() then starts.at(i + 1) - 1 else text.len
+            if a.focused && code && i == row && lo == hi { c.fill_rect(r.x + 1.0, y, r.w - 2.0, lh, canvas::fade(ui.theme.dim, 0.12)) }
+            if numbers {
+                n := "$(i + 1)"
+                c.text(f, size, r.x + gutter - f.width(size, n), y, n, canvas::fade(if a.focused && i == row then ui.theme.text else ui.theme.dim, 0.8))
+            }
+            c.set_clip(before.common(canvas::rect(inner.x - 1.0, r.y + 1.0, inner.w - ui.u(4), r.h - 2.0)))
+            if a.focused && lo < hi && lo <= to && hi > from {
+                x0 := f.width_of(size, *text, from, if lo > from then lo else from)
+                x1 := f.width_of(size, *text, from, if hi < to then hi else to) + (if hi > to then size * 0.4 else 0.0)
+                c.fill_rect(whole(inner.x + x0 - m.scroll_x), y, whole(x1 - x0), lh, ui.theme.select)
+            }
+            words := #piece(*text, from, to)
+            ty := y + (lh - f.line_height(size)) / 2.0
+            spans := colors(words)
+            if spans.len() == 0 { c.text(f, size, inner.x - m.scroll_x, ty, words, ui.color(ui.theme.text)) }
+            else {
+                mut at: usize = 0
+                for s in spans.as_slice() {
+                    if at >= words.len { break }
+                    end := if at + s.len < words.len then at + s.len else words.len
+                    c.text(f, size, inner.x - m.scroll_x + f.width_of(size, words, 0, at), ty, #piece(words, at, end), ui.color(if s.color == 0 then ui.theme.text else s.color))
+                    at = end
+                }
+                if at < words.len { c.text(f, size, inner.x - m.scroll_x + f.width_of(size, words, 0, at), ty, #piece(words, at, words.len), ui.color(ui.theme.text)) }
+            }
+            if a.focused && i == row { ui.caret(whole(inner.x + f.width_of(size, *text, from, ui.edit.at) - m.scroll_x), y, lh) }
+            c.set_clip(before.common(r.inset(larger(1.0, ui.scale))))
+        }
+        c.set_clip(before)
+        m.seen = ui.count
+        ui.mem.insert(id, m)
+        return changed
+    }
+    // the line and column of the caret in the text that has the keyboard, from 1; 0, 0: no text has it
+    pub func caret_line(text: str) -> i32 { if ui.focus != ui.edit.id || ui.edit.id == 0 { return 0 }; mut n := 1; for i in 0..(if ui.edit.at < text.len then ui.edit.at else text.len) { if #unit(text, i) == 10 { n += 1 } }; return n }
+    pub func caret_column(text: str) -> i32 {
+        if ui.focus != ui.edit.id || ui.edit.id == 0 { return 0 }
+        at := if ui.edit.at < text.len then ui.edit.at else text.len
+        mut n := 1
+        mut i := #line_start(text, at)
+        for i < at { i = #after(text, i); n += 1 }
+        return n
+    }
+
+    func field(r: canvas::Rect, focused: bool) {
+        c := &ui.window.canvas
+        rad := ui.theme.radius * ui.scale
+        c.fill_round(r.x, r.y, r.w, r.h, rad, ui.color(ui.theme.field))
+        c.stroke_round(r.x, r.y, r.w, r.h, rad, if focused then larger(1.0, whole(1.6 * ui.scale)) else larger(1.0, ui.scale), ui.color(if focused then ui.theme.accent else ui.theme.border))
+    }
+    func caret(x: f32, y: f32, h: f32) {
+        ui.typing = true
+        ui.type_x = x
+        ui.type_y = y
+        ui.type_h = h
+        past := (os::monotonic_ns() - ui.edit.blink) / 1000000
+        if (past / 530) % 2 == 0 { ui.window.canvas.fill_rect(x, y + 1.0, larger(1.0, whole(1.4 * ui.scale)), h - 2.0, ui.theme.text) }
+        ui.redraw_in((530 - past % 530) as i32 + 1)
+    }
+
+    // this text gets the keyboard, or it had it: is it still the same text?
+    func take_edit(id: u64, text: &str) {
+        if ui.edit.id != id {
+            mut a: Vector[Step]
+            mut b: Vector[Step]
+            ui.edit = Edit { id: id, at: text.len, mark: if ui.focus_ring then 0 else text.len, goal: -1.0, undo: a, redo: b, ours: *text, blink: os::monotonic_ns(), .. }
+        } else if ui.edit.ours != *text {                          // the program changed it
+            ui.edit.ours = *text
+            ui.edit.typing = false
+        }
+        if ui.edit.at > text.len { ui.edit.at = text.len }
+        if ui.edit.mark > text.len { ui.edit.mark = text.len }
+        for canvas::in_char(*text, ui.edit.at) { ui.edit.at -= 1 }
+        for canvas::in_char(*text, ui.edit.mark) { ui.edit.mark -= 1 }
+    }
+    // a click: the caret, twice: the word, three times: the line
+    func point(at: usize, text: str, many: bool) {
+        ui.edit.at = at
+        if !ui.shift || ui.clicks > 1 { ui.edit.mark = at }
+        if ui.clicks == 2 {
+            mut lo := at
+            mut hi := at
+            for lo > 0 && #word(#unit(text, lo - 1)) { lo -= 1 }
+            for hi < text.len && #word(#unit(text, hi)) { hi += 1 }
+            ui.edit.mark = lo
+            ui.edit.at = hi
+        } else if ui.clicks >= 3 {
+            ui.edit.mark = if many then #line_start(text, at) else 0
+            ui.edit.at = if many then #line_end(text, at) else text.len
+        }
+        ui.edit.goal = -1.0
+        ui.edit.typing = false
+        ui.edit.blink = os::monotonic_ns()
+    }
+    // puts s where the marked text is
+    func change(text: &str, s: str, typing: bool) {
+        lo := if ui.edit.at < ui.edit.mark then ui.edit.at else ui.edit.mark
+        hi := if ui.edit.at < ui.edit.mark then ui.edit.mark else ui.edit.at
+        if !(typing && ui.edit.typing && lo == hi) { ui.edit.undo.push_back(Step { text: *text, at: ui.edit.at }) }
+        mut none_left: Vector[Step]
+        ui.edit.redo = none_left
+        new := #piece(*text, 0, lo) + s + #piece(*text, hi, text.len)
+        *mut text = new
+        ui.edit.ours = new
+        ui.edit.at = lo + s.len
+        ui.edit.mark = ui.edit.at
+        ui.edit.typing = typing
+        ui.edit.goal = -1.0
+        ui.edit.show = true
+        ui.edit.blink = os::monotonic_ns()
+    }
+    func outdent(text: &str) -> bool {
+        from := #line_start(*text, ui.edit.at)
+        mut n: usize = 0
+        for n < 4 && from + n < text.len && #unit(*text, from + n) == 32 { n += 1 }
+        if n == 0 { return false }
+        at := ui.edit.at
+        ui.edit.at = from + n
+        ui.edit.mark = from
+        ui.change(text, "", false)
+        ui.edit.at = if at > from + n then at - n else from
+        ui.edit.mark = ui.edit.at
+        return true
+    }
+    func step_back(text: &str, again: bool) -> bool {
+        n := if again then ui.edit.redo.len() else ui.edit.undo.len()
+        if n == 0 { return false }
+        now := Step { text: *text, at: ui.edit.at }
+        s := if again then ui.edit.redo.at(n - 1) else ui.edit.undo.at(n - 1)
+        mut rest: Vector[Step]
+        for i in 0..n - 1 { rest.push_back(if again then ui.edit.redo.at(i) else ui.edit.undo.at(i)) }
+        if again { ui.edit.redo = rest; ui.edit.undo.push_back(now) } else { ui.edit.undo = rest; ui.edit.redo.push_back(now) }
+        *mut text = s.text
+        ui.edit.ours = s.text
+        ui.edit.at = if s.at <= s.text.len then s.at else s.text.len
+        ui.edit.mark = ui.edit.at
+        ui.edit.typing = false
+        ui.edit.show = true
+        return true
+    }
+    // what the keyboard does with a text (up and down: text_area); true: it is another text now
+    func keys_for(text: &str, many: bool, secret: bool) -> bool {
+        mut changed := false
+        for p in ui.presses.clone().as_slice() {
+            if p.alt { continue }
+            old := ui.edit.at
+            mut moved := true
+            marked := ui.edit.at != ui.edit.mark
+            lo := if ui.edit.at < ui.edit.mark then ui.edit.at else ui.edit.mark
+            hi := if ui.edit.at < ui.edit.mark then ui.edit.mark else ui.edit.at
+            match p.key {
+                .left then { ui.edit.at = if marked && !p.shift && !p.ctrl then lo else if p.ctrl then #word_left(*text, old) else #before(*text, old) }
+                .right then { ui.edit.at = if marked && !p.shift && !p.ctrl then hi else if p.ctrl then #word_right(*text, old) else #after(*text, old) }
+                .home then {
+                    start := if many && !p.ctrl then #line_start(*text, old) else 0
+                    mut k := start                                  // first to the text, then to the edge
+                    if many && !p.ctrl { for k < text.len && #unit(*text, k) == 32 { k += 1 } }
+                    ui.edit.at = if old == k then start else k
+                }
+                .end then { ui.edit.at = if many && !p.ctrl then #line_end(*text, old) else text.len }
+                .backspace, .delete then {
+                    moved = false
+                    if !marked { ui.edit.mark = if p.key == window::Key::backspace then (if p.ctrl then #word_left(*text, old) else #before(*text, old)) else if p.ctrl then #word_right(*text, old) else #after(*text, old) }
+                    if ui.edit.mark != ui.edit.at { ui.change(text, "", false); changed = true }
+                }
+                .enter then {
+                    moved = false
+                    if many && !p.ctrl {
+                        from := #line_start(*text, lo)              // as far to the right as the line before
+                        mut n := from
+                        for n < lo && (#unit(*text, n) == 32 || #unit(*text, n) == 9) { n += 1 }
+                        ui.change(text, "\n" + #piece(*text, from, n), false)
+                        changed = true
+                    }
+                }
+                .a then { moved = false; if p.ctrl { ui.edit.mark = 0; ui.edit.at = text.len; ui.edit.typing = false } }
+                .c, .x then {
+                    moved = false
+                    if p.ctrl && marked && !secret {
+                        ui.window.set_clipboard(#piece(*text, lo, hi))
+                        if p.key == window::Key::x { ui.change(text, "", false); changed = true }
+                    }
+                }
+                .v then {
+                    moved = false
+                    if p.ctrl {
+                        got := ui.window.clipboard().replace("\r\n", "\n")
+                        s := if many then got else got.replace("\n", " ")
+                        if s.len > 0 { ui.change(text, s, false); changed = true }
+                    }
+                }
+                .z then { moved = false; if p.ctrl && ui.step_back(text, p.shift) { changed = true } }
+                .y then { moved = false; if p.ctrl && ui.step_back(text, true) { changed = true } }
+                default then { moved = false }
+            }
+            if moved { if !p.shift { ui.edit.mark = ui.edit.at }; ui.edit.goal = -1.0; ui.edit.typing = false; ui.edit.show = true; ui.edit.blink = os::monotonic_ns() }
+        }
+        if ui.typed.len > 0 { ui.change(text, ui.typed, true); ui.typed = ""; changed = true }
+        return changed
+    }
+}
+func #dots(s: str) -> str { mut r: str = ""; mut i: usize = 0; for i < s.len { r = r + "*"; i += 1 }; return r }
+func #line_starts(s: str) -> Vector[usize] {
+    mut v: Vector[usize]
+    v.push_back(0)
+    u := s.units()
+    for i in 0..u.len { if u[i] as u32 == 10 { v.push_back(i + 1) } }
+    return v
+}
+func #line_of(starts: &Vector[usize], at: usize) -> usize {
+    mut lo: usize = 0
+    mut hi := starts.len()
+    for hi - lo > 1 { mid := (lo + hi) / 2; if starts.at(mid) <= at { lo = mid } else { hi = mid } }
+    return lo
+}
+func #spot(f: &canvas::Font, size: f32, text: str, starts: &Vector[usize], x: f32, y: f32, lh: f32) -> usize {
+    k := if y < 0.0 then 0 as usize else (y / lh) as usize
+    i := if k >= starts.len() then starts.len() - 1 else k
+    from := starts.at(i)
+    return from + f.index_at(size, #piece(text, from, #line_end(text, from)), x)
+}

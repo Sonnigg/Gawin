@@ -1,0 +1,26 @@
+// what unwrap() gives has its own share of the text: the optional may change afterwards
+struct Ev { t: str }
+struct U { w: ?Ev, o: ?str }
+func mk(i: i32) -> Ev { return Ev { t: "a$(i)" } }
+func some(i: i32) -> ?str { if i == 0 { return none }; return "s$(i)" }
+func go() {
+    mut u := U { w: mk(1), o: "b$(1)" }
+    mut e := Ev { t: "" }
+    if u.w != none { e = u.w.unwrap(); u.w = none }
+    println(e.t)
+    s := u.o.unwrap()
+    k := u.o.unwrap_or("x$(1)")
+    u.o = none
+    println(s, k, u.o.unwrap_or("y$(2)"), some(3).unwrap(), some(0).unwrap_or("z$(4)"), some(5).unwrap_or("z$(6)"), some(7).unwrap_or("lit"))
+    p := some(8)
+    q := p.unwrap()
+    r := p.unwrap_or("n")
+    t := p.unpack() else "none"
+    println(q, r, t, p.unwrap().len, " ", u.o.unpack() else err)
+}
+func main() {
+    go()
+    before := grt::live_allocations()
+    go()
+    println("left: ", grt::live_allocations() - before)
+}

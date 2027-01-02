@@ -1,0 +1,4 @@
+module greet
+// no import: the rest of the module lies in the folder above
+struct Part { system: str }
+func part() -> Part { return Part { system: if __MYOS == "Browser" then "its own folder" else "another system" } }

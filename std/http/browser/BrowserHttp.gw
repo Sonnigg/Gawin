@@ -1,0 +1,31 @@
+module std::http, http
+//@CHECKED
+// HTTP in the browser: fetch. A page may only read answers of other sites that allow it (CORS), and the browser follows redirects itself.
+
+extern "gawin" func gw_fetch(head: ptr[u16], n: usize, body: ptr[u8], len: usize, ms: i32) -> i32
+extern "gawin" func gw_fetch_len() -> usize
+extern "gawin" func gw_fetch_take(p: ptr[u8]) -> void
+extern "gawin" func gw_can_wait() -> i32
+extern "gawin" func gw_text_len() -> usize
+extern "gawin" func gw_text_take(p: ptr[u16]) -> void
+
+func sys_send(r: &Request) -> Response, !!str {
+    if gw_can_wait() == 0 { return !!Error("this browser is too old: it cannot wait inside of a program (JavaScript Promise Integration)") }
+    mut head: str = "$(r.method)\n$(r.url)"
+    for h in r.headers.as_slice() { head = "$(head)\n$(h.name): $(h.value)" }
+    grt::flush()
+    status := gw_fetch(head.ptr, head.len, r.body.as_slice().ptr, r.body.len(), r.timeout)
+    mut t := Vector[u16]::new(gw_text_len() + 1) else { return !!Error("no memory") }
+    for i in 0..gw_text_len() { t.push_back(0) }
+    if t.len() > 0 { gw_text_take(t.as_slice().ptr) }
+    text := (t.as_slice() as str).to_own()
+    if status == 0 { return !!Error("$(r.url): $(text)") }
+    lines := text.split('\n')
+    mut a := Response { status: status, url: lines.at(0).to_own(), .. }
+    for i in 1..lines.len() { k := lines.at(i).find(":") else { continue }; a.headers.push_back(Header { name: lines.at(i).substr(0, k as isize).to_own(), value: lines.at(i).substr(k + 2, lines.at(i).len as isize).to_own() }) }
+    n := gw_fetch_len()
+    if n > r.most { return !!Error("the answer is too long") }
+    for i in 0..n { a.body.push_back(0) }
+    if n > 0 { gw_fetch_take(a.body.as_slice().ptr) }
+    return a
+}

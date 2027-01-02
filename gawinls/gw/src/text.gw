@@ -146,13 +146,14 @@ func byte_col(line: Text, col0: i32) -> i32 {
     return if i > line.len then line.len as i32 else i as i32
 }
 
-// ---- what each byte belongs to, by the rules of the lexer. Code inside "$( ... )" of a string counts as string
+// ---- what each byte belongs to, by the rules of the lexer. Code inside "$( ... )" of a string counts as string,
+// with `inside` as code (from its opening bracket on)
 const CODE: u8 = 0
 const COMMENT: u8 = 1
 const STRING: u8 = 2
 const CHARACTER: u8 = 3
 
-func classify(s: Text) -> Vector[u8] {
+func classify(s: Text, inside: bool = false) -> Vector[u8] {
     n := s.len
     d := s.data
     mut c := Vector[u8]::new(n + 1) else { panic("out of memory") }
@@ -180,7 +181,9 @@ func classify(s: Text) -> Vector[u8] {
             kind = STRING
             i += 1
             mut depth := 0
+            mut quoted := false                                // a string in the code in the string
             for i < n {
+                if inside { for c.len() < i { c.push_back(if depth > 0 && !quoted && !(depth == 1 && d[c.len()] == '$') then CODE else STRING) }; if depth > 0 && d[i] == '"' { quoted = !quoted } }
                 if d[i] == '\\' && i + 1 < n { i += 2; continue }
                 if d[i] == '$' && i + 1 < n && d[i + 1] == '(' { depth += 1; i += 2; continue }
                 if depth > 0 && d[i] == '(' { depth += 1; i += 1; continue }
@@ -197,7 +200,7 @@ func classify(s: Text) -> Vector[u8] {
             i = if i + 1 < n then i + 1 else n
         }
         else { i += 1 }
-        for _k in from..i { c.push_back(kind) }
+        for _k in from..i { if c.len() < i { c.push_back(kind) } }
     }
     return c
 }

@@ -1,0 +1,165 @@
+// The language server: gawinls is a part of this program. It runs as a process of its own (`gawinpad --language-server`), so that a
+// text is never lost because the compiler in it gives up. They talk in the Language Server Protocol.
+module pad
+import core::vector
+import json
+import thread
+import window
+import os
+
+enum Want { start, hover, definition, completion, signature, references, rename, format, symbols, fixes, nothing }
+struct Wait { id: i64  want: Want  path: str  version: u64  at: Pos }
+struct Problem { path: str  from: Pos  to: Pos  warning: bool  text: str  raw: str }
+
+struct Listener { out: os::ProcessOutput  to: thread::Channel[str]  waker: window::Waker }
+// in a thread of its own: cuts what the server writes into messages
+func listen(l: Listener) {
+    mut all: Vector[u8]
+    mut at: usize = 0
+    mut buf: [16384]u8
+    for {
+        n := l.out.read(buf)
+        if n == 0 { break }
+        if at > 0 && at == all.len() { mut fresh: Vector[u8]; all = fresh; at = 0 }
+        for i in 0..n { all.push_back(buf[i]) }
+        mut any := false
+        for {
+            b := all.as_slice()
+            mut i := at
+            mut len: usize = 0
+            mut head := false
+            for i + 3 < b.len {                                        // "Content-Length: 123\r\n\r\n"
+                if b[i] == 13 && b[i + 2] == 13 { head = true; i += 4; break }
+                if b[i] >= 48 && b[i] <= 57 { len = len * 10 + (b[i] - 48) as usize }
+                i += 1
+            }
+            if !head || i + len > b.len { break }
+            l.to.send(bytes_text(b, i, len))
+            any = true
+            at = i + len
+        }
+        if at > 1000000 { mut rest: Vector[u8]; for i in at..all.len() { rest.push_back(all.at(i)) }; all = rest; at = 0 }
+        if any { l.waker.wake() }
+    }
+    l.waker.wake()
+}
+func bytes_text(b: []u8, at: usize, len: usize) -> str {
+    if len == 0 { return "" }
+    return unsafe { (grt::str_from(b.ptr + at, len)).to_str().to_own() }
+}
+
+// ---------------------------------------------------------------- paths as file:// addresses
+func to_uri(path: str) -> str {
+    p := path.replace("\\", "/").to_utf8()
+    mut s: String
+    s.push_str(if path.starts_with("/") then "file://" else "file:///")
+    digits := "0123456789ABCDEF"
+    for u in p.units() {
+        x := u as u32
+        if (x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x == 47 || x == 45 || x == 46 || x == 95 || x == 126 { s.push(x as __OS_DEFAULT) }
+        else { s.push_str("%"); s.push_str(part(digits, (x >> 4) as usize, (x >> 4) as usize + 1)); s.push_str(part(digits, (x & 15) as usize, (x & 15) as usize + 1)) }
+    }
+    return s.as_str().to_own()
+}
+func hex_digit(c: u32) -> u32 { return if c >= 48 && c <= 57 then c - 48 else (c | 32) - 87 }
+func from_uri(uri: str) -> str {
+    u := (if uri.starts_with("file://") then part(uri, 7, uri.len) else uri).to_utf8()
+    mut b: Vector[u8]
+    mut i: usize = 0
+    for i < u.len {
+        x := u.units()[i] as u32
+        if x == 37 && i + 2 < u.len { b.push_back((hex_digit(u.units()[i + 1] as u32) * 16 + hex_digit(u.units()[i + 2] as u32)) as u8); i += 3 }
+        else { b.push_back(x as u8); i += 1 }
+    }
+    s := bytes_text(b.as_slice(), 0, b.len())
+    if s.len > 2 && s.starts_with("/") && unit(s, 2) == 58 { return part(s, 1, s.len).replace("/", "\\") }          // /C:/x
+    return s
+}
+func quoted(s: str) -> str { return json::encode(&s) }
+func pos_json(p: Pos) -> str { return "{\"line\":$(p.line),\"character\":$(p.col)}" }
+func range_json(a: Pos, b: Pos) -> str { return "{\"start\":$(pos_json(a)),\"end\":$(pos_json(b))}" }
+func pos_of(v: &json::Value, name: str) -> Pos {
+    x := v.get(name) else { return at(0, 0) }
+    l := x.path("line") else { return at(0, 0) }
+    c := x.path("character") else { return at(0, 0) }
+    line := l.int() else 0
+    col := c.int() else 0
+    return at(if line > 0 then line as usize else 0, if col > 0 then col as usize else 0)
+}
+func text_in(v: &json::Value, path: str) -> str { x := v.path(path) else { return "" }; return x.text() else "" }
+
+// ---------------------------------------------------------------- the connection
+struct Server {
+    program: Vector[os::Process]                   // one, or none
+    threads: Vector[thread::Thread[void]]
+    inbox: Vector[thread::Channel[str]]
+    ready: bool
+    next: i64
+    waiting: Vector[Wait]
+    early: Vector[str]                             // written before it was ready
+    starts: i32
+    folder: str
+}
+for *mut s: Server => {
+    func start(folder: str, waker: window::Waker) {
+        s.stop()
+        s.folder = folder
+        s.starts += 1
+        me := os::exe_path() else { return }
+        mut p := os::start([me, "--language-server"], errors = false) else { return }
+        c := thread::Channel[str]::new()
+        t := thread::start(listen, Listener { out: p.output(), to: c.share(), waker: waker }) else { return }
+        s.program.push_back(p)
+        s.threads.push_back(t)
+        s.inbox.push_back(c)
+        columns := if sizeof(__OS_DEFAULT) == 1 then "utf-8" else "utf-16"
+        s.raw(s.question(Want::start, "initialize", "{\"processId\":null,\"rootUri\":$(if folder.len > 0 then quoted(to_uri(folder)) else "null"),\"capabilities\":{\"general\":{\"positionEncodings\":[\"$(columns)\"]},\"textDocument\":{\"hover\":{\"contentFormat\":[\"markdown\"]},\"completion\":{\"completionItem\":{\"snippetSupport\":true}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}}}}", "", 0, at(0, 0)))
+    }
+    func stop() {
+        for i in 0..s.program.len() { s.program.as_slice()[i].stop() }
+        mut a: Vector[os::Process]
+        mut b: Vector[thread::Thread[void]]
+        mut c: Vector[thread::Channel[str]]
+        mut d: Vector[Wait]
+        mut e: Vector[str]
+        s.program = a
+        s.threads = b
+        s.inbox = c
+        s.waiting = d
+        s.early = e
+        s.ready = false
+    }
+    func is_there() -> bool { return s.program.len() > 0 }
+    func died() -> bool { return s.program.len() > 0 && !s.program.as_slice()[0].is_running() }
+    func raw(body: str) {
+        if s.program.len() == 0 { return }
+        s.program.as_slice()[0].write_text("Content-Length: $(body.to_utf8().len)\r\n\r\n$(body)") else { }
+    }
+    func question(want: Want, method: str, params: str, path: str, version: u64, where: Pos) -> str {
+        s.next += 1
+        mut v: Vector[Wait]                                          // only the last question of a kind counts
+        for w in s.waiting.as_slice() { if w.want != want { v.push_back(w) } }
+        v.push_back(Wait { id: s.next, want: want, path: path, version: version, at: where })
+        s.waiting = v
+        return "{\"jsonrpc\":\"2.0\",\"id\":$(s.next),\"method\":\"$(method)\",\"params\":$(params)}"
+    }
+    func say(body: str) { if s.program.len() == 0 { return }; if s.ready { s.raw(body) } else { s.early.push_back(body) } }
+    func tell(method: str, params: str) { s.say("{\"jsonrpc\":\"2.0\",\"method\":\"$(method)\",\"params\":$(params)}") }
+    func ask(want: Want, method: str, params: str, path: str, version: u64, where: Pos) { if s.program.len() > 0 { s.say(s.question(want, method, params, path, version, where)) } }
+    func is_waiting(want: Want) -> bool { for w in s.waiting.as_slice() { if w.want == want { return true } }; return false }
+    func began() {
+        s.ready = true
+        s.raw("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+        for e in s.early.as_slice() { s.raw(e) }
+        mut v: Vector[str]
+        s.early = v
+    }
+    func message() -> ?str { if s.inbox.len() == 0 { return none }; return s.inbox.as_slice()[0].try_receive() }
+    func question_of(id: i64) -> Wait {
+        mut r := Wait { id: 0, want: Want::nothing, path: "", version: 0, at: at(0, 0) }
+        mut v: Vector[Wait]
+        for w in s.waiting.as_slice() { if w.id == id { r = w } else { v.push_back(w) } }
+        s.waiting = v
+        return r
+    }
+}

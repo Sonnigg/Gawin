@@ -1,0 +1,13 @@
+// Gawin Pad, the editor of Gawin, written in Gawin.        gawinpad [file or folder]...
+// doc.gw: a text and its undo. editor.gw: the widget. colors.gw: the colours. files.gw: the folder, and what is remembered. app.gw: the window.
+// server.gw: the connection to the language server. ide.gw: what it knows, in the editor. terminal.gw: a terminal. project.gw: running, projects.
+import "../../../gawinc/gw/src/driver"
+import "../../../gawinls/gw/src/loop"
+import "app"
+
+func main(args: []str) -> i32 {
+    // gawinls is in here, too: the editor starts itself again with this
+    if args.len > 1 && args[1] == "--language-server" { return gawinc::serve([args[0]]) }
+    pad::run(args)
+    return 0
+}

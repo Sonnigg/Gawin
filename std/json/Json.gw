@@ -1,0 +1,445 @@
+module std::json, json
+//@CHECKED  (the compiler checks this file like an ordinary program: raw pointers need unsafe, assigning drops the old value)
+// JSON:  import json
+//
+//     struct User { name: str, age: i32, tags: Vector[str], mail: ?str }
+//
+//     text := json::encode(&user)                        // {"name":"Ben","age":17,"tags":["admin"],"mail":null}
+//     text := json::encode(&user, indent = 4)            // the same on several lines
+//     user := json::decode[User](text) else { println(err); return }        // "line 2, column 8: age: expected a whole number, found a text"
+//
+// Every struct can do that by itself, with structs, Vector, HashMap[str, T], optionals, arrays and enums (by name) in it. A name that is
+// missing in the text keeps the default of the field; names that the struct does not have are skipped.
+//
+// Without a struct:
+//     v := json::parse(text) else { println(err); return }
+//     name := v.path("users.0.name").text() else "nobody"
+//     for user in v.get("users").items() { println(user.path("name").text() else "") }
+//     mut o := json::object(); o.set("ok", true); o.set("count", 3); println(o)
+
+import core::vector
+import core::map
+
+pub enum Kind { null, truth, number, text, array, object }
+
+pub struct Value {
+    pub kind: Kind
+    exposed:
+    yes: bool
+    whole: bool                 // a number without a fraction that fits an i64
+    n: i64
+    f: f64
+    s: str
+    names: Vector[str]          // of an object, beside its values
+    values: Vector[Value]
+    at: usize                   // where it stood in the text
+}
+
+func fresh(kind: Kind) -> Value { return Value { kind: kind, s: "", .. } }
+pub func null() -> Value { return fresh(Kind::null) }
+pub func object() -> Value { return fresh(Kind::object) }
+pub func array() -> Value { return fresh(Kind::array) }
+
+// ================================================================ from text
+pub func parse(text: str) -> Value, !!str {
+    mut p := Parser { s: text, u: text.units(), i: 0 }
+    v := p.value(0) else { return !!Error(place(text, p.i, err)) }
+    p.space()
+    if p.i < p.u.len { return !!Error(place(text, p.i, "nothing may follow the value")) }
+    return v
+}
+// a struct (or a Vector, a number, ...) from text
+pub func decode[type T](text: str) -> T, !!str {
+    v := parse(text) else { return !!Error(err) }
+    out := T::from_json(&v) else {
+        // the reason begins with the place:  @<position>@
+        why := err
+        cut := why.find_from("@", 1) else 0
+        at := why.substr(1, if cut > 1 then cut as isize else 1).to_int() else 0
+        return !!Error(place(text, at as usize, why.substr(if cut > 0 then cut + 1 else 0, why.len as isize)))
+    }
+    return out
+}
+func place(text: str, at: usize, why: str) -> str {
+    mut line := 1
+    mut col := 1
+    u := text.units()
+    for i in 0..(if at < u.len then at else u.len) { if u[i] == 10 { line += 1; col = 1 } else { col += 1 } }
+    return "line $(line), column $(col): $(why)"
+}
+
+struct Parser { s: str  u: []__OS_DEFAULT  i: usize }
+for *mut p: Parser => {
+    func space() { for p.i < p.u.len && (p.u[p.i] == 32 || p.u[p.i] == 10 || p.u[p.i] == 13 || p.u[p.i] == 9) { p.i += 1 } }
+    func now() -> u32 { return if p.i < p.u.len then p.u[p.i] as u32 else 0 }
+    func word(w: str) -> bool {
+        n := w.units()
+        if p.i + n.len > p.u.len { return false }
+        for k in 0..n.len { if p.u[p.i + k] != n[k] { return false } }
+        p.i += n.len
+        return true
+    }
+    func value(depth: i32) -> Value, !!str {
+        if depth > 500 { return !!Error("more than 500 levels") }
+        p.space()
+        at := p.i
+        mut v := fresh(Kind::null)
+        v.at = at
+        c := p.now()
+        if c == 123 {                                                      // {
+            v.kind = Kind::object
+            p.i += 1
+            p.space()
+            if p.now() == 125 { p.i += 1; return v }
+            for {
+                p.space()
+                if p.now() != 34 { return !!Error(if p.now() == 125 then "there is a comma too much before `}`" else "expected a name in \"...\"") }
+                name := p.string() else { return !!Error(err) }
+                p.space()
+                if p.now() != 58 { return !!Error("expected `:` after \"$(name)\"") }
+                p.i += 1
+                x := p.value(depth + 1) else { return !!Error(err) }
+                v.names.push_back(name)
+                v.values.push_back(x)
+                p.space()
+                if p.now() == 44 { p.i += 1; continue }
+                if p.now() == 125 { p.i += 1; return v }
+                return !!Error("expected `,` or `}`")
+            }
+        }
+        if c == 91 {                                                       // [
+            v.kind = Kind::array
+            p.i += 1
+            p.space()
+            if p.now() == 93 { p.i += 1; return v }
+            for {
+                p.space()
+                if p.now() == 93 { return !!Error("there is a comma too much before `]`") }
+                x := p.value(depth + 1) else { return !!Error(err) }
+                v.values.push_back(x)
+                p.space()
+                if p.now() == 44 { p.i += 1; continue }
+                if p.now() == 93 { p.i += 1; return v }
+                return !!Error("expected `,` or `]`")
+            }
+        }
+        if c == 34 { v.kind = Kind::text; v.s = p.string() else { return !!Error(err) }; return v }
+        if c == 45 || (c >= 48 && c <= 57) {
+            v.kind = Kind::number
+            p.number(&v) else { return !!Error(err) }
+            return v
+        }
+        if p.word("true") { v.kind = Kind::truth; v.yes = true; return v }
+        if p.word("false") { v.kind = Kind::truth; return v }
+        if p.word("null") { return v }
+        return !!Error(if p.i >= p.u.len then "the text ends too early" else "expected a value")
+    }
+    func number(v: &Value) -> !!str {
+        neg := p.now() == 45
+        if neg { p.i += 1 }
+        mut m: u64 = 0                                                     // up to 19 digits, the rest only counts
+        mut e: i64 = 0
+        mut exact := true
+        first := p.i
+        for p.now() >= 48 && p.now() <= 57 {
+            d := (p.now() - 48) as u64
+            if m <= 999999999999999999 { m = m * 10 + d } else { e += 1; if d != 0 { exact = false } }
+            p.i += 1
+        }
+        if p.i == first { return !!Error("expected a digit") }
+        if p.i - first > 1 && p.u[first] == 48 { p.i = first; return !!Error("a number does not begin with 0") }
+        mut whole := true
+        if p.now() == 46 {
+            whole = false
+            p.i += 1
+            from := p.i
+            for p.now() >= 48 && p.now() <= 57 { if m <= 999999999999999999 { m = m * 10 + (p.now() - 48) as u64; e -= 1 }; p.i += 1 }
+            if p.i == from { return !!Error("expected a digit after `.`") }
+        }
+        if p.now() == 101 || p.now() == 69 {
+            whole = false
+            p.i += 1
+            less := p.now() == 45
+            if less || p.now() == 43 { p.i += 1 }
+            from := p.i
+            mut x: i64 = 0
+            for p.now() >= 48 && p.now() <= 57 { if x < 100000 { x = x * 10 + (p.now() - 48) as i64 }; p.i += 1 }
+            if p.i == from { return !!Error("expected a digit in the exponent") }
+            e += if less then -x else x
+        }
+        f := scale10(m, e)
+        *mut v.f = if neg then -f else f
+        if whole && exact && e == 0 && m <= 9223372036854775807 { *mut v.whole = true; *mut v.n = if neg then -(m as i64) else m as i64 }
+    }
+    func string() -> str, !!str {
+        p.i += 1
+        from := p.i
+        for p.i < p.u.len && p.u[p.i] != 34 && p.u[p.i] != 92 && p.u[p.i] >= 32 { p.i += 1 }
+        if p.now() == 34 { r := p.s.substr(from, p.i as isize).to_own(); p.i += 1; return r }      // nothing special in it
+        mut out: Vector[__OS_DEFAULT]
+        for k in from..p.i { out.push_back(p.u[k]) }
+        for {
+            if p.i >= p.u.len { return !!Error("the text ends inside of \"...\"") }
+            c := p.u[p.i] as u32
+            if c == 34 { p.i += 1; break }
+            if c < 32 { return !!Error("a line cannot end inside of \"...\": write \\n") }
+            p.i += 1
+            if c != 92 { out.push_back(c as __OS_DEFAULT); continue }
+            x := p.now()
+            p.i += 1
+            code: u32 = match x {
+                34, 92, 47 then x
+                98 then 8
+                102 then 12
+                110 then 10
+                114 then 13
+                116 then 9
+                117 then p.hex() else { return !!Error(err) }
+                default then 0
+            }
+            if code == 0 && x != 117 { p.i -= 1; return !!Error("unknown character after \\") }
+            mut ch := code
+            if code >= 0xD800 && code < 0xDC00 && p.now() == 92 && p.i + 1 < p.u.len && p.u[p.i + 1] == 117 {
+                p.i += 2
+                low := p.hex() else { return !!Error(err) }
+                ch = if low >= 0xDC00 && low < 0xE000 then 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00) else 0xFFFD
+            } else if code >= 0xD800 && code < 0xE000 { ch = 0xFFFD }
+            t := (ch as core::chars::Char).to_str()
+            for unit in t.units() { out.push_back(unit) }
+        }
+        return ((out.as_slice()) as str).to_own()
+    }
+    func hex() -> u32, !!str {
+        mut v: u32 = 0
+        for k in 0..4 {
+            c := p.now()
+            d := if c >= 48 && c <= 57 then c - 48 else if c >= 97 && c <= 102 then c - 87 else if c >= 65 && c <= 70 then c - 55 else 99
+            if d == 99 { return !!Error("expected four hexadecimal digits after \\u") }
+            v = v * 16 + d
+            p.i += 1
+        }
+        return v
+    }
+}
+// m * 10^e. In f128 the powers of ten up to 10^48 are exact, so the result is the nearest f64 for all numbers that people write
+func scale10(m: u64, e: i64) -> f64 {
+    if m == 0 || e < -400 { return 0.0 }
+    if e > 400 { return 1.0e308 * 10.0 }
+    if e == 0 { return m as f64 }
+    mut p: f128 = 1.0
+    mut b: f128 = 10.0
+    mut k := if e < 0 then -e else e
+    for k > 0 { if k % 2 == 1 { p = p * b }; k = k / 2; if k > 0 { b = b * b } }
+    return (if e < 0 then m as f128 / p else m as f128 * p) as f64
+}
+
+// ================================================================ to text
+// indent: how many spaces every level goes to the right, 0: all on one line
+pub func encode[type T](x: &T, indent: i32 = 0) -> str {
+    mut w := Writer { indent: indent, .. }
+    x.write_json(&w)
+    return (w.out.as_slice() as str).to_own()
+}
+pub struct Writer { out: Vector[__OS_DEFAULT]  indent: i32  level: i32  first: bool }
+for *mut w: Writer => {
+    pub func raw(s: str) { for u in s.units() { w.out.push_back(u) } }
+    pub func text(s: str) {
+        w.raw("\"")
+        for u in s.units() {
+            c := u as u32
+            if c == 34 { w.raw("\\\"") }
+            else if c == 92 { w.raw("\\\\") }
+            else if c == 10 { w.raw("\\n") }
+            else if c == 13 { w.raw("\\r") }
+            else if c == 9 { w.raw("\\t") }
+            else if c < 32 { w.raw("\\u00"); w.raw(if c < 16 then "0" else "1"); d := c % 16; w.out.push_back((if d < 10 then 48 + d else 87 + d) as __OS_DEFAULT) }
+            else { w.out.push_back(u) }
+        }
+        w.raw("\"")
+    }
+    func line() { if w.indent > 0 { w.raw("\n"); for i in 0..w.level * w.indent { w.raw(" ") } } }
+    pub func open(bracket: str) { w.raw(bracket); w.level += 1; w.first = true }
+    pub func close(bracket: str) { w.level -= 1; if !w.first { w.line() }; w.raw(bracket); w.first = false }
+    // before every element
+    pub func next() { if !w.first { w.raw(",") }; w.first = false; w.line() }
+    pub func name(s: str) { w.next(); w.text(s); w.raw(if w.indent > 0 then ": " else ":") }
+}
+// The shortest text that gives the same f64 again. ("$(f)" writes six digits after the point)
+func number_text(f: f64) -> str {
+    if f - f != 0.0 { return "null" }                                      // JSON has no NaN and no infinity
+    if f == 0.0 { return "0" }
+    x := if f < 0.0 then -f else f
+    // x = d * 10^e, with d of 15 digits; if that is not exactly x: 16 or 17
+    mut e: i64 = 0
+    mut y := x as f128
+    for y >= 1.0e16 { y = y / 1.0e8; e += 8 }
+    for y < 1.0e8 { y = y * 1.0e8; e -= 8 }
+    for y >= 1.0e15 { y = y / 10.0; e += 1 }
+    for y < 1.0e14 { y = y * 10.0; e -= 1 }
+    mut d: u64 = 0
+    for more in 0..3 {
+        d = (y + 0.5) as u64
+        if scale10(d, e) == x || more == 2 { break }
+        y = y * 10.0
+        e -= 1
+    }
+    for d % 10 == 0 { d = d / 10; e += 1 }
+    digits := "$(d)"
+    n := digits.len as i64
+    point := n + e                                                         // the digits before the point
+    mut r: str = if f < 0.0 then "-" else ""
+    if point > 0 && point <= 21 {
+        if e >= 0 { r = "$(r)$(digits)"; for i in 0..e { r = "$(r)0" } }
+        else { r = "$(r)$(digits.substr(0, point as isize)).$(digits.substr(point as usize, n as isize))" }
+    } else if point <= 0 && point > -6 { r = "$(r)0."; for i in 0..-point { r = "$(r)0" }; r = "$(r)$(digits)" }
+    else { r = "$(r)$(digits.substr(0, 1))$(if n > 1 then "." else "")$(digits.substr(1, n as isize))e$(point - 1)" }
+    return r
+}
+
+// ---- every type. A type that wants to look different in JSON has a write_json and a from_json of its own
+for x: type T => {
+    pub func to_json(indent: i32 = 0) -> str { return encode(&x, indent) }
+    pub func write_json(w: &Writer) {
+        const if __KIND(T) == "int" { w.raw("$(x)") }
+        else if __KIND(T) == "float" { w.raw(number_text(x as f64)) }
+        else if __KIND(T) == "bool" { w.raw(if x then "true" else "false") }
+        else if __KIND(T) == "str" { w.text("$(x)") }
+        else if __KIND(T) == "char" || __KIND(T) == "enum" { w.text("$(x)") }
+        else if __KIND(T) == "array" { w.open("["); for e in x { w.next(); e.write_json(w) }; w.close("]") }
+        else if __KIND(T) == "struct" { w.open("{"); const for f in x { w.name(f.__name); f.write_json(w) }; w.close("}") }
+        else { __COMPILE_STOP("a '$(T)' cannot be written as JSON by itself: give it a  func write_json(w: &json::Writer)") }
+    }
+}
+for x: ?type T => { pub func write_json(w: &Writer) { if x { x.write_json(w) } else { w.raw("null") } } }
+for x: Vector[type T] => { pub func write_json(w: &Writer) { w.open("["); for e in x.as_slice() { w.next(); e.write_json(w) }; w.close("]") } }
+for x: []type T => { pub func write_json(w: &Writer) { w.open("["); for e in x { w.next(); e.write_json(w) }; w.close("]") } }
+for x: HashMap[str, type T] => { pub func write_json(w: &Writer) { w.open("{"); for e in x.entries() { w.name(*e.key); e.value.write_json(w) }; w.close("}") } }
+for x: core::strings::String => { pub func write_json(w: &Writer) { w.text(x.as_str()) } }
+for x: Value => {
+    pub func write_json(w: &Writer) {
+        match x.kind {
+            .null then { w.raw("null") }
+            .truth then { w.raw(if x.yes then "true" else "false") }
+            .number then { w.raw(if x.whole then "$(x.n)" else number_text(x.f)) }
+            .text then { w.text(x.s) }
+            .array then { w.open("["); for e in x.values.as_slice() { w.next(); e.write_json(w) }; w.close("]") }
+            .object then { w.open("{"); for i in 0..x.names.len() { w.name(x.names.as_slice()[i]); x.values.as_slice()[i].write_json(w) }; w.close("}") }
+        }
+    }
+}
+
+for v: Value => { pub func as_str() -> str { return encode(&v) } }         // println(v)
+
+// ---- and back. The reason of an error begins with the place, for decode()
+func wrong(v: &Value, want: str) -> str {
+    got := match v.kind {
+        .null then "null"
+        .truth then "true or false"
+        .number then if v.whole then "a number" else "the number $(number_text(v.f))"
+        .text then "a text"
+        .array then "a list"
+        .object then "an object"
+    }
+    return "@$(v.at)@expected $(want), found $(got)"
+}
+// the name of the field before the reason, after the place
+func inside(name: str, why: str) -> str {
+    cut := why.find_from("@", 1) else { return "$(name): $(why)" }
+    rest := why.substr(cut + 1, why.len as isize)
+    return "$(why.substr(0, cut as isize + 1))$(name)$(if rest.starts_with("expected") || rest.starts_with("the ") || rest.starts_with("there ") then ": " else ".")$(rest)"
+}
+for static type T => {
+    pub func from_json(v: &Value) -> T, !!str {
+        const if __KIND(T) == "int" {
+            if v.kind != Kind::number || !v.whole { return !!Error(wrong(v, "a whole number")) }
+            r := v.n as T
+            if r as i64 != v.n || (v.n < 0) != (r < 0 as T) { return !!Error("@$(v.at)@the number $(v.n) does not fit in $(T)") }
+            return r
+        } else if __KIND(T) == "float" {
+            if v.kind != Kind::number { return !!Error(wrong(v, "a number")) }
+            return v.f as T
+        } else if __KIND(T) == "bool" {
+            if v.kind != Kind::truth { return !!Error(wrong(v, "true or false")) }
+            return v.yes
+        } else if __KIND(T) == "str" {
+            if v.kind != Kind::text { return !!Error(wrong(v, "a text")) }
+            return v.s
+        } else if __KIND(T) == "enum" {
+            if v.kind != Kind::text { return !!Error(wrong(v, "a text")) }
+            for i in 0..1000 { e := i as T; if "$(e)" == v.s { return e } }
+            return !!Error("@$(v.at)@the text \"$(v.s)\" is no value of $(T)")
+        } else if __KIND(T) == "struct" {
+            if v.kind != Kind::object { return !!Error(wrong(v, "an object")) }
+            mut out := T::default()
+            const for f, type F in out {
+                got := v.get(f.__name)
+                if got { f = F::from_json(got) else { return !!Error(inside(f.__name, err)) } }
+            }
+            return out
+        } else { __COMPILE_STOP("a '$(T)' cannot be read from JSON by itself: give it a  func from_json(v: &json::Value) -> $(T), !!str") }
+    }
+}
+for static ?type T => {
+    pub func from_json(v: &Value) -> ?T, !!str {
+        if v.kind == Kind::null { return none }
+        return T::from_json(v) else { return !!Error(err) }
+    }
+}
+for static Vector[type T] => {
+    pub func from_json(v: &Value) -> Vector[T], !!str {
+        if v.kind != Kind::array { return !!Error(wrong(v, "a list")) }
+        mut out: Vector[T]
+        for i in 0..v.values.len() { out.push_back(T::from_json(&v.values.as_slice()[i]) else { return !!Error(inside("$(i)", err)) }) }
+        return out
+    }
+}
+for static HashMap[str, type T] => {
+    pub func from_json(v: &Value) -> HashMap[str, T], !!str {
+        if v.kind != Kind::object { return !!Error(wrong(v, "an object")) }
+        mut out: HashMap[str, T]
+        for i in 0..v.names.len() { out.insert(v.names.at(i), T::from_json(&v.values.as_slice()[i]) else { return !!Error(inside(v.names.at(i), err)) }) }
+        return out
+    }
+}
+
+// ================================================================ looking at a value
+for v: Value => {
+    // the value of a name in an object
+    pub func get(name: str) -> ?&Value {
+        mut i := v.names.len()
+        for i > 0 { i -= 1; if v.names.as_slice()[i] == name { return &v.values.as_slice()[i] } }
+        return none
+    }
+    pub func at(i: usize) -> ?&Value { if v.kind != Kind::array || i >= v.values.len() { return none }; return &v.values.as_slice()[i] }
+    // how many elements a list or an object has
+    pub func len() -> usize { return v.values.len() }
+    pub func items() -> []Value { return v.values.as_slice() }
+    pub func keys() -> []str { return v.names.as_slice() }
+    // through several levels: "users.0.name"
+    pub func path(p: str) -> ?&Value {
+        dot := p.find(".")
+        first := if dot != none then p.substr(0, dot as isize) else p
+        next := if v.kind == Kind::array then v.at((first.to_int() else { return none }) as usize) else v.get(first)
+        if dot == none { return next }
+        if next { return next.path(p.substr(dot + 1, p.len as isize)) }
+        return none
+    }
+    // what it is, none if it is something else
+    pub func text() -> ?str { if v.kind != Kind::text { return none }; return v.s }
+    pub func int() -> ?i64 { if v.kind != Kind::number || !v.whole { return none }; return v.n }
+    pub func number() -> ?f64 { if v.kind != Kind::number { return none }; return v.f }
+    pub func truth() -> ?bool { if v.kind != Kind::truth { return none }; return v.yes }
+    pub func is_null() -> bool { return v.kind == Kind::null }
+}
+for *mut v: Value => {
+    // a name of an object, or a new one, gets this value: a number, a text, a struct, a Value, ...
+    pub func set[type T](name: str, x: T) {
+        new := parse(encode(&x)) else { panic(err) }
+        v.kind = Kind::object
+        for i in 0..v.names.len() { if v.names.as_slice()[i] == name { v.values.as_slice()[i] = new; return } }
+        v.names.push_back(name.to_own())
+        v.values.push_back(new)
+    }
+    // one more at the end of a list
+    pub func add[type T](x: T) { v.kind = Kind::array; v.values.push_back(parse(encode(&x)) else { panic(err) }) }
+}

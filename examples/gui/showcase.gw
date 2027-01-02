@@ -1,0 +1,113 @@
+// Everything that gui has, in one window:  gawinc run showcase.gw
+import gui
+import canvas
+import rng
+
+func main() {
+    mut ui := gui::open("Gawin GUI", 860, 640) else { println(err); return }
+    mut page: i32 = 0
+    mut name: str = ""
+    mut secret: str = ""
+    mut notes: str = "Several lines.\nMark them with the mouse or Shift,\ncopy, paste, undo."
+    mut mail := true
+    mut quiet := false
+    mut size: i32 = 1
+    mut city: i32 = 0
+    mut volume: f64 = 0.6
+    mut items: i32 = 3
+    mut chosen: i32 = 2
+    mut sure := false
+    mut lines: Vector[str]
+    for i in 0..5000 { lines.push_back("Entry number $(i + 1)") }
+    mut points: Vector[canvas::Rect]
+    mut spins := false
+    mut status: str = "Ready"
+
+    for ui.frame() {
+        ui.flow()
+        match ui.menu("File", ["New", "Open...\tCtrl+O", "-", "Quit\tCtrl+Q"]) {
+            0 then { status = "New" }
+            1 then { p := gui::open_file("Open", "Pictures|*.png;*.bmp|Everything|*.*"); if p { status = p } }
+            3 then { ui.close() }
+            default then { }
+        }
+        k := ui.menu("Look", ["Light", "Dark"])
+        if k == 0 { ui.theme = gui::light() }
+        if k == 1 { ui.theme = gui::dark() }
+        ui.new_line()
+        if ui.shortcut("ctrl+q") { ui.close() }
+
+        ui.tabs(["Form", "List", "Drawing"], &page)
+        if page == 0 {
+            ui.row([0, 0])
+            ui.begin_panel()                                    // the left column
+                ui.heading("Account")
+                ui.row([80, 0]); ui.label("Name"); ui.text_box(&name, hint = "Ada Lovelace")
+                ui.row([80, 0]); ui.label("Password"); ui.text_box(&secret, secret = true)
+                ui.row([80, 0]); ui.label("City"); ui.combo(["Hamburg", "Berlin", "Köln", "München", "Tōkyō 東京"], &city)
+                ui.checkbox("Send me mail", &mail)
+                ui.disabled(!mail)
+                ui.checkbox("... but not at night", &quiet)
+                ui.disabled(false)
+                ui.separator()
+                ui.flow()
+                ui.radio("Small", &size, 0); ui.radio("Medium", &size, 1); ui.radio("Large", &size, 2)
+                ui.new_line()
+                ui.row([0, 0])
+                if ui.danger_button("Delete...") { sure = true }
+                if ui.main_button("Save") { status = "Saved for $(if name.len > 0 then name else "nobody")" }
+                ui.tooltip("Nothing is really saved")
+            ui.end()
+            ui.begin_panel()                                    // the right one
+                ui.heading("Numbers")
+                ui.row([80, 0, 50]); ui.label("Volume"); ui.slider(&volume, 0.0, 1.0); ui.label("$((volume * 100.0) as i32) %")
+                ui.row([80, 0, 50]); ui.label("Items"); ui.int_slider(&items, 0, 10); ui.label("$(items)")
+                ui.progress(volume)
+                ui.heading("Notes")
+                ui.text_area(&notes, 150)
+                ui.hint("$(notes.len) characters")
+            ui.end()
+        } else if page == 1 {
+            ui.row([260, 0])
+            ui.list(lines.as_slice(), &chosen, -34)
+            ui.begin()
+                ui.heading("A list of $(lines.len())")
+                ui.label("Only the lines that can be seen are drawn, so a long list is as quick as a short one. Arrow keys, Page Up and Page Down, Home and End work as well.")
+                ui.label("Chosen: $(if chosen >= 0 then lines.at(chosen as usize) else "nothing")")
+                ui.flow()
+                if ui.button("First") { chosen = 0 }
+                if ui.button("Any") { chosen = rng::int(0, lines.len() as i64 - 1) as i32 }
+            ui.end()
+        } else {
+            ui.flow()
+            if ui.button("Clear") { mut fresh: Vector[canvas::Rect]; points = fresh }
+            ui.checkbox("Move", &spins)
+            ui.label("Draw with the mouse")
+            ui.new_line()
+            r := ui.area(-34)
+            if ui.dragging() { points.push_back(canvas::rect(ui.mouse_x() - r.x, ui.mouse_y() - r.y, 0.0, 0.0)) }
+            c := &ui.window.canvas
+            c.fill_round(r.x, r.y, r.w, r.h, 8.0, ui.theme.field)
+            c.set_clip(r)
+            t := if spins then (ui.time() * 60.0) as i64 % 400 else 0
+            for i in 0..points.len() {
+                p := points.at(i)
+                shift := (if t < 200 then t else 400 - t) as f32 * 0.2
+                c.fill_circle(r.x + p.x + shift, r.y + p.y, 5.0 + (i % 7) as f32, canvas::fade(canvas::mix(canvas::BLUE, canvas::RED, (i % 100) as f32 / 100.0), 0.7))
+            }
+            c.no_clip()
+            if spins { ui.redraw_in(16) }
+        }
+        ui.hint(status)
+
+        if sure {                                               // last, so that it is above everything
+            ui.begin_dialog("Delete the account?", 340)
+            ui.label("This cannot be undone.")
+            ui.space()
+            ui.row([0, 0])
+            if ui.button("Cancel") || ui.shortcut("escape") { sure = false }
+            if ui.danger_button("Delete") { sure = false; status = "Deleted" }
+            ui.end()
+        }
+    }
+}

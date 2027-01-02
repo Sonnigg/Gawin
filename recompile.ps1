@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds gawinc, gwpm, gawinls and timer again, with the gawinc and gwpm (all written in Gawin) that are in bin\.
+    Builds gawinc, gwpm, gawinls, gawinpad and timer again, with the gawinc and gwpm (all written in Gawin) that are in bin\.
 .DESCRIPTION
     setup.ps1 is only needed once: it makes the first gawinc and gwpm, starting with the ready-made gawinc in boot\bin. After that, use this script.
     The work is done by recompile\recompile.gw, a Gawin program; this script builds and starts it.

@@ -1,0 +1,13 @@
+module os
+//@CHECKED
+// A page has no programs: see ../Process.gw
+func os_start(_argv: []str, _dir: str, _columns: i32, _rows: i32, _errors: bool) -> Process, !!str { return !!Error(NO_PROGRAMS) }
+func os_read_from(_h: isize, _buf: []u8) -> usize { return 0 }
+func os_write_to(_h: isize, _data: []u8) -> usize { return 0 }
+func os_end_reading(_h: isize) { }
+func os_end_writing(_h: isize) { }
+func os_resize(_h: isize, _columns: i32, _rows: i32) { }
+func os_look(p: &Process, _wait: bool) { *mut p.over = true }
+func os_stop(_p: &Process) { }
+func os_let_go(_p: &Process) { }
+func os_forget(_p: &Process) { }
